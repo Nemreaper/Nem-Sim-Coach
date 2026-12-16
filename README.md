@@ -48,3 +48,7 @@ Raidbots data is not included in this repository.
 ## Fonts
 
 Barlow and IBM Plex Mono, under the SIL Open Font License (`App/licenses/`).
+
+## License
+
+MIT. See `LICENSE`. The bundled fonts keep their own license (above).
