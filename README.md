@@ -1,8 +1,22 @@
 # Nem Sim Coach
 
-A read-only desktop viewer for SimulationCraft results in World of Warcraft. You run SimC
-yourself. Nem Sim Coach reads the JSON it writes, ranks every candidate, and tells you what to
-equip now, what to farm next, and which talent build wins.
+Turn your SimulationCraft results into ranked upgrades, farm targets and talent comparisons.
+
+[Build and start the app](#build) · [Prepare your results folder](#folder-layout-it-reads)
+
+![Nem Sim Coach on first run showing where SimulationCraft JSON results need to be placed](Docs/Images/First-Run.png)
+
+*Real first-run capture with an isolated empty results folder. The app shows where to place your SimC JSON files. This image demonstrates setup, not a completed simulation or ranked upgrade result.*
+
+## Availability and first use
+
+**Source build available.** No packaged public release is available on this repository as of 2026-12-16. Requires Rust **1.96 or newer**, SimulationCraft results in `json2` format, and the folder layout below. Raidbots static data is not bundled.
+
+1. Build the app using the commands below.
+2. Run SimulationCraft yourself and place its JSON output under `<class>/<character>/sims/out/`, following the supported filename tags below.
+3. Launch `NemSimCoach --root <folder>`. Choose **M+**, **Raid** or **Both**, then review **Overview**, **Upgrades** or **Farm Targets**.
+
+The app only reads your results. It does not run simulations or change your gear. A populated example needs your own SimC output. No simulation results are included in this public repository.
 
 ## What it shows
 
