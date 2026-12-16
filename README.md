@@ -2,7 +2,7 @@
 
 Read-only desktop viewer that turns your SimulationCraft `json2` output into ranked upgrades, farm targets, KeystoneLoot strings, and talent comparisons.
 
-[Build from source](#download-and-install) · [Folder layout](#usage) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
+[Download latest release](https://github.com/Nemreaper/Nem-Sim-Coach/releases/latest) · [Folder layout](#usage) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
 
 ![Nem Sim Coach cover showing the Overview and Upgrades views of a real scan](images/cover.png)
 
@@ -23,16 +23,22 @@ Read-only desktop viewer that turns your SimulationCraft `json2` output into ran
 
 ## Download and install
 
-**Source build only** (no packaged public release as of 2026-12-16). Requires **Rust 1.96 or newer**.
+Download the portable Windows x64 ZIP from [GitHub Releases](https://github.com/Nemreaper/Nem-Sim-Coach/releases/latest) and extract it to any folder.
+
+The archive contains two standalone binaries:
+- `NemSimCoach.exe` for the desktop window
+- `simcoach.exe` for CLI reports: `simcoach report <char-dir> <run-id> [m+|raid|both] [--raidbots <dir>]`
+
+### Build from source
+
+Requires **Rust 1.96 or newer**.
 
 ```powershell
 cd App
 cargo build --release
 ```
 
-This builds two binaries:
-- `NemSimCoach` for the desktop window
-- `simcoach` for CLI reports: `simcoach report <char-dir> <run-id> [m+|raid|both] [--raidbots <dir>]`
+This builds `NemSimCoach` and `simcoach` under `App/target/release/`.
 
 ## Usage
 
