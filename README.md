@@ -4,9 +4,9 @@ Turn your SimulationCraft results into ranked upgrades, farm targets and talent 
 
 [Build and start the app](#build) · [Prepare your results folder](#folder-layout-it-reads)
 
-![Nem Sim Coach on first run showing where SimulationCraft JSON results need to be placed](Docs/Images/First-Run.png)
+![Nem Sim Coach Overview for Nemreaper, a Subtlety Rogue: the top action is Sickening Signet of Atroxus at +2.02% M+ route DPS, with gains by fight style and dungeons ranked by best upgrade](Docs/Images/Overview-Nemreaper.png)
 
-*Real first-run capture with an isolated empty results folder. The app shows where to place your SimC JSON files. This image demonstrates setup, not a completed simulation or ranked upgrade result.*
+*Overview of a real SimulationCraft scan for Nemreaper (Subtlety Rogue, item level 334) from 2026-11-19, with 85 profilesets ranked by M+ route gain. The top action is Sickening Signet of Atroxus: +0.87% at 1 target, +1.81% at 5 targets and +2.02% on the M+ route. Farm Next groups the upgrades by dungeon, and the KeystoneLoot string covers the items worth farming.*
 
 ## Availability and first use
 
@@ -16,7 +16,7 @@ Turn your SimulationCraft results into ranked upgrades, farm targets and talent 
 2. Run SimulationCraft yourself and place its JSON output under `<class>/<character>/sims/out/`, following the supported filename tags below.
 3. Launch `NemSimCoach --root <folder>`. Choose **M+**, **Raid** or **Both**, then review **Overview**, **Upgrades** or **Farm Targets**.
 
-The app only reads your results. It does not run simulations or change your gear. A populated example needs your own SimC output. No simulation results are included in this public repository.
+The app only reads your results. It does not run simulations or change your gear. No simulation results are included in this public repository, so the app shows data only after you add your own SimC output.
 
 ## What it shows
 
@@ -30,6 +30,10 @@ The app only reads your results. It does not run simulations or change your gear
 
 Ranking follows the **RANK BY** switch: M+ (route, slice, 5 target, 8 target), Raid (1 target),
 or both.
+
+![Nem Sim Coach Upgrades page listing all 37 upgrades from the 2026-11-19 scan with 1 target, 5 target and M+ route DPS changes and each item's source](Docs/Images/Upgrades-Nemreaper.png)
+
+*The Upgrades page for the same scan: 85 items simmed, 37 upgrades, 13 within noise and 35 losses. Each row shows the % DPS change at 1 target, 5 targets and on the M+ route, with its error range, and where the item comes from. Tier rows show the SimC profileset name under the item.*
 
 ## Build
 
