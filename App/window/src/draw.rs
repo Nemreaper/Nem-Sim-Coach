@@ -1,0 +1,427 @@
+//! Painter helpers: cards, spaced headings, pills, segmented controls, whiskers.
+use crate::theme::*;
+use eframe::egui::{
+    self, Align2, Color32, FontId, Galley, Painter, Pos2, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui, pos2, text::LayoutJob, vec2,
+};
+use std::sync::Arc;
+
+pub fn job(text: &str, font: FontId, color: Color32, spacing: f32) -> LayoutJob {
+    let mut j = LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            extra_letter_spacing: spacing,
+            ..Default::default()
+        },
+    );
+    j.wrap.max_rows = 1;
+    j
+}
+
+/// One line of text cut to `max_w` with an ellipsis.
+pub fn fit(painter: &Painter, text: &str, font: FontId, color: Color32, max_w: f32) -> Arc<Galley> {
+    let mut j = LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    j.wrap.max_width = max_w.max(8.0);
+    j.wrap.max_rows = 1;
+    j.wrap.break_anywhere = true;
+    j.wrap.overflow_character = Some('…');
+    painter.layout_job(j)
+}
+
+/// Text placed by an anchor, cut to `max_w`. Returns its rect.
+pub fn text_at(
+    p: &Painter,
+    pos: Pos2,
+    anchor: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) -> Rect {
+    let g = fit(p, text, font, color, max_w);
+    let rect = anchor.anchor_size(pos, g.size());
+    p.galley(rect.min, g, color);
+    rect
+}
+
+/// Wrapped paragraph from rich sections. Returns its height.
+pub fn paragraph(p: &Painter, pos: Pos2, width: f32, parts: &[(&str, FontId, Color32)]) -> f32 {
+    let mut j = LayoutJob::default();
+    for (t, f, c) in parts {
+        j.append(
+            t,
+            0.0,
+            egui::TextFormat {
+                font_id: f.clone(),
+                color: *c,
+                ..Default::default()
+            },
+        );
+    }
+    j.wrap.max_width = width;
+    let g = p.layout_job(j);
+    let h = g.size().y;
+    p.galley(pos, g, INK);
+    h
+}
+
+/// Spaced upper-case section heading, e.g. "GAINS BY FIGHT STYLE".
+pub fn heading(p: &Painter, pos: Pos2, text: &str, color: Color32) -> Rect {
+    let g = p.layout_job(job(text, display(13.0), color, 1.6));
+    let r = Rect::from_min_size(pos, g.size());
+    p.galley(pos, g, color);
+    r
+}
+
+/// Small spaced caption, e.g. column headers.
+pub fn caption(p: &Painter, pos: Pos2, anchor: Align2, text: &str) -> Rect {
+    let g = p.layout_job(job(text, semi(10.5), MUTED, 1.2));
+    let r = anchor.anchor_size(pos, g.size());
+    p.galley(r.min, g, MUTED);
+    r
+}
+
+pub fn card(p: &Painter, rect: Rect) {
+    p.rect_filled(rect, 6.0, SURFACE);
+    p.rect_stroke(rect, 6.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+}
+
+pub fn hot_card(p: &Painter, rect: Rect) {
+    p.rect_filled(rect, 6.0, ORANGE_BG);
+    p.rect_stroke(rect, 6.0, Stroke::new(1.5, ORANGE), StrokeKind::Inside);
+}
+
+/// Bordered tag, e.g. "IN BAGS". `dashed` draws the within-noise style. Returns its rect.
+pub fn pill(p: &Painter, pos: Pos2, anchor: Align2, text: &str, fg: Color32, dashed: bool) -> Rect {
+    let g = p.layout_job(job(text, monob(11.0), fg, 0.8));
+    let rect = anchor.anchor_size(pos, g.size() + vec2(14.0, 6.0));
+    if dashed {
+        dashed_rect(p, rect, Stroke::new(1.0, BORDER_HI));
+    } else {
+        p.rect_filled(rect, 3.0, WELL);
+        p.rect_stroke(
+            rect,
+            3.0,
+            Stroke::new(1.0, fg.gamma_multiply(0.55)),
+            StrokeKind::Inside,
+        );
+    }
+    p.galley(rect.center() - g.size() / 2.0, g, fg);
+    rect
+}
+
+/// Solid orange label, e.g. "#1 ACTION".
+pub fn badge(p: &Painter, pos: Pos2, text: &str) -> Rect {
+    let g = p.layout_job(job(text, monob(11.5), BG, 1.2));
+    let rect = Rect::from_min_size(pos, g.size() + vec2(14.0, 6.0));
+    p.rect_filled(rect, 2.0, ORANGE);
+    p.galley(rect.center() - g.size() / 2.0, g, BG);
+    rect
+}
+
+pub fn dashed_rect(p: &Painter, r: Rect, s: Stroke) {
+    let dash = 4.0;
+    let gap = 3.0;
+    for (a, b) in [
+        (r.left_top(), r.right_top()),
+        (r.right_top(), r.right_bottom()),
+        (r.right_bottom(), r.left_bottom()),
+        (r.left_bottom(), r.left_top()),
+    ] {
+        p.extend(egui::Shape::dashed_line(&[a, b], s, dash, gap));
+    }
+}
+
+/// Clickable text tab with an orange underline when active.
+pub fn tab(ui: &mut Ui, rect: Rect, text: &str, on: bool, id: &str) -> Response {
+    let resp = ui.interact(rect, ui.scope_id().with(("tab", id)), Sense::click());
+    let p = ui.painter();
+    if on {
+        p.rect_filled(rect, 4.0, SURFACE);
+        p.rect_filled(
+            Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.right_bottom()),
+            0.0,
+            ORANGE,
+        );
+    } else if resp.hovered() {
+        p.rect_filled(rect, 4.0, SURFACE);
+    }
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        semi(14.5),
+        if on { INK } else { INK2 },
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Width a tab needs for its text.
+pub fn tab_width(p: &Painter, text: &str) -> f32 {
+    p.layout_no_wrap(text.to_owned(), semi(14.5), INK).size().x + 28.0
+}
+
+/// Segmented control. Returns the index clicked, if any.
+pub fn segmented(ui: &mut Ui, rect: Rect, items: &[&str], on: usize, id: &str) -> Option<usize> {
+    let p = ui.painter().clone();
+    p.rect_filled(rect, 4.0, WELL);
+    p.rect_stroke(rect, 4.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    let widths: Vec<f32> = items
+        .iter()
+        .map(|t| p.layout_no_wrap((*t).to_owned(), monob(12.0), INK).size().x + 18.0)
+        .collect();
+    let scale = rect.width() / widths.iter().sum::<f32>();
+    let mut x = rect.left();
+    let mut clicked = None;
+    for (i, t) in items.iter().enumerate() {
+        let w = widths[i] * scale;
+        let r = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height())).shrink(2.0);
+        x += w;
+        let resp = ui
+            .interact(r, ui.scope_id().with((id, i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if i == on {
+            p.rect_filled(r, 3.0, SURFACE2);
+            p.rect_filled(
+                Rect::from_min_max(
+                    pos2(r.left() + 4.0, r.bottom() - 2.0),
+                    pos2(r.right() - 4.0, r.bottom()),
+                ),
+                0.0,
+                ORANGE,
+            );
+        } else if resp.hovered() {
+            p.rect_filled(r, 3.0, SURFACE);
+        }
+        p.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            *t,
+            monob(12.0),
+            if i == on { INK } else { INK2 },
+        );
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    clicked
+}
+
+/// Width a segmented control needs.
+pub fn segmented_width(p: &Painter, items: &[&str]) -> f32 {
+    items
+        .iter()
+        .map(|t| p.layout_no_wrap((*t).to_owned(), monob(12.0), INK).size().x + 18.0)
+        .sum::<f32>()
+        .max(items.len() as f32 * 44.0)
+}
+
+/// Checkbox square. Returns true when clicked.
+pub fn checkbox(
+    ui: &mut Ui,
+    center: Pos2,
+    on: bool,
+    id: impl std::hash::Hash + std::fmt::Debug,
+) -> bool {
+    let r = Rect::from_center_size(center, vec2(14.0, 14.0));
+    let resp = ui
+        .interact(
+            r.expand(4.0),
+            ui.scope_id().with(("check", id)),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    p.rect_filled(r, 2.0, WELL);
+    p.rect_stroke(
+        r,
+        2.0,
+        Stroke::new(1.5, if on { INK } else { BORDER_HI }),
+        StrokeKind::Inside,
+    );
+    if on {
+        p.rect_filled(r.shrink(3.5), 1.0, INK);
+    }
+    resp.clicked()
+}
+
+/// Axis of a whisker column, in percent.
+#[derive(Clone, Copy)]
+pub struct Axis {
+    pub lo: f64,
+    pub hi: f64,
+}
+
+impl Axis {
+    /// Covers every gain +-1 sigma and zero, with ticks at whole percents.
+    pub fn fit(values: impl Iterator<Item = (f64, f64)>) -> Axis {
+        let (mut lo, mut hi) = (-0.5f64, 1.0f64);
+        for (v, e) in values {
+            lo = lo.min(v - e);
+            hi = hi.max(v + e);
+        }
+        Axis {
+            lo: (lo - 0.15).max(-12.0),
+            hi: (hi + 0.15).min(25.0),
+        }
+    }
+    pub fn x(&self, r: Rect, v: f64) -> f32 {
+        let t = ((v - self.lo) / (self.hi - self.lo)).clamp(0.0, 1.0);
+        r.left() + r.width() * t as f32
+    }
+    /// Tick values to label: 0 and whole steps.
+    pub fn ticks(&self) -> Vec<f64> {
+        let span = self.hi - self.lo;
+        let step = if span > 12.0 {
+            5.0
+        } else if span > 5.0 {
+            2.0
+        } else {
+            1.0
+        };
+        let mut t = (self.lo / step).ceil() * step;
+        let mut out = Vec::new();
+        while t <= self.hi {
+            out.push(t);
+            t += step;
+        }
+        out
+    }
+}
+
+/// Gain whisker: a shaded noise band (+-2 sigma around zero), the zero line, a +-1 sigma bar
+/// with caps and a dot. `hollow` draws the within-noise dot.
+pub fn whisker(p: &Painter, r: Rect, axis: Axis, pct: f64, err: f64, color: Color32, hollow: bool) {
+    let y = r.center().y;
+    let x0 = axis.x(r, 0.0);
+    let band = 2.0 * err;
+    let b = Rect::from_min_max(
+        pos2(axis.x(r, -band), y - 7.0),
+        pos2(axis.x(r, band), y + 7.0),
+    );
+    p.rect_filled(b, 1.0, GRID);
+    p.line_segment(
+        [pos2(x0, y - 8.0), pos2(x0, y + 8.0)],
+        Stroke::new(1.0, BORDER_HI),
+    );
+    let (a, c) = (axis.x(r, pct - err), axis.x(r, pct + err));
+    let s = Stroke::new(1.5, color);
+    p.line_segment([pos2(a, y), pos2(c, y)], s);
+    p.line_segment([pos2(a, y - 4.0), pos2(a, y + 4.0)], s);
+    p.line_segment([pos2(c, y - 4.0), pos2(c, y + 4.0)], s);
+    let x = axis.x(r, pct);
+    if hollow {
+        p.circle_filled(pos2(x, y), 4.0, SURFACE);
+        p.circle_stroke(pos2(x, y), 4.0, Stroke::new(1.5, color));
+    } else {
+        p.circle_filled(pos2(x, y), 4.0, color);
+    }
+}
+
+/// Tick labels above a whisker column.
+pub fn whisker_ticks(p: &Painter, r: Rect, axis: Axis, y: f32) {
+    for t in axis.ticks() {
+        let label = if t == 0.0 {
+            "0".to_string()
+        } else {
+            format!("{t:+.0}%")
+        };
+        caption(p, pos2(axis.x(r, t), y), Align2::CENTER_CENTER, &label);
+    }
+}
+
+pub fn gain_text(pct: f64) -> String {
+    let s = format!("{pct:+.2}%");
+    s.replace('-', "−")
+}
+
+pub fn thousands(v: f64) -> String {
+    let n = v.round() as i64;
+    let s = n.abs().to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if n < 0 { format!("−{out}") } else { out }
+}
+
+/// Color of a gain: green for a real gain, red for a real loss, muted inside noise.
+pub fn gain_color(pct: f64, noise: bool) -> Color32 {
+    if noise {
+        MUTED
+    } else if pct > 0.0 {
+        WIN
+    } else {
+        LOSS
+    }
+}
+
+/// Places a child UI at `rect`.
+pub fn at<R>(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+        add(ui)
+    })
+    .inner
+}
+
+/// The Nem hex mark with an "N".
+pub fn mark(p: &Painter, c: Pos2, r: f32) {
+    let pts: Vec<Pos2> = (0..6)
+        .map(|i| {
+            let a = std::f32::consts::FRAC_PI_3 * i as f32 + std::f32::consts::FRAC_PI_6;
+            pos2(c.x + r * a.cos(), c.y + r * a.sin())
+        })
+        .collect();
+    p.add(egui::Shape::closed_line(pts, Stroke::new(2.0, ORANGE)));
+    p.text(c, Align2::CENTER_CENTER, "N", display(r * 0.95), INK);
+}
+
+/// Hover-sensitive full-width row.
+pub fn row_hover(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Response {
+    let resp = ui.interact(rect, ui.scope_id().with(("row", id)), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 0.0, SURFACE2.gamma_multiply(0.6));
+    }
+    resp
+}
+
+pub fn hline(p: &Painter, x0: f32, x1: f32, y: f32) {
+    p.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(1.0, ROW_LINE));
+}
+
+/// Window icon: the orange hex on dark.
+pub fn icon() -> egui::IconData {
+    let n = 64usize;
+    let mut rgba = vec![0u8; n * n * 4];
+    for y in 0..n {
+        for x in 0..n {
+            let (fx, fy) = (x as f32 - 31.5, y as f32 - 31.5);
+            let d = fx.abs().max(fx.abs() * 0.5 + fy.abs() * 0.866);
+            let i = (y * n + x) * 4;
+            if d < 30.0 {
+                let edge = d > 24.0;
+                let c = if edge { ORANGE } else { RAIL };
+                rgba[i..i + 4].copy_from_slice(&[c.r(), c.g(), c.b(), 255]);
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: n as u32,
+        height: n as u32,
+    }
+}

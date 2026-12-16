@@ -1,0 +1,13 @@
+[package]
+name = "window"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "NemSimCoach"
+path = "src/main.rs"
+
+[dependencies]
+engine = { path = "../engine" }
+eframe = { version = "0.38", default-features = false, features = ["glow", "accesskit", "clipboard"] }
+png = "0.18"
