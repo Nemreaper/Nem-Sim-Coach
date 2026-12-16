@@ -1,72 +1,68 @@
 # Nem Sim Coach
 
-Turn your SimulationCraft results into ranked upgrades, farm targets and talent comparisons.
+Read-only desktop viewer that turns your SimulationCraft `json2` output into ranked upgrades, farm targets, KeystoneLoot strings, and talent comparisons.
 
-[Build and start the app](#build) · [Prepare your results folder](#folder-layout-it-reads)
+[Build from source](#download-and-install) · [Folder layout](#usage) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
 
 ![Nem Sim Coach Overview for Nemreaper, a Subtlety Rogue: the top action is Sickening Signet of Atroxus at +2.02% M+ route DPS, with gains by fight style and dungeons ranked by best upgrade](Docs/Images/Overview-Nemreaper.png)
 
 *Overview of a real SimulationCraft scan for Nemreaper (Subtlety Rogue, item level 334) from 2026-11-19, with 85 profilesets ranked by M+ route gain. The top action is Sickening Signet of Atroxus: +0.87% at 1 target, +1.81% at 5 targets and +2.02% on the M+ route. Farm Next groups the upgrades by dungeon, and the KeystoneLoot string covers the items worth farming.*
 
-## Availability and first use
-
-**Source build available.** No packaged public release is available on this repository as of 2026-12-16. Requires Rust **1.96 or newer**, SimulationCraft results in `json2` format, and the folder layout below. Raidbots static data is not bundled.
-
-1. Build the app using the commands below.
-2. Run SimulationCraft yourself and place its JSON output under `<class>/<character>/sims/out/`, following the supported filename tags below.
-3. Launch `NemSimCoach --root <folder>`. Choose **M+**, **Raid** or **Both**, then review **Overview**, **Upgrades** or **Farm Targets**.
-
-The app only reads your results. It does not run simulations or change your gear. No simulation results are included in this public repository, so the app shows data only after you add your own SimC output.
-
-## What it shows
-
-- **Overview** — the single best action, the top gains, and the next farm targets.
-- **Upgrades** — every candidate ranked by % DPS change, with the error range and a noise flag
-  (a gain smaller than twice the combined error is marked as noise).
-- **Farm Targets** — drops grouped by dungeon or raid boss, with a KeystoneLoot v3 import string
-  built from the items you tick.
-- **Talents** — talent profilesets ranked, with copy buttons for each build.
-- **Runs** — every sim run found on disk.
-
-Ranking follows the **RANK BY** switch: M+ (route, slice, 5 target, 8 target), Raid (1 target),
-or both.
-
 ![Nem Sim Coach Upgrades page listing all 37 upgrades from the 2026-11-19 scan with 1 target, 5 target and M+ route DPS changes and each item's source](Docs/Images/Upgrades-Nemreaper.png)
 
 *The Upgrades page for the same scan: 85 items simmed, 37 upgrades, 13 within noise and 35 losses. Each row shows the % DPS change at 1 target, 5 targets and on the M+ route, with its error range, and where the item comes from. Tier rows show the SimC profileset name under the item.*
 
-## Build
+## Download and install
 
-Requires Rust 1.96 or newer.
+**Source build only** (no packaged public release as of 2026-12-16). Requires **Rust 1.96 or newer**.
 
-```
+```powershell
 cd App
 cargo build --release
 ```
 
-This builds two programs:
+This builds two binaries:
+- `NemSimCoach` for the desktop window
+- `simcoach` for CLI reports: `simcoach report <char-dir> <run-id> [m+|raid|both] [--raidbots <dir>]`
 
-- `NemSimCoach` — the window.
-- `simcoach` — a command-line report: `simcoach report <char-dir> <run-id> [m+|raid|both] [--raidbots <dir>]`.
+## Usage
 
-## Folder layout it reads
+The app is read-only: it reads your local SimulationCraft output without running sims or changing gear. No sim results or Raidbots static data are bundled in this repo.
 
-```
+1. Run SimulationCraft with `json2` output and place the files under `<class>/<character>/sims/out/` using the layout below.
+2. Launch `NemSimCoach --root <folder>` (or let it search upward for `shared/raidbots`).
+3. Pick **M+**, **Raid**, or **Both** in the **RANK BY** switch, then inspect **Overview**, **Upgrades**, **Farm Targets**, **Talents**, or **Runs**.
+
+### Folder layout
+
+```text
 <root>/
-  shared/raidbots/          Raidbots static data (rb_equippable-items.json, rb_instances.json)
+  shared/raidbots/              Raidbots static data (rb_equippable-items.json, rb_instances.json)
   <class>/<character>/
-    candidates.json         optional item names and sources
-    sims/*.simc             SimC inputs with profilesets
-    sims/out/<run>_<tag>.json   SimC json2 output, tag = 1t, 5t, 8t, rt, ds
+    candidates.json             optional item names and sources
+    sims/*.simc                 SimC inputs with profilesets
+    sims/out/<run>_<tag>.json   SimC json2 output (tag = 1t, 5t, 8t, rt, ds)
 ```
 
-The window finds `<root>` by searching upward for `shared/raidbots`, or takes `--root <folder>`.
-Raidbots data is not included in this repository.
+### Views
 
-## Fonts
+- **Overview:** Top single action, biggest gains, and next dungeons or bosses to farm.
+- **Upgrades:** Every candidate ranked by % DPS change with error range and a noise flag (gains smaller than 2x combined error).
+- **Farm Targets:** Drops grouped by dungeon or raid boss, with a KeystoneLoot v3 import string built from checked items.
+- **Talents:** Ranked talent profilesets with copy buttons.
+- **Runs:** Every sim run detected on disk.
 
-Barlow and IBM Plex Mono, under the SIL Open Font License (`App/licenses/`).
+## More Nem projects
+
+**WoW Addons** ([Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)):
+- [Nem: DPS Alerts](https://github.com/Nemreaper/NemDpsAlerts) · [Nem: Tank Alerts](https://github.com/Nemreaper/NemTankAlerts) · [Nem: Healer Alerts](https://github.com/Nemreaper/NemHealerAlerts) · [Nem: Pet Alerts](https://github.com/Nemreaper/NemPetAlerts) · [Nem: UI Swap](https://github.com/Nemreaper/NemUISwap)
+
+**WoW Tools & Guides:**
+- [Nem WoW Keybinds](https://github.com/Nemreaper/Nem-WoW-Keybinds) · [Nem Sim Coach](https://github.com/Nemreaper/Nem-Sim-Coach) · [Nem PvP Coach](https://github.com/Nemreaper/Nem-PvP-Coach) · [Nem: Blitz Caller](https://github.com/Nemreaper/Nem-Blitz-Caller)
+
+**Editor Themes:**
+- [Nem Obsidian for Orca](https://github.com/Nemreaper/Nem-Obsidian-Orca) · [Nem Obsidian for VS Code](https://github.com/Nemreaper/Nem-Obsidian-VSCode)
 
 ## License
 
-MIT. See `LICENSE`. The bundled fonts keep their own license (above).
+MIT License. See [LICENSE](LICENSE). Bundled fonts (Barlow and IBM Plex Mono) use the SIL Open Font License (`App/licenses/`).
