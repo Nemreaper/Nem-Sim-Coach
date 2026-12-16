@@ -4,13 +4,22 @@ Read-only desktop viewer that turns your SimulationCraft `json2` output into ran
 
 [Build from source](#download-and-install) · [Folder layout](#usage) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
 
-![Nem Sim Coach Overview for Nemreaper, a Subtlety Rogue: the top action is Sickening Signet of Atroxus at +2.02% M+ route DPS, with gains by fight style and dungeons ranked by best upgrade](Docs/Images/Overview-Nemreaper.png)
+![Nem Sim Coach cover showing the Overview and Upgrades views of a real scan](images/cover.png)
+
+*Branded overview built from a real Sim Coach scan. Full app captures are under Screenshots.*
+
+<details>
+<summary>Screenshots</summary>
+
+![Nem Sim Coach Overview for Nemreaper, a Subtlety Rogue: the top action is Sickening Signet of Atroxus at +2.02% M+ route DPS, with gains by fight style and dungeons ranked by best upgrade](images/Overview-Nemreaper.png)
 
 *Overview of a real SimulationCraft scan for Nemreaper (Subtlety Rogue, item level 334) from 2026-11-19, with 85 profilesets ranked by M+ route gain. The top action is Sickening Signet of Atroxus: +0.87% at 1 target, +1.81% at 5 targets and +2.02% on the M+ route. Farm Next groups the upgrades by dungeon, and the KeystoneLoot string covers the items worth farming.*
 
-![Nem Sim Coach Upgrades page listing all 37 upgrades from the 2026-11-19 scan with 1 target, 5 target and M+ route DPS changes and each item's source](Docs/Images/Upgrades-Nemreaper.png)
+![Nem Sim Coach Upgrades page listing all 37 upgrades from the 2026-11-19 scan with 1 target, 5 target and M+ route DPS changes and each item's source](images/Upgrades-Nemreaper.png)
 
 *The Upgrades page for the same scan: 85 items simmed, 37 upgrades, 13 within noise and 35 losses. Each row shows the % DPS change at 1 target, 5 targets and on the M+ route, with its error range, and where the item comes from. Tier rows show the SimC profileset name under the item.*
+
+</details>
 
 ## Download and install
 
