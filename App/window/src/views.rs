@@ -49,8 +49,21 @@ pub fn overview(app: &mut App, ui: &mut Ui, body: Rect) {
     let rep = &g.report;
     let hero = Rect::from_min_size(body.min, vec2(body.width(), 146.0));
     hero_card(ui, hero, rep, app.focus);
+    let mut lower_top = hero.bottom() + 16.0;
+    let weights_info = rep.focus_scale_factors().or_else(|| {
+        app.cur()?
+            .runs
+            .iter()
+            .filter(|r| !r.report.scale_factors.is_empty())
+            .max_by_key(|r| r.run.modified)
+            .and_then(|r| r.report.focus_scale_factors())
+    });
+    if let Some((stage_lbl, weights)) = weights_info {
+        let sw_r = Rect::from_min_size(pos2(body.left(), lower_top), vec2(body.width(), 38.0));
+        stat_weights_bar(ui, sw_r, &stage_lbl, &weights);
+        lower_top = sw_r.bottom() + 14.0;
+    }
     let farm_w = 300.0f32.min(body.width() * 0.34);
-    let lower_top = hero.bottom() + 16.0;
     let table = Rect::from_min_max(
         pos2(body.left(), lower_top),
         pos2(body.right() - farm_w - 16.0, body.bottom()),
@@ -71,6 +84,34 @@ pub fn overview(app: &mut App, ui: &mut Ui, body: Rect) {
         app.expanded = Some(name);
         app.tab = Tab::Farm;
     }
+}
+
+fn stat_weights_bar(ui: &mut Ui, r: Rect, stage_label: &str, weights: &[(String, f64)]) {
+    let p = ui.painter();
+    card(p, r);
+    let cy = r.center().y;
+    let hx = r.left() + 16.0;
+    let h_galley = p.layout_job(job("STAT WEIGHTS", display(12.5), ORANGE, 1.4));
+    let hw = h_galley.size().x;
+    p.galley(pos2(hx, cy - h_galley.size().y / 2.0), h_galley, ORANGE);
+
+    let stage_r = text_at(
+        p,
+        pos2(r.right() - 16.0, cy),
+        Align2::RIGHT_CENTER,
+        stage_label,
+        bf(12.5),
+        INK2,
+        140.0,
+    );
+    let summary = weights
+        .iter()
+        .map(|(k, v)| format!("{k} {v:.2}"))
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+    let vx = hx + hw + 18.0;
+    let vw = (stage_r.left() - vx - 12.0).max(80.0);
+    text_at(p, pos2(vx, cy), Align2::LEFT_CENTER, &summary, mono(13.0), INK, vw);
 }
 
 fn no_gear(ui: &mut Ui, body: Rect) {
@@ -513,9 +554,11 @@ fn row_tooltip(ui: &mut Ui, row: &Row) {
     }
     if !row.mapped {
         ui.label(
-            egui::RichText::new("No definition found; name shown as simmed.")
-                .small()
-                .color(GOLD),
+            egui::RichText::new(
+                "No gear or talent overrides found in JSON or companion .simc; name shown as simmed.",
+            )
+            .small()
+            .color(GOLD),
         );
     }
 }
@@ -1322,7 +1365,7 @@ pub fn runs(app: &mut App, ui: &mut Ui, body: Rect) {
                         );
                     }
                     hline(&p, rr.left(), rr.right(), rr.bottom());
-                    if resp.clicked() && rd.report.kind != RunKind::Baseline {
+                    if resp.clicked() {
                         pick = Some((rd.run.id.clone(), rd.report.kind));
                     }
                     if !rd.report.stage_errors.is_empty() {

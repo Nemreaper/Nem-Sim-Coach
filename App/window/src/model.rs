@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// Canonical persistent application data directory name across platforms.
@@ -52,12 +53,13 @@ impl CharData {
             .unwrap_or_default()
     }
     /// The run the overview opens on: a run with a meta file first, then one with drops,
-    /// then the newest gear run.
+    /// then the newest gear run, falling back to the newest run of any kind.
     pub fn default_gear(&self) -> Option<&RunData> {
         self.runs
             .iter()
             .filter(|r| r.report.kind == RunKind::Gear)
             .max_by_key(|r| (r.run.meta.is_some(), r.has_drops(), r.run.modified))
+            .or_else(|| self.runs.iter().max_by_key(|r| r.run.modified))
     }
     pub fn latest_talents(&self) -> Option<&RunData> {
         self.runs
@@ -80,11 +82,35 @@ pub enum Msg {
     Status(String),
 }
 
-/// Starts the loader thread.
-pub fn start(root: PathBuf, ctx: eframe::egui::Context) -> Receiver<Msg> {
+/// Immediate reload wake handle so completed sims, Raidbots imports, and newly downloaded
+/// Raidbots item data refresh without polling lag.
+#[derive(Clone)]
+pub struct ReloadHandle {
+    state: Arc<(Mutex<(bool, bool)>, Condvar)>,
+}
+
+impl ReloadHandle {
+    pub fn trigger(&self, reload_raidbots: bool) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut g) = lock.lock() {
+            g.0 = true;
+            if reload_raidbots {
+                g.1 = true;
+            }
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Starts the loader thread and returns the message receiver plus an immediate reload trigger.
+pub fn start(root: PathBuf, ctx: eframe::egui::Context) -> (Receiver<Msg>, ReloadHandle) {
     let (tx, rx) = channel();
-    std::thread::spawn(move || run_loop(root, tx, ctx));
-    rx
+    let state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let handle = ReloadHandle {
+        state: state.clone(),
+    };
+    std::thread::spawn(move || run_loop(root, tx, ctx, state));
+    (rx, handle)
 }
 
 fn stamp(run: &Run) -> Vec<SystemTime> {
@@ -100,7 +126,12 @@ fn stamp(run: &Run) -> Vec<SystemTime> {
     v
 }
 
-fn run_loop(root: PathBuf, tx: Sender<Msg>, ctx: eframe::egui::Context) {
+fn run_loop(
+    root: PathBuf,
+    tx: Sender<Msg>,
+    ctx: eframe::egui::Context,
+    wake: Arc<(Mutex<(bool, bool)>, Condvar)>,
+) {
     let mut db_by_char: HashMap<String, ItemDb> = HashMap::new();
     let mut raidbots: Option<ItemDb> = None;
     let mut raidbots_tried = false;
@@ -108,10 +139,12 @@ fn run_loop(root: PathBuf, tx: Sender<Msg>, ctx: eframe::egui::Context) {
     let mut cache: HashMap<(String, String), (Vec<SystemTime>, Report)> = HashMap::new();
     let mut inputs_cache: HashMap<PathBuf, (SystemTime, Inputs)> = HashMap::new();
     let mut first = true;
+    let mut force_emit = false;
     loop {
         let chars = runs::discover(&root);
         let mut out = Vec::new();
-        let mut changed = first;
+        let mut changed = first || force_emit;
+        force_emit = false;
         for ch in &chars {
             let db = db_by_char.entry(ch.key.clone()).or_insert_with(|| {
                 let mut db = ItemDb::from_candidates(&ch.sims_dir().join("candidates.json"))
@@ -161,27 +194,52 @@ fn run_loop(root: PathBuf, tx: Sender<Msg>, ctx: eframe::egui::Context) {
         if !raidbots_tried {
             raidbots_tried = true;
             let dir = root.join("shared").join("raidbots");
-            let _ = tx.send(Msg::Status("Reading Raidbots item data…".into()));
-            ctx.request_repaint();
-            match ItemDb::from_raidbots(&dir) {
-                Ok(rb) => {
-                    for db in db_by_char.values_mut() {
-                        db.merge(rb.clone());
+            if dir.join("rb_equippable-items.json").is_file()
+                && dir.join("rb_instances.json").is_file()
+            {
+                let _ = tx.send(Msg::Status("Reading Raidbots item data…".into()));
+                ctx.request_repaint();
+                match ItemDb::from_raidbots(&dir) {
+                    Ok(rb) => {
+                        db_by_char.clear();
+                        raidbots = Some(rb);
+                        cache.clear();
+                        force_emit = true;
+                        let _ = tx.send(Msg::Status(String::new()));
+                        continue;
                     }
-                    raidbots = Some(rb);
-                    cache.clear();
-                    let _ = tx.send(Msg::Status(String::new()));
+                    Err(e) => {
+                        let _ = tx.send(Msg::Status(format!(
+                            "Raidbots data not read ({e}); item names come from candidates.json"
+                        )));
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
+        let (lock, cvar) = &*wake;
+        if let Ok(mut g) = lock.lock() {
+            if !g.0 {
+                let res = cvar.wait_timeout(g, Duration::from_secs(2));
+                if let Ok((guard, _)) = res {
+                    g = guard;
+                } else {
                     continue;
                 }
-                Err(e) => {
-                    let _ = tx.send(Msg::Status(format!(
-                        "Raidbots data not read ({e}); item names come from candidates.json"
-                    )));
-                }
             }
-            ctx.request_repaint();
+            let woke = g.0;
+            let reload_rb = g.1;
+            g.0 = false;
+            g.1 = false;
+            if woke {
+                inputs_cache.clear();
+                force_emit = true;
+            }
+            if reload_rb {
+                raidbots_tried = false;
+                cache.clear();
+            }
         }
-        std::thread::sleep(Duration::from_secs(2));
     }
 }
 
@@ -298,8 +356,10 @@ fn find_root_in(arg: Option<PathBuf>, starts: &[PathBuf], fallbacks: &[PathBuf])
     None
 }
 
-/// Finds the simming root: the folder holding `shared/raidbots`, searched upward from the
-/// executable and the current folder, then checked in persistent app data / platform fallbacks.
+/// Finds the simming root: explicit `--root`, then upward search for `shared/raidbots`,
+/// then platform fallbacks with `shared/raidbots`, and finally defaults to canonical persistent
+/// app data (`%LOCALAPPDATA%\NemSimCoach` / `~/Library/Application Support/NemSimCoach`),
+/// creating it automatically so `root` is never `None` on first launch.
 pub fn find_root(arg: Option<PathBuf>) -> Option<PathBuf> {
     let mut starts = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -319,7 +379,12 @@ pub fn find_root(arg: Option<PathBuf>) -> Option<PathBuf> {
             fallbacks.push(data_dir);
         }
     }
-    find_root_in(arg, &starts, &fallbacks)
+    if let Some(found) = find_root_in(arg, &starts, &fallbacks) {
+        return Some(found);
+    }
+    let default_root = app_data_dir()?;
+    let _ = std::fs::create_dir_all(&default_root);
+    Some(default_root)
 }
 
 #[cfg(test)]

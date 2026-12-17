@@ -4,7 +4,7 @@ use crate::items::{ItemDb, ItemInfo, SourceKind, from_source_fields};
 use crate::ksl::{self, KslItem};
 use crate::runs::{MetaEntry, Run, read_meta};
 use crate::simc_input::{ItemSpec, ProfilesetDef, parse_item_line, parse_profilesets};
-use crate::simc_json::{Stage, Tag, read_stage};
+use crate::simc_json::{SetOverrides, Stage, Tag, read_stage};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -130,10 +130,71 @@ pub struct Report {
     pub talents: String,
     pub ilevel: f64,
     pub baselines: BTreeMap<Tag, Baseline>,
+    pub scale_factors: BTreeMap<Tag, BTreeMap<String, f64>>,
     pub equipped: Vec<(String, String)>,
     pub rows: Vec<Row>,
     pub focus: Focus,
     pub stage_errors: Vec<String>,
+}
+
+impl Report {
+    /// Returns `(stage_label, sorted_weights)` for the active content focus when scale factors exist.
+    pub fn focus_scale_factors(&self) -> Option<(String, Vec<(String, f64)>)> {
+        if self.scale_factors.is_empty() {
+            return None;
+        }
+        let sort_map = |m: &BTreeMap<String, f64>| -> Vec<(String, f64)> {
+            let mut v: Vec<(String, f64)> = m
+                .iter()
+                .filter(|(k, val)| {
+                    val.is_finite()
+                        && **val > 0.0
+                        && !matches!(k.to_ascii_lowercase().as_str(), "dps" | "dpse")
+                })
+                .map(|(k, val)| (k.clone(), *val))
+                .collect();
+            v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            v
+        };
+        let pick_tag = |f: Focus| {
+            focus_tags(f)
+                .iter()
+                .copied()
+                .find(|t| self.scale_factors.contains_key(t))
+        };
+        let (label, weights) = match self.focus {
+            Focus::Both => match (pick_tag(Focus::MPlus), pick_tag(Focus::Raid)) {
+                (Some(m_tag), Some(r_tag)) => {
+                    let m_map = &self.scale_factors[&m_tag];
+                    let r_map = &self.scale_factors[&r_tag];
+                    let mut avg: BTreeMap<String, f64> = BTreeMap::new();
+                    for (k, &mv) in m_map {
+                        if let Some(&rv) = r_map.get(k) {
+                            avg.insert(k.clone(), (mv + rv) / 2.0);
+                        } else {
+                            avg.insert(k.clone(), mv);
+                        }
+                    }
+                    for (k, &rv) in r_map {
+                        avg.entry(k.clone()).or_insert(rv);
+                    }
+                    (format!("{} + {}", m_tag.short(), r_tag.short()), sort_map(&avg))
+                }
+                (Some(t), None) | (None, Some(t)) => {
+                    (t.long().to_string(), sort_map(&self.scale_factors[&t]))
+                }
+                (None, None) => {
+                    let (t, m) = self.scale_factors.iter().next()?;
+                    (t.long().to_string(), sort_map(m))
+                }
+            },
+            f => {
+                let tag = pick_tag(f).or_else(|| self.scale_factors.keys().next().copied())?;
+                (tag.long().to_string(), sort_map(&self.scale_factors[&tag]))
+            }
+        };
+        (!weights.is_empty()).then_some((label, weights))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -278,6 +339,9 @@ fn is_row_label(l: &str) -> bool {
 }
 
 fn origin_from_meta(m: &MetaEntry) -> Origin {
+    if m.kind == "combo" {
+        return Origin::Combo;
+    }
     if m.owned {
         return Origin::Owned;
     }
@@ -286,6 +350,49 @@ fn origin_from_meta(m: &MetaEntry) -> Origin {
         "upgrade" => Origin::Upgrade,
         "owned" | "bag" | "bags" => Origin::Owned,
         _ => Origin::Drop,
+    }
+}
+
+fn def_from_overrides(name: &str, ovr: &SetOverrides) -> ProfilesetDef {
+    let mut items = Vec::new();
+    for g in &ovr.gear {
+        if let Some(enc) = g.encoded_item.as_deref() {
+            let line = if enc.starts_with(&g.slot) && enc.contains('=') {
+                enc.to_string()
+            } else {
+                let tail = enc.split_once(',').map(|(_, t)| t).unwrap_or(enc);
+                format!("{}=,{tail}", g.slot)
+            };
+            if let Some(mut spec) = parse_item_line(&line) {
+                if spec.ilevel.is_none() {
+                    spec.ilevel = g.item_level;
+                }
+                items.push(spec);
+                continue;
+            }
+        }
+        let mut raw = format!(",id={}", g.item_id);
+        if let Some(ilvl) = g.item_level {
+            raw.push_str(&format!(",ilevel={ilvl}"));
+        }
+        items.push(ItemSpec {
+            slot: g.slot.clone(),
+            id: g.item_id,
+            ilevel: g.item_level,
+            raw,
+            ..Default::default()
+        });
+    }
+    let mut other = ovr.other.clone();
+    if let Some(r) = &ovr.race {
+        other.push(format!("race={r}"));
+    }
+    ProfilesetDef {
+        name: name.to_string(),
+        label: None,
+        items,
+        talents: ovr.talents.clone(),
+        other,
     }
 }
 
@@ -359,16 +466,27 @@ pub fn build_from_stages(
             )
         })
         .collect();
+    let scale_factors: BTreeMap<Tag, BTreeMap<String, f64>> = stages
+        .iter()
+        .filter(|(_, s)| !s.scale_factors.is_empty())
+        .map(|(t, s)| (*t, s.scale_factors.clone()))
+        .collect();
 
     // Profileset names in first-seen order across stages.
     let mut names: Vec<String> = Vec::new();
     let mut results: HashMap<(Tag, String), (f64, f64)> = HashMap::new();
+    let mut override_defs: HashMap<String, ProfilesetDef> = HashMap::new();
     for (tag, s) in &stages {
         for r in &s.sets {
             if !names.contains(&r.name) {
                 names.push(r.name.clone());
             }
             results.insert((*tag, r.name.clone()), (r.mean, r.err));
+            if let Some(ovr) = &r.overrides {
+                override_defs
+                    .entry(r.name.clone())
+                    .or_insert_with(|| def_from_overrides(&r.name, ovr));
+            }
         }
     }
 
@@ -386,7 +504,9 @@ pub fn build_from_stages(
     let mut rows: Vec<Row> = names
         .iter()
         .map(|n| {
-            let def = defs.and_then(|d| d.get(n));
+            let def = defs
+                .and_then(|d| d.get(n))
+                .or_else(|| override_defs.get(n));
             let m = meta.get(n);
             let mut deltas = BTreeMap::new();
             for (tag, b) in &baselines {
@@ -423,6 +543,7 @@ pub fn build_from_stages(
         talents,
         ilevel,
         baselines,
+        scale_factors,
         equipped,
         rows,
         focus,
@@ -538,7 +659,10 @@ fn make_row(
         origin = Origin::Combo;
     } else {
         title = label.clone().unwrap_or_else(|| pretty_name(name));
-        subtitle = def.map(|d| d.other.join(", ")).unwrap_or_default();
+        subtitle = def
+            .map(|d| d.other.join(", "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Unmapped · no gear/talent overrides in JSON".into());
         origin = Origin::Other;
     }
     let lname = name.to_lowercase();
@@ -775,5 +899,162 @@ mod tests {
         assert_eq!(pretty_name("bag_head_Miststalker334"), "Miststalker334");
         assert_eq!(pretty_name("T2d_Omn_CritOverload"), "T2d Omn CritOverload");
         assert_eq!(pretty_name("tal_Saved_Delve"), "Saved Delve");
+    }
+
+    #[test]
+    fn standalone_json2_classifies_gear_and_talents_and_carries_scale_factors() {
+        use crate::simc_json::parse_stage;
+        use std::time::SystemTime;
+
+        // 1. Standalone JSON2 gear + unmapped + scale_factors + both mean_std_dev & mean_stddev
+        let gear_json = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{
+                    "name": "Nemranger",
+                    "specialization": "Marksmanship Hunter",
+                    "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 100.0 } },
+                    "gear": { "finger1": { "name": "old_ring", "encoded_item": "old,id=100", "ilevel": 321 } },
+                    "scale_factors": { "Crit": 14.2, "Haste": 11.1, "Mastery": 13.4, "Vers": 8.5 }
+                }],
+                "profilesets": {
+                    "results": [
+                        {
+                            "name": "ring_swap_raidbots",
+                            "mean": 104000.0,
+                            "mean_std_dev": 80.0,
+                            "overrides": {
+                                "gear": {
+                                    "finger1": { "item_id": 158366, "item_level": 334 }
+                                }
+                            }
+                        },
+                        {
+                            "name": "unmapped_plain_set",
+                            "mean": 102000.0,
+                            "mean_stddev": 90.0
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let stage = parse_stage(gear_json).unwrap();
+        let mut stages = BTreeMap::new();
+        stages.insert(Tag::T1, stage);
+        let run = Run {
+            id: "standalone_gear".into(),
+            dir: PathBuf::new(),
+            stages: BTreeMap::new(),
+            meta: None,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let mut db = ItemDb::default();
+        db.insert(
+            158366,
+            ItemInfo {
+                name: "Charged Sandstone Band".into(),
+                kind: SourceKind::Dungeon,
+                instance: Some("Temple".into()),
+                boss: Some("Galvazzt".into()),
+            },
+        );
+        let inputs = Inputs::default();
+        let rep = build_from_stages(
+            &run,
+            stages,
+            Vec::new(),
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::Raid,
+        );
+        assert_eq!(rep.kind, RunKind::Gear);
+        // Scale factors flow through to Report
+        let (sw_label, sw) = rep.focus_scale_factors().unwrap();
+        assert_eq!(sw_label, "1 Target");
+        assert_eq!(sw[0].0, "Crit");
+        assert!((sw[0].1 - 14.2).abs() < 1e-6);
+        assert_eq!(sw[1].0, "Mastery");
+
+        // Gear override row resolved with ItemDb + slot + farm source
+        let gear_row = rep.rows.iter().find(|r| r.name == "ring_swap_raidbots").unwrap();
+        assert!(gear_row.mapped);
+        assert_eq!(gear_row.title, "Charged Sandstone Band");
+        assert_eq!(gear_row.slot.as_deref(), Some("finger1"));
+        assert_eq!(gear_row.item_id, Some(158366));
+        assert_eq!(gear_row.origin, Origin::Drop);
+        assert!(gear_row.score.unwrap().err > 0.0);
+        let farms = farm_sources(&rep);
+        assert_eq!(farms.len(), 1);
+        assert_eq!(farms[0].name, "Temple");
+
+        // Unmapped row preserves upstream mean_stddev uncertainty and flags unavailable detail
+        let unmapped = rep.rows.iter().find(|r| r.name == "unmapped_plain_set").unwrap();
+        assert!(!unmapped.mapped);
+        assert!(unmapped.subtitle.contains("Unmapped"));
+        assert!(unmapped.score.unwrap().err > 0.0);
+
+        // 2. Standalone JSON2 talent comparison (no .simc file)
+        let tal_json = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "DungeonSlice", "desired_targets": 1 },
+                "players": [{
+                    "name": "Nemreaper",
+                    "specialization": "Subtlety Rogue",
+                    "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 100.0 } }
+                }],
+                "profilesets": {
+                    "results": [
+                        {
+                            "name": "build_aoe_cleave",
+                            "mean": 105000.0,
+                            "mean_stddev": 75.0,
+                            "overrides": {
+                                "talents": "CUQA5HmDzx68KWyrW_AOE"
+                            }
+                        },
+                        {
+                            "name": "build_single_target",
+                            "mean": 99000.0,
+                            "mean_std_dev": 75.0,
+                            "overrides": {
+                                "talents": "CUQA5HmDzx68KWyrW_ST"
+                            }
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let t_stage = parse_stage(tal_json).unwrap();
+        let mut t_stages = BTreeMap::new();
+        t_stages.insert(Tag::Slice, t_stage);
+        let t_run = Run {
+            id: "standalone_talents".into(),
+            dir: PathBuf::new(),
+            stages: BTreeMap::new(),
+            meta: None,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let t_rep = build_from_stages(
+            &t_run,
+            t_stages,
+            Vec::new(),
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::MPlus,
+        );
+        assert_eq!(t_rep.kind, RunKind::Talents);
+        assert_eq!(t_rep.rows.len(), 2);
+        assert!(t_rep.rows.iter().all(|r| r.origin == Origin::Talent && r.mapped));
+        assert_eq!(
+            t_rep.rows[0].talents.as_deref(),
+            Some("CUQA5HmDzx68KWyrW_AOE")
+        );
+        assert!(t_rep.rows[0].score.unwrap().err > 0.0);
     }
 }

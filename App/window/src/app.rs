@@ -1,6 +1,15 @@
 //! Window state, the top bar, the right rail and page dispatch.
 use crate::draw::*;
-use crate::model::{self, CharData, Msg, RunData};
+use crate::engine_mgr::{
+    self, AppSettings, DataState, DetectedSimc, EngineJobHandle, EngineMsg, SimcJobHandle,
+    SimcMsg, SimcState, StartupSimcOutcome, copy,
+};
+use crate::model::{self, CharData, Msg, ReloadHandle, RunData};
+use crate::raidbots_import::{self, ImportJobHandle, ImportMsg};
+use crate::sim_runner::{self, SimJobHandle, SimMsg, SimRequest};
+use crate::sim_view::{
+    self, DownloadProgress, ErrorKind, InlineError, SimProgress, SimUiState,
+};
 use crate::theme::*;
 use eframe::egui::{self, Align2, Color32, Frame, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use engine::items::SourceKind;
@@ -22,15 +31,17 @@ pub enum Tab {
     Farm,
     Talents,
     Runs,
+    Sim,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Overview,
         Tab::Upgrades,
         Tab::Farm,
         Tab::Talents,
         Tab::Runs,
+        Tab::Sim,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -39,13 +50,18 @@ impl Tab {
             Tab::Farm => "Farm Targets",
             Tab::Talents => "Talents",
             Tab::Runs => "Runs",
+            Tab::Sim => "Sim & Import",
         }
     }
     pub fn parse(s: &str) -> Option<Tab> {
+        let norm = s.replace([' ', '&'], "");
+        if norm.eq_ignore_ascii_case("sim") || norm.eq_ignore_ascii_case("import") {
+            return Some(Tab::Sim);
+        }
         Tab::ALL.into_iter().find(|t| {
             t.label()
-                .replace(' ', "")
-                .eq_ignore_ascii_case(&s.replace(' ', ""))
+                .replace([' ', '&'], "")
+                .eq_ignore_ascii_case(&norm)
         })
     }
 }
@@ -67,13 +83,32 @@ struct Shot {
     done: Arc<Mutex<bool>>,
 }
 
+struct PendingSelect {
+    char_key: String,
+    run_id: String,
+    player: String,
+    import_stage: Option<Tag>,
+}
+
 pub struct App {
     rx: Option<Receiver<Msg>>,
+    reload: Option<ReloadHandle>,
     pub chars: Vec<CharData>,
     pub loaded: bool,
     pub raidbots: bool,
     pub status: String,
     pub root: Option<PathBuf>,
+    pub app_data: PathBuf,
+    pub settings: AppSettings,
+    pub sim_ui: SimUiState,
+    pub detected_simc: Option<DetectedSimc>,
+    pub pending_simc_candidate: Option<PathBuf>,
+    simc_job: Option<SimcJobHandle>,
+    data_job: Option<EngineJobHandle>,
+    sim_job: Option<SimJobHandle>,
+    import_job: Option<ImportJobHandle>,
+    pending_select: Option<PendingSelect>,
+    pending_toast: Option<String>,
     pub char_idx: usize,
     pub gear_sel: HashMap<String, String>,
     pub talent_sel: HashMap<String, String>,
@@ -90,11 +125,48 @@ pub struct App {
     applied_args: bool,
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(job) = self.sim_job.take() {
+            job.cancel();
+            drop(job);
+        }
+        if let Some(job) = self.simc_job.take() {
+            job.cancel();
+            drop(job);
+        }
+        if let Some(job) = self.data_job.take() {
+            job.cancel();
+            drop(job);
+        }
+        if let Some(job) = self.import_job.take() {
+            job.cancel();
+            drop(job);
+        }
+    }
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext, args: Args) -> App {
         install(&cc.egui_ctx);
         let root = model::find_root(args.root.clone());
-        let rx = root.clone().map(|r| model::start(r, cc.egui_ctx.clone()));
+        let app_data = model::app_data_dir()
+            .or_else(|| root.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let settings = AppSettings::load(&app_data);
+        let simc_job = Some(engine_mgr::start_startup_simc_check(
+            settings.custom_simc_path.clone(),
+            cc.egui_ctx.clone(),
+        ));
+        let mut sim_ui = SimUiState::default();
+        sim_ui.checking_simc = true;
+        let (rx, reload) = match root.clone() {
+            Some(r) => {
+                let (rx, rh) = model::start(r, cc.egui_ctx.clone());
+                (Some(rx), Some(rh))
+            }
+            None => (None, None),
+        };
         let focus = match args.focus.as_deref() {
             Some("raid") => Focus::Raid,
             Some("both") => Focus::Both,
@@ -102,11 +174,23 @@ impl App {
         };
         App {
             rx,
+            reload,
             chars: Vec::new(),
             loaded: false,
             raidbots: false,
             status: String::new(),
             root,
+            app_data,
+            settings,
+            sim_ui,
+            detected_simc: None,
+            pending_simc_candidate: None,
+            simc_job,
+            data_job: None,
+            sim_job: None,
+            import_job: None,
+            pending_select: None,
+            pending_toast: None,
             char_idx: 0,
             gear_sel: HashMap::new(),
             talent_sel: HashMap::new(),
@@ -132,25 +216,546 @@ impl App {
         }
     }
 
+    pub fn save_settings(&self) {
+        let _ = self.settings.save(&self.app_data);
+    }
+
+    pub fn simc_binary(&self) -> Option<PathBuf> {
+        self.detected_simc
+            .as_ref()
+            .map(|d| d.path.clone())
+            .filter(|p| p.is_file())
+    }
+
+    pub fn simc_ready(&self) -> bool {
+        self.simc_binary().is_some()
+    }
+
+    pub fn raidbots_files_ready(&self) -> bool {
+        self.raidbots
+            || self
+                .root
+                .as_deref()
+                .is_some_and(engine_mgr::raidbots_data_ready)
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        self.data_job.is_some()
+    }
+
+    pub fn is_sim_running(&self) -> bool {
+        self.sim_job.is_some()
+    }
+
+    pub fn simc_component_state(&self) -> SimcState {
+        if self.sim_ui.checking_simc {
+            return SimcState::Checking;
+        }
+        if let Some(d) = &self.detected_simc
+            && d.path.is_file()
+        {
+            return SimcState::Ready {
+                version: d.version.clone(),
+                path: d.path.clone(),
+                is_custom: d.is_custom,
+            };
+        }
+        if let Some(p) = &self.pending_simc_candidate
+            && p.is_file()
+        {
+            return SimcState::Unverified { path: p.clone() };
+        }
+        SimcState::NotFound
+    }
+
+    pub fn raidbots_component_state(&self) -> DataState {
+        if self.is_downloading() {
+            return DataState::Downloading;
+        }
+        if !self.raidbots_files_ready() {
+            return DataState::NotInstalled;
+        }
+        let date = self.settings.raidbots_date.clone().or_else(|| {
+            let p = self
+                .root
+                .as_ref()?
+                .join("shared")
+                .join("raidbots")
+                .join("rb_equippable-items.json");
+            std::fs::metadata(p).ok()?.modified().ok().map(ymd)
+        });
+        DataState::Ready(date)
+    }
+
+    pub fn begin_raidbots_download(&mut self, ctx: &egui::Context) {
+        if self.data_job.is_some() {
+            return;
+        }
+        let Some(root) = self.root.clone() else { return };
+        self.sim_ui.setup_error = None;
+        self.sim_ui.download_progress = Some(DownloadProgress {
+            stage: copy::STATUS_DOWNLOADING.into(),
+            done: 0,
+            total: None,
+        });
+        self.data_job = Some(engine_mgr::start_raidbots_data_download(root, ctx.clone()));
+    }
+
+    pub fn cancel_download(&mut self) {
+        if let Some(job) = self.data_job.take() {
+            job.cancel();
+        }
+        self.sim_ui.download_progress = None;
+    }
+
+    pub fn begin_simc_scan(&mut self, ctx: &egui::Context, user_triggered: bool) {
+        if self.simc_job.is_some() {
+            return;
+        }
+        if user_triggered {
+            self.sim_ui.setup_error = None;
+        }
+        self.sim_ui.checking_simc = true;
+        self.simc_job = Some(engine_mgr::start_simc_scan(
+            self.settings.custom_simc_path.clone(),
+            user_triggered,
+            ctx.clone(),
+        ));
+    }
+
+    pub fn pick_existing_simc(&mut self, ui: &Ui) {
+        if self.simc_job.is_some() {
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new();
+        #[cfg(windows)]
+        {
+            dialog = dialog
+                .set_title("Select SimulationCraft executable (simc.exe)")
+                .add_filter("SimulationCraft executable", &["exe"]);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            dialog = dialog.set_title("Select SimulationCraft (simc or SimulationCraft.app)");
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            dialog = dialog.set_title("Select SimulationCraft binary (simc)");
+        }
+        let Some(path) = dialog.pick_file() else {
+            return;
+        };
+        self.sim_ui.setup_error = None;
+        self.sim_ui.checking_simc = true;
+        self.simc_job = Some(engine_mgr::start_verify_simc_binary(path, ui.ctx().clone()));
+    }
+
+    pub fn verify_simc_candidate(&mut self, path: PathBuf, ctx: &egui::Context) {
+        if self.simc_job.is_some() {
+            return;
+        }
+        self.sim_ui.setup_error = None;
+        self.sim_ui.checking_simc = true;
+        self.simc_job = Some(engine_mgr::start_verify_simc_binary(path, ctx.clone()));
+    }
+
+    pub fn reset_custom_simc(&mut self, ctx: &egui::Context) {
+        if let Some(job) = self.simc_job.take() {
+            job.cancel();
+        }
+        self.settings.custom_simc_path = None;
+        self.save_settings();
+        self.detected_simc = None;
+        self.pending_simc_candidate = None;
+        self.sim_ui.checking_simc = true;
+        self.simc_job = Some(engine_mgr::start_startup_simc_check(None, ctx.clone()));
+    }
+
+    pub fn open_simc_download(&mut self, ui: &Ui) {
+        if let Err(e) = engine_mgr::open_simc_download_page() {
+            self.toast(ui, format!("Could not open browser: {e}"));
+        }
+    }
+
+    pub fn try_start_local_sim(&mut self, ctx: &egui::Context) {
+        if self.sim_job.is_some() {
+            return;
+        }
+        self.sim_ui.refresh_parsed_simc();
+        let Some(simc_bin) = self.simc_binary() else {
+            self.sim_ui.local_error = Some(InlineError {
+                message: copy::ERR_MISSING_SIMC.into(),
+                details: None,
+                kind: ErrorKind::MissingSimc,
+            });
+            return;
+        };
+        let parsed = match &self.sim_ui.parsed_cache {
+            Some(Ok(p)) => p.clone(),
+            _ => {
+                self.sim_ui.local_error = Some(InlineError {
+                    message: copy::ERR_INVALID_SIMC.into(),
+                    details: None,
+                    kind: ErrorKind::SimProcess,
+                });
+                return;
+            }
+        };
+        let Some(root) = self.root.clone() else { return };
+        self.sim_ui.local_error = None;
+        self.sim_ui.sim_progress = Some(SimProgress {
+            stage_idx: 1,
+            stage_total: self.sim_ui.stages.len().max(1),
+            stage_label: self
+                .sim_ui
+                .stages
+                .first()
+                .map(|t| t.long().to_string())
+                .unwrap_or_else(|| "1 Target".into()),
+            elapsed_secs: 0,
+            log_tail: Vec::new(),
+        });
+        let req = SimRequest {
+            simc_bin,
+            root,
+            parsed,
+            sim_type: self.sim_ui.sim_type,
+            drop_ilvl: (self.sim_ui.sim_type == sim_runner::SimType::Droptimizer)
+                .then_some(self.sim_ui.drop_ilvl),
+            stages: self.sim_ui.stages.clone(),
+        };
+        self.sim_job = Some(sim_runner::start_local_sim(req, ctx.clone()));
+    }
+
+    pub fn cancel_local_sim(&mut self) {
+        if let Some(job) = self.sim_job.take() {
+            job.cancel();
+        }
+        self.sim_ui.sim_progress = None;
+        self.pending_toast = Some(copy::ERR_CANCELLED.into());
+    }
+
+    pub fn try_start_raidbots_import(&mut self, ctx: &egui::Context) {
+        if self.import_job.is_some() {
+            return;
+        }
+        let Some(root) = self.root.clone() else { return };
+        self.sim_ui.import_error = None;
+        self.sim_ui.importing_url = true;
+        self.import_job = Some(raidbots_import::start_raidbots_url_import(
+            self.sim_ui.raidbots_url.clone(),
+            root,
+            ctx.clone(),
+        ));
+    }
+
+    pub fn pick_and_import_local_json(&mut self, ui: &Ui) {
+        if self.import_job.is_some() {
+            return;
+        }
+        let Some(root) = self.root.clone() else { return };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Open SimulationCraft or Raidbots JSON report")
+            .add_filter("JSON report", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.sim_ui.import_error = None;
+        self.sim_ui.importing_local = true;
+        self.import_job = Some(raidbots_import::start_local_json_import(
+            path,
+            root,
+            ui.ctx().clone(),
+        ));
+    }
+
     fn poll(&mut self) {
-        let Some(rx) = &self.rx else { return };
-        while let Ok(m) = rx.try_recv() {
-            match m {
-                Msg::Snapshot(s) => {
-                    self.chars = s.chars;
-                    self.raidbots = s.raidbots;
-                    self.loaded = true;
-                    let f = self.focus;
-                    for c in &mut self.chars {
-                        for r in &mut c.runs {
-                            rank::refocus(&mut r.report, f);
+        // 1. Poll background model snapshots
+        let mut got_snapshot = false;
+        if let Some(rx) = &self.rx {
+            while let Ok(m) = rx.try_recv() {
+                match m {
+                    Msg::Snapshot(s) => {
+                        self.chars = s.chars;
+                        self.raidbots = s.raidbots;
+                        self.loaded = true;
+                        let f = self.focus;
+                        for c in &mut self.chars {
+                            for r in &mut c.runs {
+                                rank::refocus(&mut r.report, f);
+                            }
                         }
+                        self.char_idx = self.char_idx.min(self.chars.len().saturating_sub(1));
+                        got_snapshot = true;
                     }
-                    self.char_idx = self.char_idx.min(self.chars.len().saturating_sub(1));
+                    Msg::Status(s) => self.status = s,
                 }
-                Msg::Status(s) => self.status = s,
             }
         }
+        if got_snapshot {
+            self.try_apply_pending_select();
+        }
+
+        // 2a. Poll background simc scanner / verifier
+        let mut simc_finished = false;
+        if let Some(job) = &self.simc_job {
+            while let Ok(msg) = job.rx.try_recv() {
+                match msg {
+                    SimcMsg::StartupDone { outcome } => {
+                        self.sim_ui.checking_simc = false;
+                        simc_finished = true;
+                        match outcome {
+                            StartupSimcOutcome::Verified(d) => {
+                                self.settings.simc_version_banner = Some(d.banner.clone());
+                                self.save_settings();
+                                self.detected_simc = Some(d);
+                                self.pending_simc_candidate = None;
+                                self.sim_ui.local_error = None;
+                                if self
+                                    .sim_ui
+                                    .setup_error
+                                    .as_ref()
+                                    .is_some_and(|e| e.kind == ErrorKind::MissingSimc)
+                                {
+                                    self.sim_ui.setup_error = None;
+                                }
+                            }
+                            StartupSimcOutcome::UnverifiedCandidate(path) => {
+                                self.detected_simc = None;
+                                self.pending_simc_candidate = Some(path);
+                            }
+                            StartupSimcOutcome::NotFound => {
+                                self.detected_simc = None;
+                                self.pending_simc_candidate = None;
+                            }
+                        }
+                    }
+                    SimcMsg::ScanDone {
+                        detected,
+                        user_triggered,
+                    } => {
+                        self.sim_ui.checking_simc = false;
+                        simc_finished = true;
+                        match detected {
+                            Some(d) => {
+                                self.settings.custom_simc_path = Some(d.path.clone());
+                                self.settings.simc_version_banner = Some(d.banner.clone());
+                                self.save_settings();
+                                self.detected_simc = Some(d);
+                                self.pending_simc_candidate = None;
+                                self.sim_ui.local_error = None;
+                                if self
+                                    .sim_ui
+                                    .setup_error
+                                    .as_ref()
+                                    .is_some_and(|e| e.kind == ErrorKind::MissingSimc)
+                                {
+                                    self.sim_ui.setup_error = None;
+                                }
+                                if user_triggered {
+                                    self.pending_toast =
+                                        Some("SimulationCraft detected and verified".into());
+                                }
+                            }
+                            None => {
+                                self.detected_simc = None;
+                                self.pending_simc_candidate = None;
+                                if user_triggered {
+                                    self.pending_toast = Some(
+                                        "SimulationCraft not found — install it or browse to simc"
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    SimcMsg::VerifyDone { result } => {
+                        self.sim_ui.checking_simc = false;
+                        simc_finished = true;
+                        match result {
+                            Ok(d) => {
+                                self.settings.custom_simc_path = Some(d.path.clone());
+                                self.settings.simc_version_banner = Some(d.banner.clone());
+                                self.save_settings();
+                                self.detected_simc = Some(d);
+                                self.pending_simc_candidate = None;
+                                self.sim_ui.setup_error = None;
+                                self.sim_ui.local_error = None;
+                                self.pending_toast =
+                                    Some("SimulationCraft binary verified and saved".into());
+                            }
+                            Err(e) => {
+                                self.sim_ui.setup_error = Some(InlineError {
+                                    message: copy::ERR_MISSING_SIMC.into(),
+                                    details: Some(e),
+                                    kind: ErrorKind::MissingSimc,
+                                });
+                            }
+                        }
+                    }
+                    SimcMsg::Cancelled => {
+                        self.sim_ui.checking_simc = false;
+                        simc_finished = true;
+                    }
+                }
+            }
+        }
+        if simc_finished {
+            self.simc_job = None;
+        }
+
+        // 2b. Poll Raidbots static item data HTTPS downloader
+        let mut data_finished = false;
+        if let Some(job) = &self.data_job {
+            while let Ok(msg) = job.rx.try_recv() {
+                match msg {
+                    EngineMsg::Progress { stage, done, total } => {
+                        self.sim_ui.download_progress = Some(DownloadProgress { stage, done, total });
+                    }
+                    EngineMsg::DownloadDone { raidbots_date } => {
+                        data_finished = true;
+                        self.sim_ui.download_progress = None;
+                        self.sim_ui.setup_error = None;
+                        self.settings.raidbots_date = Some(raidbots_date);
+                        self.save_settings();
+                        if let Some(r) = &self.reload {
+                            r.trigger(true);
+                        }
+                        if self.simc_ready() && self.raidbots_files_ready() {
+                            self.sim_ui.setup_expanded = Some(false);
+                        }
+                        self.pending_toast = Some("Raidbots item data ready".into());
+                    }
+                    EngineMsg::Failed { message, details } => {
+                        data_finished = true;
+                        self.sim_ui.download_progress = None;
+                        self.sim_ui.setup_error = Some(InlineError {
+                            message,
+                            details: Some(details),
+                            kind: ErrorKind::Download,
+                        });
+                    }
+                    EngineMsg::Cancelled => {
+                        data_finished = true;
+                        self.sim_ui.download_progress = None;
+                    }
+                }
+            }
+        }
+        if data_finished {
+            self.data_job = None;
+        }
+
+        // 3. Poll local sim runner
+        let mut sim_finished = false;
+        if let Some(job) = &self.sim_job {
+            while let Ok(msg) = job.rx.try_recv() {
+                match msg {
+                    SimMsg::Progress {
+                        stage_idx,
+                        stage_total,
+                        stage_label,
+                        elapsed_secs,
+                        log_tail,
+                    } => {
+                        self.sim_ui.sim_progress = Some(SimProgress {
+                            stage_idx,
+                            stage_total,
+                            stage_label,
+                            elapsed_secs,
+                            log_tail,
+                        });
+                    }
+                    SimMsg::Completed {
+                        char_key,
+                        run_id,
+                        player,
+                    } => {
+                        sim_finished = true;
+                        self.sim_ui.sim_progress = None;
+                        self.sim_ui.local_error = None;
+                        self.pending_select = Some(PendingSelect {
+                            char_key,
+                            run_id,
+                            player,
+                            import_stage: None,
+                        });
+                        if let Some(r) = &self.reload {
+                            r.trigger(false);
+                        }
+                    }
+                    SimMsg::Cancelled => {
+                        sim_finished = true;
+                        self.sim_ui.sim_progress = None;
+                        self.pending_toast = Some(copy::ERR_CANCELLED.into());
+                    }
+                    SimMsg::Failed { message, details } => {
+                        sim_finished = true;
+                        self.sim_ui.sim_progress = None;
+                        self.sim_ui.local_error = Some(InlineError {
+                            message,
+                            details: Some(details),
+                            kind: ErrorKind::SimProcess,
+                        });
+                    }
+                }
+            }
+        }
+        if sim_finished {
+            self.sim_job = None;
+        }
+
+        // 4. Poll Raidbots URL importer
+        let mut import_finished = false;
+        if let Some(job) = &self.import_job {
+            while let Ok(msg) = job.rx.try_recv() {
+                match msg {
+                    ImportMsg::Done(res) => {
+                        import_finished = true;
+                        self.sim_ui.importing_url = false;
+                        self.sim_ui.importing_local = false;
+                        self.sim_ui.import_error = None;
+                        self.pending_select = Some(PendingSelect {
+                            char_key: res.char_key,
+                            run_id: res.run_id,
+                            player: res.player,
+                            import_stage: Some(res.tag),
+                        });
+                        if let Some(r) = &self.reload {
+                            r.trigger(false);
+                        }
+                    }
+                    ImportMsg::Failed {
+                        message,
+                        details,
+                        is_local,
+                    } => {
+                        import_finished = true;
+                        self.sim_ui.importing_url = false;
+                        self.sim_ui.importing_local = false;
+                        self.sim_ui.import_error = Some(InlineError {
+                            message,
+                            details: Some(details),
+                            kind: if is_local {
+                                ErrorKind::LocalJson
+                            } else {
+                                ErrorKind::RaidbotsFetch
+                            },
+                        });
+                    }
+                    ImportMsg::Cancelled => {
+                        import_finished = true;
+                        self.sim_ui.importing_url = false;
+                        self.sim_ui.importing_local = false;
+                    }
+                }
+            }
+        }
+        if import_finished {
+            self.import_job = None;
+        }
+
         if self.loaded && !self.applied_args {
             self.applied_args = true;
             if let Some(c) = &self.args.character
@@ -162,7 +767,57 @@ impl App {
                 let key = ch.key.clone();
                 self.gear_sel.insert(key, r);
             }
+            if self.args.tab.is_none() && self.chars.is_empty() {
+                self.tab = Tab::Sim;
+            }
         }
+    }
+
+    fn try_apply_pending_select(&mut self) {
+        let Some(pending) = self.pending_select.as_ref() else {
+            return;
+        };
+        let Some(ci) = self.chars.iter().position(|c| {
+            c.key == pending.char_key && c.runs.iter().any(|r| r.run.id == pending.run_id)
+        }) else {
+            return;
+        };
+        let pending = self.pending_select.take().unwrap();
+        self.char_idx = ci;
+        let run_kind = self.chars[ci]
+            .find(&pending.run_id)
+            .map(|r| r.report.kind);
+        let top_gain_txt = self.chars[ci]
+            .find(&pending.run_id)
+            .and_then(|r| rank::top_action(&r.report))
+            .and_then(|row| row.score)
+            .map(|s| format!(" ({})", gain_text(s.pct)))
+            .unwrap_or_default();
+
+        match run_kind {
+            Some(rank::RunKind::Talents) => {
+                self.talent_sel
+                    .insert(pending.char_key.clone(), pending.run_id.clone());
+                self.tab = Tab::Talents;
+            }
+            _ => {
+                self.gear_sel
+                    .insert(pending.char_key.clone(), pending.run_id.clone());
+                self.tab = Tab::Overview;
+            }
+        }
+        self.expanded = None;
+        self.slot_filter = None;
+        let toast_msg = if let Some(tag) = pending.import_stage {
+            format!(
+                "Report imported — {} ({}){top_gain_txt}",
+                pending.player,
+                tag.long()
+            )
+        } else {
+            format!("Sim ready — {}{top_gain_txt}", pending.player)
+        };
+        self.pending_toast = Some(toast_msg);
     }
 
     pub fn set_focus(&mut self, f: Focus) {
@@ -365,6 +1020,9 @@ impl eframe::App for App {
             ctx.set_zoom_factor(zoom);
         }
         self.poll();
+        if let Some(t) = self.pending_toast.take() {
+            self.toast(ui, t);
+        }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG))
             .show(ui, |ui| {
@@ -374,17 +1032,33 @@ impl eframe::App for App {
                 at(ui, rail, |ui| self.rail(ui, rail));
                 let top = Rect::from_min_size(main.min, vec2(main.width(), TOP_H));
                 at(ui, top, |ui| self.top_bar(ui, top));
+                let mut body_top = top.bottom();
+                if self.tab != Tab::Sim
+                    && !self.chars.is_empty()
+                    && !self.settings.setup_banner_dismissed
+                    && ((!self.simc_ready() && !self.sim_ui.checking_simc)
+                        || !self.raidbots_files_ready())
+                {
+                    let banner_r = Rect::from_min_size(
+                        pos2(main.left() + PAD, body_top),
+                        vec2(main.width() - 2.0 * PAD, 44.0),
+                    );
+                    let shown = at(ui, banner_r, |ui| sim_view::draw_setup_banner(self, ui));
+                    if shown {
+                        body_top += 54.0;
+                    }
+                }
                 let body = Rect::from_min_max(
-                    pos2(main.left() + PAD, top.bottom()),
+                    pos2(main.left() + PAD, body_top),
                     pos2(main.right() - PAD, main.bottom() - PAD),
                 );
                 at(ui, body, |ui| {
-                    if self.root.is_none() {
-                        empty(ui, body, "Simming folder not found", "Start the app from inside the simming folder, place shared/raidbots in your app data folder, or pass --root <folder>.");
+                    if self.tab == Tab::Sim {
+                        sim_view::draw_sim_page(self, ui, body);
                     } else if !self.loaded {
                         empty(ui, body, "Reading sim results…", "");
                     } else if self.chars.is_empty() {
-                        empty(ui, body, "No sim results yet", "Run a sim so that <class>/<character>/sims/out/ holds SimC JSON files, then they appear here.");
+                        sim_view::draw_sim_page(self, ui, body);
                     } else {
                         match self.tab {
                             Tab::Overview => crate::views::overview(self, ui, body),
@@ -392,6 +1066,7 @@ impl eframe::App for App {
                             Tab::Farm => crate::views::farm(self, ui, body),
                             Tab::Talents => crate::views::talents(self, ui, body),
                             Tab::Runs => crate::views::runs(self, ui, body),
+                            Tab::Sim => sim_view::draw_sim_page(self, ui, body),
                         }
                     }
                 });
@@ -440,17 +1115,79 @@ impl App {
         let p = ui.painter().clone();
         let mut x = r.left() + PAD;
         let y0 = r.top() + 14.0;
+        let compact = r.width() < 920.0;
         for t in Tab::ALL {
-            let w = tab_width(&p, t.label());
+            let w = if compact {
+                tab_width(&p, t.label()) - 8.0
+            } else {
+                tab_width(&p, t.label())
+            };
             let tr = Rect::from_min_size(pos2(x, y0), vec2(w, 34.0));
             if tab(ui, tr, t.label(), self.tab == t, t.label()).clicked() {
                 self.tab = t;
             }
             x += w + 2.0;
         }
+
+        // Rightmost: compact Engine Status Dot pill (green "simc ✓", orange "Sync…/Scan…", or amber "Setup").
+        let engine_ok = self.simc_ready() && self.raidbots_files_ready();
+        let status_label = if self.is_downloading() {
+            "Sync…"
+        } else if self.sim_ui.checking_simc {
+            "Scan…"
+        } else if engine_ok {
+            "simc ✓"
+        } else {
+            "Setup"
+        };
+        let dot_col = if self.is_downloading() || self.sim_ui.checking_simc {
+            ORANGE
+        } else if engine_ok {
+            WIN
+        } else {
+            GOLD
+        };
+        let label_g = p.layout_no_wrap(status_label.to_owned(), monob(11.5), dot_col);
+        let pill_w = label_g.size().x + 26.0;
+        let pill_r = Rect::from_min_size(
+            pos2(r.right() - PAD - pill_w, y0 + 4.0),
+            vec2(pill_w, 26.0),
+        );
+        let status_resp = ui
+            .interact(pill_r, ui.scope_id().with("engine-dot"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if engine_ok {
+                "SimulationCraft & Raidbots item data ready — click to manage"
+            } else {
+                "SimulationCraft or Raidbots item data needs setup — click to configure"
+            });
+        p.rect_filled(
+            pill_r,
+            4.0,
+            if status_resp.hovered() { SURFACE2 } else { WELL },
+        );
+        p.rect_stroke(
+            pill_r,
+            4.0,
+            Stroke::new(1.0, dot_col.gamma_multiply(0.55)),
+            StrokeKind::Inside,
+        );
+        p.circle_filled(pos2(pill_r.left() + 10.0, pill_r.center().y), 3.5, dot_col);
+        p.galley(
+            pos2(pill_r.left() + 18.0, pill_r.center().y - label_g.size().y / 2.0),
+            label_g,
+            dot_col,
+        );
+        if status_resp.clicked() {
+            self.tab = Tab::Sim;
+            if !engine_ok {
+                self.sim_ui.setup_expanded = Some(true);
+            }
+        }
+
         let items = ["M+", "Raid", "Both"];
-        let sw = segmented_width(&p, &items).max(148.0);
-        let sr = Rect::from_min_size(pos2(r.right() - PAD - sw, y0 + 3.0), vec2(sw, 28.0));
+        let sw = segmented_width(&p, &items).max(144.0);
+        let sr = Rect::from_min_size(pos2(pill_r.left() - 10.0 - sw, y0 + 3.0), vec2(sw, 28.0));
         let on = match self.focus {
             Focus::MPlus => 0,
             Focus::Raid => 1,
@@ -459,16 +1196,17 @@ impl App {
         if let Some(i) = segmented(ui, sr, &items, on, "focus") {
             self.set_focus([Focus::MPlus, Focus::Raid, Focus::Both][i]);
         }
-        let lr = text_at(
-            &p,
-            pos2(sr.left() - 12.0, sr.center().y),
-            Align2::RIGHT_CENTER,
-            "RANK BY",
-            semi(12.0),
-            INK2,
-            90.0,
-        );
-        let _ = lr;
+        if !compact {
+            let _ = text_at(
+                &p,
+                pos2(sr.left() - 10.0, sr.center().y),
+                Align2::RIGHT_CENTER,
+                "RANK BY",
+                semi(12.0),
+                INK2,
+                90.0,
+            );
+        }
     }
 
     fn rail(&mut self, ui: &mut Ui, r: Rect) {

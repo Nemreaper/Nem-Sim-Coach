@@ -5,7 +5,11 @@
 //! Desktop window for the Nem Sim Coach engine.
 mod app;
 mod draw;
+mod engine_mgr;
 mod model;
+mod raidbots_import;
+mod sim_runner;
+mod sim_view;
 mod theme;
 mod views;
 

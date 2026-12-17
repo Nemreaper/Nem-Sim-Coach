@@ -96,6 +96,9 @@ impl ItemDb {
     pub fn get(&self, id: u32) -> Option<&ItemInfo> {
         self.by_id.get(&id)
     }
+    pub fn insert(&mut self, id: u32, info: ItemInfo) {
+        self.by_id.insert(id, info);
+    }
     pub fn len(&self) -> usize {
         self.by_id.len()
     }

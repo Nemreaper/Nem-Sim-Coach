@@ -1,12 +1,12 @@
 # Nem Sim Coach
 
-Read-only desktop viewer that turns your SimulationCraft `json2` output into ranked upgrades, farm targets, KeystoneLoot strings, and talent comparisons.
+Desktop app that runs local SimulationCraft sims or imports Raidbots reports into ranked upgrades, farm targets, KeystoneLoot strings, and talent comparisons.
 
 ![Windows x64](https://img.shields.io/badge/Windows-x64-2B7FFF?style=flat-square&labelColor=14181F&logo=windows&logoColor=white)
 ![macOS Universal](https://img.shields.io/badge/macOS-Universal_(Apple_Silicon_%26_Intel)-3A4252?style=flat-square&labelColor=14181F&logo=apple&logoColor=white)
 [![Latest Release](https://img.shields.io/github/v/release/Nemreaper/Nem-Sim-Coach?style=flat-square&label=Release&labelColor=14181F&color=FF6A00)](https://github.com/Nemreaper/Nem-Sim-Coach/releases/latest)
 
-[Download (Windows & macOS)](https://github.com/Nemreaper/Nem-Sim-Coach/releases/latest) · [Install guide](#download-and-install) · [Folder layout](#usage) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
+[Download (Windows & macOS)](https://github.com/Nemreaper/Nem-Sim-Coach/releases/latest) · [Install guide](#download-and-install) · [Usage](#usage) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
 
 ![Nem Sim Coach cover showing the Overview and Upgrades views of a real scan](images/cover.png)
 
@@ -34,8 +34,6 @@ Grab the latest release for your OS from [GitHub Releases](https://github.com/Ne
 | **Windows** (`x64`) | `Nem-Sim-Coach-vX.Y.Z-windows-x64.zip` | Extract anywhere and run `NemSimCoach.exe` (portable, no installer) |
 | **macOS** (`Universal` — Apple Silicon & Intel) | `Nem-Sim-Coach-vX.Y.Z-macos-universal.zip` | Unzip and drag `Nem Sim Coach.app` into **Applications** |
 
-The Windows release includes two standalone binaries (`NemSimCoach.exe` for the desktop window and `simcoach.exe` for CLI reports: `simcoach report <char-dir> <run-id> [m+|raid|both] [--raidbots <dir>]`).
-
 > [!NOTE]
 > **First launch on macOS (10 seconds):** These community builds aren't Apple-notarized, so macOS Gatekeeper may warn the first time you open the app.
 > 1. **Right-click** `Nem Sim Coach.app` → **Open** (or open **System Settings → Privacy & Security → Open Anyway** on macOS Sequoia).
@@ -56,13 +54,32 @@ This builds `NemSimCoach` and `simcoach` under `App/target/release/`.
 
 ## Usage
 
-The app is read-only: it reads your local SimulationCraft output without running sims or changing gear. No sim results or Raidbots static data are bundled in this repo.
+Everything runs locally with no account required. Neither SimulationCraft nor Raidbots static item data is bundled in this repo.
 
-1. Run SimulationCraft with `json2` output and place the files under `<class>/<character>/sims/out/` using the layout below.
-2. Launch `NemSimCoach --root <folder>` (or let it search upward for `shared/raidbots`).
+1. Launch Nem Sim Coach and click **Download Raidbots Data** (one-click HTTPS download for item names and drop sources). For local sims, Nem Sim Coach auto-detects an existing SimulationCraft install on Windows and macOS; if you don't have it yet, click **Get SimulationCraft** to install the official build from `simulationcraft.org`, then click **Re-scan** (or pick **Browse local simc…**).
+2. Open **Sim & Import**, then choose either path:
+   - **Run Local Sim:** Paste your in-game `/simc` addon output, pick your mode (**Top Gear**, **Droptimizer** with Track/Item Level selector, **Quick Sim**, or **Stat Weights**), and click **Run Local Sim**.
+   - **Import Raidbots Report:** Paste a public `https://www.raidbots.com/simbot/report/...` link and click **Import Report**, or click **Open local JSON…** for an existing `json2` file.
 3. Pick **M+**, **Raid**, or **Both** in the **RANK BY** switch, then inspect **Overview**, **Upgrades**, **Farm Targets**, **Talents**, or **Runs**.
 
-### Folder layout
+### Views
+
+- **Overview:** Top single action, biggest gains, and next dungeons or bosses to farm.
+- **Upgrades:** Every candidate ranked by % DPS change with error range and a noise flag (gains smaller than 2x combined error).
+- **Farm Targets:** Drops grouped by dungeon or raid boss, with a KeystoneLoot v3 import string built from checked items.
+- **Talents:** Ranked talent profilesets with copy buttons.
+- **Runs:** Every sim run detected on disk.
+
+## CLI & power-user workflow (optional)
+
+If you already manage SimulationCraft runs on disk, the Windows release also includes a standalone `simcoach.exe` CLI binary alongside `NemSimCoach.exe` (or build both from source):
+
+```sh
+simcoach report <char-dir> <run-id> [m+|raid|both] [--raidbots <dir>]
+NemSimCoach --root <folder>
+```
+
+Expected folder layout when pointing `--root` at an existing workspace:
 
 ```text
 <root>/
@@ -72,14 +89,6 @@ The app is read-only: it reads your local SimulationCraft output without running
     sims/*.simc                 SimC inputs with profilesets
     sims/out/<run>_<tag>.json   SimC json2 output (tag = 1t, 5t, 8t, rt, ds)
 ```
-
-### Views
-
-- **Overview:** Top single action, biggest gains, and next dungeons or bosses to farm.
-- **Upgrades:** Every candidate ranked by % DPS change with error range and a noise flag (gains smaller than 2x combined error).
-- **Farm Targets:** Drops grouped by dungeon or raid boss, with a KeystoneLoot v3 import string built from checked items.
-- **Talents:** Ranked talent profilesets with copy buttons.
-- **Runs:** Every sim run detected on disk.
 
 ## More Nem projects
 
@@ -95,3 +104,5 @@ The app is read-only: it reads your local SimulationCraft output without running
 ## License
 
 MIT License. See [LICENSE](LICENSE). Bundled fonts (Barlow and IBM Plex Mono) use the SIL Open Font License (`App/licenses/`).
+
+Official [SimulationCraft](https://github.com/simulationcraft/simc) builds are licensed under the **GPL-3.0**, installed separately from official [simulationcraft.org](https://www.simulationcraft.org/download.html) and auto-detected locally. Raidbots static item data is provided by [Raidbots](https://www.raidbots.com/) and downloaded over HTTPS into your local app data folder on demand. Neither is bundled in this repository or its release archives.
