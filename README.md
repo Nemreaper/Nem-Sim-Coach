@@ -2,7 +2,11 @@
 
 Read-only desktop viewer that turns your SimulationCraft `json2` output into ranked upgrades, farm targets, KeystoneLoot strings, and talent comparisons.
 
-[Download latest release](https://github.com/Nemreaper/Nem-Sim-Coach/releases/latest) · [Folder layout](#usage) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
+![Windows x64](https://img.shields.io/badge/Windows-x64-2B7FFF?style=flat-square&labelColor=14181F&logo=windows&logoColor=white)
+![macOS Universal](https://img.shields.io/badge/macOS-Universal_(Apple_Silicon_%26_Intel)-3A4252?style=flat-square&labelColor=14181F&logo=apple&logoColor=white)
+[![Latest Release](https://img.shields.io/github/v/release/Nemreaper/Nem-Sim-Coach?style=flat-square&label=Release&labelColor=14181F&color=FF6A00)](https://github.com/Nemreaper/Nem-Sim-Coach/releases/latest)
+
+[Download (Windows & macOS)](https://github.com/Nemreaper/Nem-Sim-Coach/releases/latest) · [Install guide](#download-and-install) · [Folder layout](#usage) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
 
 ![Nem Sim Coach cover showing the Overview and Upgrades views of a real scan](images/cover.png)
 
@@ -23,17 +27,27 @@ Read-only desktop viewer that turns your SimulationCraft `json2` output into ran
 
 ## Download and install
 
-Download the portable Windows x64 ZIP from [GitHub Releases](https://github.com/Nemreaper/Nem-Sim-Coach/releases/latest) and extract it to any folder.
+Grab the latest release for your OS from [GitHub Releases](https://github.com/Nemreaper/Nem-Sim-Coach/releases/latest):
 
-The archive contains two standalone binaries:
-- `NemSimCoach.exe` for the desktop window
-- `simcoach.exe` for CLI reports: `simcoach report <char-dir> <run-id> [m+|raid|both] [--raidbots <dir>]`
+| Platform | Download File | Install & Run |
+|---|---|---|
+| **Windows** (`x64`) | `Nem-Sim-Coach-vX.Y.Z-windows-x64.zip` | Extract anywhere and run `NemSimCoach.exe` (portable, no installer) |
+| **macOS** (`Universal` — Apple Silicon & Intel) | `Nem-Sim-Coach-vX.Y.Z-macos-universal.zip` | Unzip and drag `Nem Sim Coach.app` into **Applications** |
+
+The Windows release includes two standalone binaries (`NemSimCoach.exe` for the desktop window and `simcoach.exe` for CLI reports: `simcoach report <char-dir> <run-id> [m+|raid|both] [--raidbots <dir>]`).
+
+> [!NOTE]
+> **First launch on macOS (10 seconds):** These community builds aren't Apple-notarized, so macOS Gatekeeper may warn the first time you open the app.
+> 1. **Right-click** `Nem Sim Coach.app` → **Open** (or open **System Settings → Privacy & Security → Open Anyway** on macOS Sequoia).
+> 2. If macOS still says the app cannot be verified, run once in Terminal: `xattr -cr "/Applications/Nem Sim Coach.app"`
+>
+> **Windows SmartScreen:** If Windows warns on first run, click **More info** → **Run anyway**.
 
 ### Build from source
 
 Requires **Rust 1.96 or newer**.
 
-```powershell
+```sh
 cd App
 cargo build --release
 ```

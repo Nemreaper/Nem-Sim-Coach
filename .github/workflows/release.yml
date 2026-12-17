@@ -1,0 +1,351 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version label (e.g. v0.2.0 or 0.2.0). Defaults to App/window/Cargo.toml version."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "App -> target"
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $raw = if ($null -ne $env:INPUT_VERSION) { $env:INPUT_VERSION.Trim() } else { "" }
+          if ([string]::IsNullOrEmpty($raw)) {
+            if ($env:REF_TYPE -eq "tag") {
+              $raw = $env:REF_NAME.Trim()
+            } else {
+              $cargo = Get-Content -Raw "App/window/Cargo.toml"
+              if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
+                $raw = $Matches[1].Trim()
+              } else {
+                throw "Could not determine version from App/window/Cargo.toml"
+              }
+            }
+          }
+          $version = $raw -creplace '^v', ''
+          if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$') {
+            throw "Invalid version '$raw': expected 3-component ASCII version with optional lowercase 'v' prefix and prerelease/build suffix (e.g. v0.2.0 or 0.2.0-rc.1)"
+          }
+          $plistVersion = ($version -csplit '[-+]', 2)[0]
+          if ($plistVersion -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Invalid numeric version '$plistVersion' derived from '$raw'"
+          }
+          $tag = "v$version"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "plist_version=$plistVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Run tests
+        working-directory: App
+        run: cargo test
+
+      - name: Build release binaries
+        working-directory: App
+        run: cargo build --release
+
+      - name: Package Windows x64 ZIP
+        shell: pwsh
+        env:
+          VERSION_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:VERSION_TAG
+          $stage = Join-Path $env:RUNNER_TEMP "Nem-Sim-Coach-windows-x64"
+          $dist = Join-Path $PWD "dist"
+          New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage "licenses"), $dist | Out-Null
+
+          Copy-Item "App/target/release/NemSimCoach.exe" -Destination $stage
+          Copy-Item "App/target/release/simcoach.exe" -Destination $stage
+          Copy-Item "LICENSE" -Destination $stage
+          Copy-Item "App/licenses/*" -Destination (Join-Path $stage "licenses")
+
+          $zipPath = Join-Path $dist "Nem-Sim-Coach-$tag-windows-x64.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-Item $zipPath
+
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nem-Sim-Coach-windows-x64
+          path: dist/Nem-Sim-Coach-*-windows-x64.zip
+          retention-days: 14
+          if-no-files-found: error
+
+  macos-universal:
+    name: macOS Universal
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "App -> target"
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          trim() {
+            printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+          }
+          raw="$(trim "${INPUT_VERSION:-}")"
+          if [[ -z "${raw}" ]]; then
+            if [[ "${REF_TYPE}" == "tag" ]]; then
+              raw="$(trim "${REF_NAME:-}")"
+            else
+              raw="$(trim "$(sed -nE 's/^version = "([^"]+)"/\1/p' App/window/Cargo.toml | head -n 1)")"
+              if [[ -z "${raw}" ]]; then
+                echo "Could not determine version from App/window/Cargo.toml" >&2
+                exit 1
+              fi
+            fi
+          fi
+          version="${raw#v}"
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version '${raw}': expected 3-component ASCII version with optional lowercase 'v' prefix and prerelease/build suffix (e.g. v0.2.0 or 0.2.0-rc.1)" >&2
+            exit 1
+          fi
+          plist_version="${version%%[-+]*}"
+          if [[ ! "${plist_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid numeric version '${plist_version}' derived from '${raw}'" >&2
+            exit 1
+          fi
+          tag="v${version}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "plist_version=${plist_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Run tests
+        working-directory: App
+        run: cargo test
+
+      - name: Build Apple Silicon (aarch64) release
+        working-directory: App
+        run: cargo build --release --target aarch64-apple-darwin
+
+      - name: Build Intel (x86_64) release
+        working-directory: App
+        run: cargo build --release --target x86_64-apple-darwin
+
+      - name: Assemble Universal .app bundle, sign, and zip
+        shell: bash
+        env:
+          VERSION_TAG: ${{ steps.version.outputs.tag }}
+          PLIST_VERSION: ${{ steps.version.outputs.plist_version }}
+        run: |
+          set -euo pipefail
+
+          if ! (export LC_ALL=C; [[ "${PLIST_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]); then
+            echo "Invalid Info.plist version '${PLIST_VERSION}': expected strict 3-component ASCII numeric version (e.g. 0.2.0)" >&2
+            exit 1
+          fi
+
+          APP_DIR="${RUNNER_TEMP}/bundle/Nem Sim Coach.app"
+          CONTENTS="${APP_DIR}/Contents"
+          MACOS_DIR="${CONTENTS}/MacOS"
+          RES_DIR="${CONTENTS}/Resources"
+          DIST_DIR="${PWD}/dist"
+
+          rm -rf "${RUNNER_TEMP}/bundle"
+          mkdir -p "${MACOS_DIR}" "${RES_DIR}/licenses" "${DIST_DIR}"
+
+          # Combine arm64 + x86_64 binaries into Universal Mach-O executables.
+          lipo -create \
+            App/target/aarch64-apple-darwin/release/NemSimCoach \
+            App/target/x86_64-apple-darwin/release/NemSimCoach \
+            -output "${MACOS_DIR}/NemSimCoach"
+          chmod +x "${MACOS_DIR}/NemSimCoach"
+
+          lipo -create \
+            App/target/aarch64-apple-darwin/release/simcoach \
+            App/target/x86_64-apple-darwin/release/simcoach \
+            -output "${MACOS_DIR}/simcoach"
+          chmod +x "${MACOS_DIR}/simcoach"
+
+          # Verify both Universal binaries contain arm64 and x86_64 slices.
+          for bin in "${MACOS_DIR}/NemSimCoach" "${MACOS_DIR}/simcoach"; do
+            file "${bin}"
+            info="$(lipo -info "${bin}")"
+            echo "${info}"
+            echo "${info}" | grep -q "arm64"
+            echo "${info}" | grep -q "x86_64"
+          done
+
+          # Icon hook: prefer prebuilt AppIcon.icns, else convert AppIcon.png via sips + iconutil.
+          HAS_ICON=0
+          ICON_ICNS=""
+          for candidate in "assets/AppIcon.icns" "App/window/assets/AppIcon.icns"; do
+            if [[ -f "${candidate}" ]]; then
+              ICON_ICNS="${candidate}"
+              break
+            fi
+          done
+
+          if [[ -n "${ICON_ICNS}" ]]; then
+            cp "${ICON_ICNS}" "${RES_DIR}/AppIcon.icns"
+            HAS_ICON=1
+          else
+            ICON_PNG=""
+            for candidate in "assets/AppIcon.png" "App/window/assets/AppIcon.png" "assets/icon_256.png" "App/window/assets/icon_256.png"; do
+              if [[ -f "${candidate}" ]]; then
+                ICON_PNG="${candidate}"
+                break
+              fi
+            done
+
+            if [[ -n "${ICON_PNG}" ]]; then
+              ICONSET="${RUNNER_TEMP}/AppIcon.iconset"
+              rm -rf "${ICONSET}"
+              mkdir -p "${ICONSET}"
+              for size in 16 32 128 256 512; do
+                sips -z "${size}" "${size}" "${ICON_PNG}" --out "${ICONSET}/icon_${size}x${size}.png" >/dev/null
+                dbl=$((size * 2))
+                sips -z "${dbl}" "${dbl}" "${ICON_PNG}" --out "${ICONSET}/icon_${size}x${size}@2x.png" >/dev/null
+              done
+              iconutil -c icns "${ICONSET}" -o "${RES_DIR}/AppIcon.icns"
+              rm -rf "${ICONSET}"
+              if [[ -f "${RES_DIR}/AppIcon.icns" ]]; then
+                HAS_ICON=1
+              fi
+            fi
+          fi
+
+          # Bundle Info.plist (include CFBundleIconFile only when AppIcon.icns was created).
+          cat > "${CONTENTS}/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleDisplayName</key>
+            <string>Nem Sim Coach</string>
+            <key>CFBundleExecutable</key>
+            <string>NemSimCoach</string>
+          EOF
+          if [[ "${HAS_ICON}" -eq 1 ]]; then
+            cat >> "${CONTENTS}/Info.plist" <<'EOF'
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+          EOF
+          fi
+          cat >> "${CONTENTS}/Info.plist" <<EOF
+            <key>CFBundleIdentifier</key>
+            <string>com.nemreaper.nem-sim-coach</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>Nem Sim Coach</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${PLIST_VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${PLIST_VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSPrincipalClass</key>
+            <string>NSApplication</string>
+          </dict>
+          </plist>
+          EOF
+
+          plutil -lint "${CONTENTS}/Info.plist"
+
+          # Include MIT license and bundled font OFL notices.
+          cp LICENSE "${RES_DIR}/LICENSE"
+          cp App/licenses/* "${RES_DIR}/licenses/"
+
+          # Ad-hoc sign so Apple Silicon accepts the Universal bundle cleanly after quarantine removal.
+          codesign --force --deep --sign - "${APP_DIR}"
+          codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+
+          ZIP_PATH="${DIST_DIR}/Nem-Sim-Coach-${VERSION_TAG}-macos-universal.zip"
+          ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "${ZIP_PATH}"
+          ls -lh "${ZIP_PATH}"
+
+      - name: Upload macOS Universal artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nem-Sim-Coach-macos-universal
+          path: dist/Nem-Sim-Coach-*-macos-universal.zip
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [windows-x64, macos-universal]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh dist/
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/*.zip --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${TAG}" dist/*.zip \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Nem Sim Coach ${TAG}" \
+              --generate-notes
+          fi

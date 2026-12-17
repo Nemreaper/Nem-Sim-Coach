@@ -67,7 +67,9 @@ pub fn monob(size: f32) -> FontId {
 }
 
 /// A font that ships with Windows, read from the Windows folder. Nothing is bundled or
-/// copied, so no licence file is needed for it.
+/// copied, so no licence file is needed for it. On non-Windows platforms this returns `None`
+/// and the bundled SIL OFL 1.1 fonts (Barlow and IBM Plex Mono) are used directly.
+#[cfg(windows)]
 fn system_font(file: &str, weight: Option<f32>) -> Option<FontData> {
     let root = std::env::var_os("WINDIR")?;
     let bytes = std::fs::read(std::path::Path::new(&root).join("Fonts").join(file)).ok()?;
@@ -76,6 +78,11 @@ fn system_font(file: &str, weight: Option<f32>) -> Option<FontData> {
         data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", w)]);
     }
     Some(data)
+}
+
+#[cfg(not(windows))]
+fn system_font(_file: &str, _weight: Option<f32>) -> Option<FontData> {
+    None
 }
 
 /// Segoe UI, Bahnschrift and Cascadia Mono where Windows has them. Barlow and IBM Plex

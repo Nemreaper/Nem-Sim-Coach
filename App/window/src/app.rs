@@ -380,11 +380,11 @@ impl eframe::App for App {
                 );
                 at(ui, body, |ui| {
                     if self.root.is_none() {
-                        empty(ui, body, "Simming folder not found", "Start the app from inside the simming folder, or pass --root <folder>. The folder must contain shared\\raidbots.");
+                        empty(ui, body, "Simming folder not found", "Start the app from inside the simming folder, place shared/raidbots in your app data folder, or pass --root <folder>.");
                     } else if !self.loaded {
                         empty(ui, body, "Reading sim results…", "");
                     } else if self.chars.is_empty() {
-                        empty(ui, body, "No sim results yet", "Run a sim so that <class>\\<character>\\sims\\out\\ holds SimC JSON files, then they appear here.");
+                        empty(ui, body, "No sim results yet", "Run a sim so that <class>/<character>/sims/out/ holds SimC JSON files, then they appear here.");
                     } else {
                         match self.tab {
                             Tab::Overview => crate::views::overview(self, ui, body),

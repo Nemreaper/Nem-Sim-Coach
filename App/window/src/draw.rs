@@ -402,26 +402,3 @@ pub fn row_hover(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::D
 pub fn hline(p: &Painter, x0: f32, x1: f32, y: f32) {
     p.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(1.0, ROW_LINE));
 }
-
-/// Window icon: the orange hex on dark.
-pub fn icon() -> egui::IconData {
-    let n = 64usize;
-    let mut rgba = vec![0u8; n * n * 4];
-    for y in 0..n {
-        for x in 0..n {
-            let (fx, fy) = (x as f32 - 31.5, y as f32 - 31.5);
-            let d = fx.abs().max(fx.abs() * 0.5 + fy.abs() * 0.866);
-            let i = (y * n + x) * 4;
-            if d < 30.0 {
-                let edge = d > 24.0;
-                let c = if edge { ORANGE } else { RAIL };
-                rgba[i..i + 4].copy_from_slice(&[c.r(), c.g(), c.b(), 255]);
-            }
-        }
-    }
-    egui::IconData {
-        rgba,
-        width: n as u32,
-        height: n as u32,
-    }
-}
