@@ -1111,11 +1111,19 @@ fn is_regular_non_symlink_dir(path: &Path) -> bool {
 }
 
 fn ensure_backup_safe_to_replace(live: &Path, backup: &Path) -> Result<(), String> {
-    if !live.exists() && backup.exists() {
+    let live_exists = fs::symlink_metadata(live).is_ok();
+    let backup_exists = fs::symlink_metadata(backup).is_ok();
+    if backup_exists {
+        if !live_exists {
+            return Err(format!(
+                "refusing to overwrite backup {}: live {} is missing (preserving backup from prior incomplete rollback)",
+                backup.display(),
+                live.display()
+            ));
+        }
         return Err(format!(
-            "refusing to overwrite backup {}: live {} is missing (preserving backup from prior incomplete rollback)",
-            backup.display(),
-            live.display()
+            "refusing to overwrite existing backup {} while retrying update; restore or remove it before retrying",
+            backup.display()
         ));
     }
     Ok(())
@@ -1577,15 +1585,22 @@ where
     let new_bundle = parent.join(format!(".Nem Sim Coach.app.new-{pid}"));
     let old_bundle = parent.join(format!(".Nem Sim Coach.app.old-{pid}"));
     let rollback_tmp = parent.join(format!(".Nem Sim Coach.app.rb-{pid}"));
-    if !bundle.exists() && old_bundle.exists() {
+    let live_exists = fs::symlink_metadata(bundle).is_ok();
+    let backup_exists = fs::symlink_metadata(&old_bundle).is_ok();
+    if backup_exists {
+        if !live_exists {
+            return Err(MacSwapError::Other(format!(
+                "refusing to overwrite backup bundle {}: live {} is missing (preserving backup from prior incomplete rollback)",
+                old_bundle.display(),
+                bundle.display()
+            )));
+        }
         return Err(MacSwapError::Other(format!(
-            "refusing to overwrite backup bundle {}: live {} is missing (preserving backup from prior incomplete rollback)",
-            old_bundle.display(),
-            bundle.display()
+            "refusing to remove existing backup bundle {} while retrying update; restore or remove it before retrying",
+            old_bundle.display()
         )));
     }
     let _ = fs::remove_dir_all(&new_bundle);
-    let _ = fs::remove_dir_all(&old_bundle);
     let _ = fs::remove_dir_all(&rollback_tmp);
 
     if let Err(e) = copy_dir_recursive_no_symlinks(staged_app, &new_bundle) {
@@ -4107,6 +4122,148 @@ mod tests {
                 assert!(e.contains("NemSimCoach"), "{e}");
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_gui_retry_refuses_when_live_and_backup_both_exist() {
+        let dir = unique_test_dir("nem_sim_coach_gui_retry_refusal");
+        let install_dir = dir.join("install");
+        let staged_dir = dir.join("staged");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&staged_dir).unwrap();
+
+        let cur_exe = install_dir.join("NemSimCoach.exe");
+        let old_exe = install_dir.join("NemSimCoach.exe.old");
+        fs::write(&cur_exe, b"LIVE_GUI").unwrap();
+        fs::write(&old_exe, b"BACKUP_GUI").unwrap();
+        fs::write(staged_dir.join("NemSimCoach.exe"), b"NEW_GUI").unwrap();
+
+        let err = apply_windows_swap(&cur_exe, &staged_dir).unwrap_err();
+        assert!(
+            err.contains("refusing to overwrite existing backup"),
+            "{err}"
+        );
+        assert!(
+            err.contains("restore or remove it before retrying"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&cur_exe).unwrap(), b"LIVE_GUI");
+        assert_eq!(fs::read(&old_exe).unwrap(), b"BACKUP_GUI");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_cli_retry_refuses_up_front_when_cli_live_and_backup_both_exist() {
+        let dir = unique_test_dir("nem_sim_coach_cli_retry_refusal");
+        let install_dir = dir.join("install");
+        let staged_dir = dir.join("staged");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&staged_dir).unwrap();
+
+        let cur_exe = install_dir.join("NemSimCoach.exe");
+        let old_exe = install_dir.join("NemSimCoach.exe.old");
+        let cur_cli = install_dir.join("simcoach.exe");
+        let old_cli = install_dir.join("simcoach.exe.old");
+        fs::write(&cur_exe, b"LIVE_GUI").unwrap();
+        fs::write(&cur_cli, b"LIVE_CLI").unwrap();
+        fs::write(&old_cli, b"BACKUP_CLI").unwrap();
+        fs::write(staged_dir.join("NemSimCoach.exe"), b"NEW_GUI").unwrap();
+        fs::write(staged_dir.join("simcoach.exe"), b"NEW_CLI").unwrap();
+
+        let err = apply_windows_swap(&cur_exe, &staged_dir).unwrap_err();
+        assert!(
+            err.contains("refusing to overwrite existing backup"),
+            "{err}"
+        );
+        assert!(
+            err.contains("restore or remove it before retrying"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&cur_exe).unwrap(), b"LIVE_GUI");
+        assert!(
+            !old_exe.exists(),
+            "GUI must not be partially swapped when CLI backup already exists"
+        );
+        assert_eq!(fs::read(&cur_cli).unwrap(), b"LIVE_CLI");
+        assert_eq!(fs::read(&old_cli).unwrap(), b"BACKUP_CLI");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_bundle_retry_refuses_when_live_and_backup_both_exist() {
+        let dir = unique_test_dir("nem_sim_coach_macos_retry_refusal");
+        let staged_root = dir.join(".staging-889-1000");
+        let staged_dir = staged_root.join("extracted");
+        let staged_app = staged_dir.join("Nem Sim Coach.app");
+        let staged_macos = staged_app.join("Contents").join("MacOS");
+        fs::create_dir_all(&staged_macos).unwrap();
+        fs::write(staged_macos.join("NemSimCoach"), b"NEW_MAC_BIN").unwrap();
+        fs::write(
+            staged_app.join("Contents").join("Info.plist"),
+            b"<plist>NEW</plist>",
+        )
+        .unwrap();
+
+        let apps_dir = dir.join("Applications");
+        let live_bundle = apps_dir.join("Nem Sim Coach.app");
+        fs::create_dir_all(live_bundle.join("Contents").join("MacOS")).unwrap();
+        fs::write(
+            live_bundle.join("Contents").join("MacOS").join("NemSimCoach"),
+            b"LIVE_MAC_BIN",
+        )
+        .unwrap();
+        fs::write(
+            live_bundle.join("Contents").join("Info.plist"),
+            b"<plist>LIVE</plist>",
+        )
+        .unwrap();
+
+        let backup_bundle = apps_dir.join(format!(".Nem Sim Coach.app.old-{}", std::process::id()));
+        fs::create_dir_all(backup_bundle.join("Contents").join("MacOS")).unwrap();
+        fs::write(
+            backup_bundle
+                .join("Contents")
+                .join("MacOS")
+                .join("NemSimCoach"),
+            b"BACKUP_MAC_BIN",
+        )
+        .unwrap();
+
+        let err = apply_macos_bundle_swap_and_launch(&live_bundle, &staged_app, &staged_dir, |_| {
+            panic!("launch_open must not run when backup bundle already exists")
+        })
+        .unwrap_err();
+        match err {
+            MacSwapError::Other(msg) => {
+                assert!(
+                    msg.contains("refusing to remove existing backup bundle"),
+                    "{msg}"
+                );
+                assert!(
+                    msg.contains("restore or remove it before retrying"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected MacSwapError::Other, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read(live_bundle.join("Contents").join("MacOS").join("NemSimCoach")).unwrap(),
+            b"LIVE_MAC_BIN"
+        );
+        assert_eq!(
+            fs::read(
+                backup_bundle
+                    .join("Contents")
+                    .join("MacOS")
+                    .join("NemSimCoach")
+            )
+            .unwrap(),
+            b"BACKUP_MAC_BIN"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
