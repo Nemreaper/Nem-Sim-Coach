@@ -11,7 +11,7 @@ use crate::sim_view::{
     self, DownloadProgress, ErrorKind, InlineError, SimProgress, SimUiState,
 };
 use crate::theme::*;
-use crate::updater::{self, ReleaseInfo, UpdaterController, UpdaterPollAction};
+use crate::updater::{self, UpdaterController};
 use eframe::egui::{self, Align2, Color32, Frame, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use engine::items::SourceKind;
 use engine::rank::{self, Focus, Origin, Report, Row};
@@ -385,7 +385,7 @@ impl App {
     }
 
     pub fn try_start_local_sim(&mut self, ctx: &egui::Context) {
-        if self.sim_job.is_some() || self.updater.is_applying() {
+        if self.sim_job.is_some() {
             return;
         }
         self.sim_ui.refresh_parsed_simc();
@@ -481,42 +481,13 @@ impl App {
         self.updater.start_check(true, ctx);
     }
 
-    pub fn start_update_download(&mut self, release: ReleaseInfo, ctx: &egui::Context) {
-        self.updater
-            .start_download(release, self.app_data.clone(), ctx);
-    }
-
-    pub fn cancel_update(&mut self) {
-        self.updater.cancel_active();
-    }
-
-    pub fn apply_staged_update(&mut self, ctx: &egui::Context) {
-        if !self.updater.can_start_apply() {
-            return;
-        }
-        // Move any running local sim into the background apply worker so cancelling/reaping
-        // and binary/bundle swaps never block the egui UI thread.
-        let sim_job = self.sim_job.take();
-        if sim_job.is_some() {
-            self.sim_ui.sim_progress = None;
-        }
-        self.updater
-            .start_apply(self.app_data.clone(), sim_job, ctx);
-    }
-
     pub fn open_github_release(&mut self, ui: &Ui, url: Option<&str>) {
         if let Err(e) = updater::open_github_release_url(url) {
             self.toast(ui, format!("Could not open browser: {e}"));
         }
     }
 
-    pub fn reveal_update_in_finder(&mut self, ui: &Ui, path: &std::path::Path) {
-        if let Err(e) = updater::reveal_in_finder(path) {
-            self.toast(ui, format!("Could not open Finder: {e}"));
-        }
-    }
-
-    fn poll(&mut self, ctx: &egui::Context) {
+    fn poll(&mut self) {
         // 1. Poll background model snapshots
         let mut got_snapshot = false;
         if let Some(rx) = &self.rx {
@@ -802,17 +773,8 @@ impl App {
             self.import_job = None;
         }
 
-        // 5. Poll in-app auto-updater (respects active local sim guard; applies off UI thread)
-        match self.updater.poll(self.is_sim_running()) {
-            UpdaterPollAction::None => {}
-            UpdaterPollAction::StartApplyNow => {
-                self.apply_staged_update(ctx);
-            }
-            UpdaterPollAction::CloseForRestart { version } => {
-                self.pending_toast = Some(updater::copy::updating_and_restarting(version));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
+        // 5. Poll background update notifier
+        self.updater.poll();
 
         if self.loaded && !self.applied_args {
             self.applied_args = true;
@@ -1077,7 +1039,7 @@ impl eframe::App for App {
         if (zoom - ctx.zoom_factor()).abs() > 0.02 {
             ctx.set_zoom_factor(zoom);
         }
-        self.poll(&ctx);
+        self.poll();
         if let Some(t) = self.pending_toast.take() {
             self.toast(ui, t);
         }
@@ -1199,14 +1161,14 @@ impl App {
             x += w + 2.0;
         }
 
-        // Rightmost: compact Engine Status Dot pill (green "simc ✓", orange "Sync…/Scan…", or amber "Setup").
+        // Rightmost: compact Engine Status Dot pill (green dot + "simc", orange "Sync…/Scan…", or amber "Setup").
         let engine_ok = self.simc_ready() && self.raidbots_files_ready();
         let status_label = if self.is_downloading() {
             "Sync…"
         } else if self.sim_ui.checking_simc {
             "Scan…"
         } else if engine_ok {
-            "simc ✓"
+            "simc"
         } else {
             "Setup"
         };
@@ -1729,5 +1691,97 @@ fn save_png(path: &std::path::Path, img: &egui::ColorImage) {
         .collect();
     if let Ok(mut w) = enc.write_header() {
         let _ = w.write_image_data(&bytes);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use crate::updater::{ReleaseInfo, SemVer, UpdatePhase};
+
+    fn test_app() -> App {
+        App {
+            rx: None,
+            reload: None,
+            chars: Vec::new(),
+            loaded: true,
+            raidbots: true,
+            status: String::new(),
+            root: None,
+            app_data: PathBuf::from("."),
+            settings: AppSettings::default(),
+            sim_ui: SimUiState::default(),
+            detected_simc: None,
+            pending_simc_candidate: None,
+            simc_job: None,
+            data_job: None,
+            sim_job: None,
+            import_job: None,
+            updater: UpdaterController::default(),
+            pending_select: None,
+            pending_toast: None,
+            char_idx: 0,
+            gear_sel: HashMap::new(),
+            talent_sel: HashMap::new(),
+            tab: Tab::Overview,
+            focus: Focus::MPlus,
+            slot_filter: None,
+            source_filter: None,
+            targets: HashMap::new(),
+            expanded: None,
+            toast: None,
+            shot: None,
+            frames: 0,
+            args: Args::default(),
+            applied_args: false,
+        }
+    }
+
+    fn measure_drawer_height(phase: UpdatePhase) -> f32 {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut app = test_app();
+        app.updater.phase = phase;
+        app.updater.drawer_open = true;
+        let mut measured = 0.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(BG))
+                .show(ui, |ui| {
+                    let bounds = Rect::from_min_size(pos2(20.0, 60.0), vec2(920.0, 720.0));
+                    measured = at(ui, bounds, |ui| sim_view::draw_update_drawer(&mut app, ui));
+                });
+        });
+        out.textures_delta.clear();
+        measured
+    }
+
+    #[test]
+    fn update_drawer_remains_compact_and_never_expands_to_full_height() {
+        let release = ReleaseInfo {
+            version: SemVer::parse_strict("0.5.0").unwrap(),
+            tag: "v0.5.0".into(),
+            summary: "Faster local sim runner and updated Raidbots parser.".into(),
+            release_notes_url: "https://github.com/Nemreaper/Nem-Sim-Coach/releases/tag/v0.5.0"
+                .into(),
+        };
+        let avail_h = measure_drawer_height(UpdatePhase::Available(release));
+        assert!(
+            (40.0..=110.0).contains(&avail_h),
+            "Available drawer height should be compact (40..=110px), got {avail_h:.1}px"
+        );
+
+        let err_h = measure_drawer_height(UpdatePhase::Error {
+            message: updater::copy::ERR_CHECK_FAILED.into(),
+            details: None,
+        });
+        assert!(
+            (32.0..=110.0).contains(&err_h),
+            "Error drawer height should be compact (32..=110px), got {err_h:.1}px"
+        );
     }
 }

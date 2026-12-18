@@ -196,7 +196,7 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                     });
 
                     ui.add_space(6.0);
-                    // Row 2: 1-line summary + Release notes link + primary Download & Update CTA
+                    // Row 2: 1-line summary + Release notes link + primary Download on GitHub CTA
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         if !release.summary.is_empty() {
@@ -210,8 +210,8 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                             app.open_github_release(ui, Some(&release.release_notes_url));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if primary_btn(ui, updater::copy::BTN_DOWNLOAD_UPDATE, true).clicked() {
-                                app.start_update_download(release.clone(), ui.ctx());
+                            if primary_btn(ui, updater::copy::BTN_DOWNLOAD_GITHUB, true).clicked() {
+                                app.open_github_release(ui, Some(&release.release_notes_url));
                             }
                         });
                     });
@@ -219,225 +219,7 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
             paint_left_accent_rail(ui, resp.response.rect, ORANGE);
             resp.response.rect.height()
         }
-        UpdatePhase::Downloading {
-            downloaded_bytes,
-            total_bytes,
-            ..
-        } => {
-            let resp = Frame::new()
-                .fill(SURFACE2)
-                .stroke(Stroke::new(1.0, BORDER_HI))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let bytes_txt = match total_bytes {
-                        Some(tot) if tot > 0 => format!(
-                            "{:.1} / {:.1} MB",
-                            downloaded_bytes as f64 / (1024.0 * 1024.0),
-                            tot as f64 / (1024.0 * 1024.0),
-                        ),
-                        _ if downloaded_bytes > 0 => {
-                            format!("{:.1} MB", downloaded_bytes as f64 / (1024.0 * 1024.0))
-                        }
-                        _ => String::new(),
-                    };
-                    let frac = total_bytes
-                        .filter(|&t| t > 0)
-                        .map(|t| (downloaded_bytes as f32 / t as f32).clamp(0.0, 1.0));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        let bar_w = (ui.available_width() - 96.0).max(160.0);
-                        ui.vertical(|ui| {
-                            ui.set_width(bar_w);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(
-                                    RichText::new(updater::copy::STATUS_DOWNLOADING)
-                                        .font(semi(13.0))
-                                        .color(INK),
-                                );
-                                if !bytes_txt.is_empty() {
-                                    ui.label(RichText::new(bytes_txt).font(mono(12.0)).color(INK2));
-                                }
-                            });
-                            ui.add_space(5.0);
-                            draw_progress_bar(ui, bar_w, 8.0, frac);
-                        });
-                        if cancel_btn(ui, updater::copy::BTN_CANCEL).clicked() {
-                            app.cancel_update();
-                        }
-                    });
-                });
-            paint_left_accent_rail(ui, resp.response.rect, ORANGE);
-            resp.response.rect.height()
-        }
-        UpdatePhase::Verifying { .. } => {
-            let resp = Frame::new()
-                .fill(SURFACE2)
-                .stroke(Stroke::new(1.0, BORDER_HI))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        let bar_w = (ui.available_width() - 96.0).max(160.0);
-                        ui.vertical(|ui| {
-                            ui.set_width(bar_w);
-                            ui.label(
-                                RichText::new(updater::copy::STATUS_VERIFYING)
-                                    .font(semi(13.0))
-                                    .color(INK),
-                            );
-                            ui.add_space(5.0);
-                            draw_progress_bar(ui, bar_w, 8.0, None);
-                        });
-                        if cancel_btn(ui, updater::copy::BTN_CANCEL).clicked() {
-                            app.cancel_update();
-                        }
-                    });
-                });
-            paint_left_accent_rail(ui, resp.response.rect, ORANGE);
-            resp.response.rect.height()
-        }
-        UpdatePhase::ReadyToApply {
-            release,
-            paused_for_sim,
-            ..
-        } => {
-            let sim_running = app.is_sim_running();
-            let resp = Frame::new()
-                .fill(SURFACE2)
-                .stroke(Stroke::new(1.0, WIN_BORDER))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        status_dot(ui, WIN);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Verified {} (SHA-256) — ready to apply.",
-                                    release.tag
-                                ))
-                                .font(semi(13.0))
-                                .color(WIN),
-                            );
-                            let note = if sim_running {
-                                "A local simulation is running. Wait for it to finish, or click Restart & Apply now."
-                            } else if paused_for_sim {
-                                "Simulation finished. Click Restart & Apply to update and relaunch."
-                            } else {
-                                "Click Restart & Apply to finish installing this update."
-                            };
-                            ui.label(RichText::new(note).font(body(12.0)).color(INK2));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            if secondary_btn(ui, updater::copy::BTN_LATER).clicked() {
-                                app.updater.drawer_open = false;
-                            }
-                            if primary_btn(ui, updater::copy::BTN_RESTART_AND_APPLY, true).clicked()
-                            {
-                                app.apply_staged_update(ui.ctx());
-                            }
-                        });
-                    });
-                });
-            paint_left_accent_rail(ui, resp.response.rect, WIN);
-            resp.response.rect.height()
-        }
-        UpdatePhase::Applying { release } => {
-            let resp = Frame::new()
-                .fill(SURFACE2)
-                .stroke(Stroke::new(1.0, WIN_BORDER))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        status_dot(ui, WIN);
-                        ui.label(
-                            RichText::new(updater::copy::updating_and_restarting(release.version))
-                                .font(semi(13.0))
-                                .color(WIN),
-                        );
-                    });
-                });
-            paint_left_accent_rail(ui, resp.response.rect, WIN);
-            resp.response.rect.height()
-        }
-        UpdatePhase::MacFinderFallback {
-            release,
-            staged_app_path,
-            permission_denied,
-        } => {
-            let (fill, border, rail_col) = if permission_denied {
-                (ERR_CARD_BG, LOSS, LOSS)
-            } else {
-                (SURFACE2, WIN_BORDER, WIN)
-            };
-            let resp = Frame::new()
-                .fill(fill)
-                .stroke(Stroke::new(1.0, border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        ui.vertical(|ui| {
-                            let primary_msg = if permission_denied {
-                                updater::copy::ERR_MACOS_PERMISSIONS.to_string()
-                            } else {
-                                updater::copy::macos_finder_fallback(release.version)
-                            };
-                            ui.label(
-                                RichText::new(primary_msg)
-                                    .font(semi(13.0))
-                                    .color(if permission_denied { INK } else { WIN }),
-                            );
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(updater::copy::MACOS_GATEKEEPER_REMINDER)
-                                    .font(body(12.0))
-                                    .color(INK2),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let x_btn = egui::Button::new(
-                                RichText::new("×").font(semi(15.0)).color(MUTED),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE);
-                            if ui
-                                .add(x_btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                app.updater.drawer_open = false;
-                            }
-                            if primary_btn(ui, updater::copy::BTN_SHOW_IN_FINDER, true).clicked() {
-                                app.reveal_update_in_finder(ui, &staged_app_path);
-                            }
-                        });
-                    });
-                });
-            paint_left_accent_rail(ui, resp.response.rect, rail_col);
-            resp.response.rect.height()
-        }
-        UpdatePhase::Error {
-            message,
-            retry_release,
-            retry_staged_dir,
-            finder_fallback_path,
-            ..
-        } => {
+        UpdatePhase::Error { message, .. } => {
             let resp = Frame::new()
                 .fill(ERR_CARD_BG)
                 .stroke(Stroke::new(1.0, LOSS))
@@ -465,27 +247,10 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                             if subtle_outline_btn(ui, updater::copy::BTN_OPEN_GITHUB_RELEASE)
                                 .clicked()
                             {
-                                let url = retry_release
-                                    .as_ref()
-                                    .map(|r| r.release_notes_url.as_str());
-                                app.open_github_release(ui, url);
-                            }
-                            if let Some(ref finder_path) = finder_fallback_path
-                                && primary_btn(ui, updater::copy::BTN_SHOW_IN_FINDER, true)
-                                    .clicked()
-                            {
-                                app.reveal_update_in_finder(ui, finder_path);
+                                app.open_github_release(ui, None);
                             }
                             if secondary_btn(ui, updater::copy::BTN_RETRY).clicked() {
-                                if retry_release.is_some()
-                                    && retry_staged_dir.as_ref().is_some_and(|d| d.is_dir())
-                                {
-                                    app.apply_staged_update(ui.ctx());
-                                } else if let Some(rel) = retry_release.clone() {
-                                    app.start_update_download(rel, ui.ctx());
-                                } else {
-                                    app.check_for_updates_manual(ui.ctx());
-                                }
+                                app.check_for_updates_manual(ui.ctx());
                             }
                         });
                     });
@@ -747,44 +512,6 @@ fn draw_app_update_footer_row(app: &mut App, ui: &mut Ui) {
                     RichText::new(updater::copy::version_available(r.version))
                         .font(semi(12.5))
                         .color(ORANGE_HI),
-                );
-            }
-            UpdatePhase::Downloading { .. } => {
-                ui.label(
-                    RichText::new(updater::copy::STATUS_DOWNLOADING)
-                        .font(body(12.5))
-                        .color(ORANGE),
-                );
-            }
-            UpdatePhase::Verifying { .. } => {
-                ui.label(
-                    RichText::new(updater::copy::STATUS_VERIFYING)
-                        .font(body(12.5))
-                        .color(ORANGE),
-                );
-            }
-            UpdatePhase::ReadyToApply { release, .. } => {
-                status_dot(ui, WIN);
-                ui.label(
-                    RichText::new(format!("Verified {} ready", release.tag))
-                        .font(body(12.5))
-                        .color(WIN),
-                );
-            }
-            UpdatePhase::Applying { release } => {
-                status_dot(ui, WIN);
-                ui.label(
-                    RichText::new(updater::copy::updating_and_restarting(release.version))
-                        .font(body(12.5))
-                        .color(WIN),
-                );
-            }
-            UpdatePhase::MacFinderFallback { release, .. } => {
-                status_dot(ui, WIN);
-                ui.label(
-                    RichText::new(updater::copy::macos_finder_fallback(release.version))
-                        .font(body(12.0))
-                        .color(INK2),
                 );
             }
             UpdatePhase::Idle | UpdatePhase::Error { .. } => {}
@@ -1332,8 +1059,7 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui) {
     } else {
         let simc_ok = app.simc_ready();
         let has_valid_paste = matches!(app.sim_ui.parsed_cache, Some(Ok(_)));
-        let applying_update = app.updater.is_applying();
-        let can_click = !applying_update && !app.sim_ui.simc_text.trim().is_empty();
+        let can_click = !app.sim_ui.simc_text.trim().is_empty();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             let btn = egui::Button::new(
@@ -1353,15 +1079,8 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui) {
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(5))
             .min_size(vec2(150.0, 34.0));
-            let resp = ui.add_enabled(!applying_update, btn);
-            let resp = if !applying_update {
-                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-            } else {
-                resp
-            };
-            let resp = if applying_update {
-                resp.on_disabled_hover_text("Applying app update…")
-            } else if !simc_ok {
+            let resp = ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let resp = if !simc_ok {
                 resp.on_hover_text(copy::ERR_MISSING_SIMC)
             } else if app.sim_ui.simc_text.trim().is_empty() {
                 resp.on_hover_text(copy::SIMC_PLACEHOLDER)
@@ -1548,7 +1267,7 @@ fn draw_import_raidbots_tab(app: &mut App, ui: &mut Ui) {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            if info_link_btn(ui, "Open Raidbots ↗").clicked() {
+            if info_link_btn(ui, "Open Raidbots").clicked() {
                 if let Err(e) = raidbots_import::open_raidbots_in_browser() {
                     app.toast(ui, format!("Could not open browser: {e}"));
                 }

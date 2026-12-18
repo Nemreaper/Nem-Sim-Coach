@@ -51,7 +51,6 @@ fn app_icon() -> eframe::egui::IconData {
 }
 
 fn main() -> eframe::Result {
-    updater::cleanup_stale_old_binary();
     let args = parse_args();
     let size = args.size.unwrap_or((1440.0, 900.0));
     let mut viewport = eframe::egui::ViewportBuilder::default()
