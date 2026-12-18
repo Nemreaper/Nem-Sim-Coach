@@ -11,6 +11,7 @@ mod raidbots_import;
 mod sim_runner;
 mod sim_view;
 mod theme;
+mod updater;
 mod views;
 
 pub const APP_NAME: &str = "Nem Sim Coach";
@@ -50,6 +51,7 @@ fn app_icon() -> eframe::egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    updater::cleanup_stale_old_binary();
     let args = parse_args();
     let size = args.size.unwrap_or((1440.0, 900.0));
     let mut viewport = eframe::egui::ViewportBuilder::default()

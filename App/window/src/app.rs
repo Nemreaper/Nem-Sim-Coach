@@ -11,6 +11,7 @@ use crate::sim_view::{
     self, DownloadProgress, ErrorKind, InlineError, SimProgress, SimUiState,
 };
 use crate::theme::*;
+use crate::updater::{self, ReleaseInfo, UpdaterController, UpdaterPollAction};
 use eframe::egui::{self, Align2, Color32, Frame, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use engine::items::SourceKind;
 use engine::rank::{self, Focus, Origin, Report, Row};
@@ -107,6 +108,7 @@ pub struct App {
     data_job: Option<EngineJobHandle>,
     sim_job: Option<SimJobHandle>,
     import_job: Option<ImportJobHandle>,
+    pub updater: UpdaterController,
     pending_select: Option<PendingSelect>,
     pending_toast: Option<String>,
     pub char_idx: usize,
@@ -172,6 +174,10 @@ impl App {
             Some("both") => Focus::Both,
             _ => Focus::MPlus,
         };
+        let mut updater = UpdaterController::default();
+        if args.shot.is_none() {
+            updater.start_check(false, &cc.egui_ctx);
+        }
         App {
             rx,
             reload,
@@ -189,6 +195,7 @@ impl App {
             data_job: None,
             sim_job: None,
             import_job: None,
+            updater,
             pending_select: None,
             pending_toast: None,
             char_idx: 0,
@@ -378,7 +385,7 @@ impl App {
     }
 
     pub fn try_start_local_sim(&mut self, ctx: &egui::Context) {
-        if self.sim_job.is_some() {
+        if self.sim_job.is_some() || self.updater.is_applying() {
             return;
         }
         self.sim_ui.refresh_parsed_simc();
@@ -470,7 +477,46 @@ impl App {
         ));
     }
 
-    fn poll(&mut self) {
+    pub fn check_for_updates_manual(&mut self, ctx: &egui::Context) {
+        self.updater.start_check(true, ctx);
+    }
+
+    pub fn start_update_download(&mut self, release: ReleaseInfo, ctx: &egui::Context) {
+        self.updater
+            .start_download(release, self.app_data.clone(), ctx);
+    }
+
+    pub fn cancel_update(&mut self) {
+        self.updater.cancel_active();
+    }
+
+    pub fn apply_staged_update(&mut self, ctx: &egui::Context) {
+        if !self.updater.can_start_apply() {
+            return;
+        }
+        // Move any running local sim into the background apply worker so cancelling/reaping
+        // and binary/bundle swaps never block the egui UI thread.
+        let sim_job = self.sim_job.take();
+        if sim_job.is_some() {
+            self.sim_ui.sim_progress = None;
+        }
+        self.updater
+            .start_apply(self.app_data.clone(), sim_job, ctx);
+    }
+
+    pub fn open_github_release(&mut self, ui: &Ui, url: Option<&str>) {
+        if let Err(e) = updater::open_github_release_url(url) {
+            self.toast(ui, format!("Could not open browser: {e}"));
+        }
+    }
+
+    pub fn reveal_update_in_finder(&mut self, ui: &Ui, path: &std::path::Path) {
+        if let Err(e) = updater::reveal_in_finder(path) {
+            self.toast(ui, format!("Could not open Finder: {e}"));
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
         // 1. Poll background model snapshots
         let mut got_snapshot = false;
         if let Some(rx) = &self.rx {
@@ -756,6 +802,18 @@ impl App {
             self.import_job = None;
         }
 
+        // 5. Poll in-app auto-updater (respects active local sim guard; applies off UI thread)
+        match self.updater.poll(self.is_sim_running()) {
+            UpdaterPollAction::None => {}
+            UpdaterPollAction::StartApplyNow => {
+                self.apply_staged_update(ctx);
+            }
+            UpdaterPollAction::CloseForRestart { version } => {
+                self.pending_toast = Some(updater::copy::updating_and_restarting(version));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+
         if self.loaded && !self.applied_args {
             self.applied_args = true;
             if let Some(c) = &self.args.character
@@ -1019,7 +1077,7 @@ impl eframe::App for App {
         if (zoom - ctx.zoom_factor()).abs() > 0.02 {
             ctx.set_zoom_factor(zoom);
         }
-        self.poll();
+        self.poll(&ctx);
         if let Some(t) = self.pending_toast.take() {
             self.toast(ui, t);
         }
@@ -1033,6 +1091,18 @@ impl eframe::App for App {
                 let top = Rect::from_min_size(main.min, vec2(main.width(), TOP_H));
                 at(ui, top, |ui| self.top_bar(ui, top));
                 let mut body_top = top.bottom();
+                if self.updater.drawer_open {
+                    let drawer_bounds = Rect::from_min_max(
+                        pos2(main.left() + PAD, body_top),
+                        pos2(main.right() - PAD, main.bottom() - PAD),
+                    );
+                    let used_h = at(ui, drawer_bounds, |ui| {
+                        sim_view::draw_update_drawer(self, ui)
+                    });
+                    if used_h > 0.0 {
+                        body_top += used_h + 10.0;
+                    }
+                }
                 if self.tab != Tab::Sim
                     && !self.chars.is_empty()
                     && !self.settings.setup_banner_dismissed
@@ -1196,8 +1266,19 @@ impl App {
         if let Some(i) = segmented(ui, sr, &items, on, "focus") {
             self.set_focus([Focus::MPlus, Focus::Raid, Focus::Both][i]);
         }
-        if !compact {
-            let _ = text_at(
+        let update_pill = self.updater.top_bar_pill_text();
+        let rank_by_w = p.layout_no_wrap("RANK BY".to_owned(), semi(12.0), INK2).size().x;
+        let up_pill_w = update_pill.as_ref().map(|t| {
+            p.layout_no_wrap(t.clone(), semi(12.5), ORANGE_HI).size().x + 28.0
+        });
+        let show_rank_by = !compact
+            && match up_pill_w {
+                Some(uw) => x + 8.0 + uw + 8.0 + rank_by_w + 10.0 <= sr.left(),
+                None => true,
+            };
+        let mut right_anchor = sr.left();
+        if show_rank_by {
+            let lbl_r = text_at(
                 &p,
                 pos2(sr.left() - 10.0, sr.center().y),
                 Align2::RIGHT_CENTER,
@@ -1206,6 +1287,48 @@ impl App {
                 INK2,
                 90.0,
             );
+            right_anchor = lbl_r.left();
+        }
+        if let (Some(up_text), Some(uw)) = (update_pill, up_pill_w) {
+            let up_r = Rect::from_min_size(
+                pos2(right_anchor - 8.0 - uw, y0 + 4.0),
+                vec2(uw, 26.0),
+            );
+            let up_resp = ui
+                .interact(
+                    up_r,
+                    ui.scope_id().with("app-update-pill"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("View app update details");
+            let fill = if up_resp.hovered() || self.updater.drawer_open {
+                SURFACE2
+            } else {
+                ORANGE_BG
+            };
+            let stroke_col = if up_resp.hovered() || self.updater.drawer_open {
+                ORANGE_HI
+            } else {
+                ORANGE
+            };
+            p.rect_filled(up_r, 5.0, fill);
+            p.rect_stroke(
+                up_r,
+                5.0,
+                Stroke::new(1.0, stroke_col),
+                StrokeKind::Inside,
+            );
+            p.circle_filled(pos2(up_r.left() + 10.0, up_r.center().y), 3.5, ORANGE);
+            let g = p.layout_no_wrap(up_text, semi(12.5), ORANGE_HI);
+            p.galley(
+                pos2(up_r.left() + 18.0, up_r.center().y - g.size().y / 2.0),
+                g,
+                ORANGE_HI,
+            );
+            if up_resp.clicked() {
+                self.updater.drawer_open = !self.updater.drawer_open;
+            }
         }
     }
 

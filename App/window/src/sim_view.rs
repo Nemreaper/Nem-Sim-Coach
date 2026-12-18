@@ -5,6 +5,7 @@ use crate::engine_mgr::{DataState, SimcState, copy};
 use crate::raidbots_import;
 use crate::sim_runner::{self, DropTrack, ParsedSimc, SimType};
 use crate::theme::*;
+use crate::updater::{self, UpdatePhase};
 use eframe::egui::{
     self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2,
 };
@@ -134,6 +135,375 @@ impl SimUiState {
 }
 
 const ERR_CARD_BG: Color32 = Color32::from_rgb(0x2A, 0x18, 0x1D);
+
+/// Inline non-blocking app auto-updater drawer rendered directly below `top_bar`.
+/// Returns the rendered height in logical pixels (or `0.0` when nothing is drawn).
+pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
+    let phase = app.updater.phase.clone();
+    match phase {
+        UpdatePhase::Available(release) => {
+            let resp = Frame::new()
+                .fill(SURFACE2)
+                .stroke(Stroke::new(1.0, BORDER_HI))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    // Row 1: Header + version transition chip + session snooze dismiss
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(
+                            RichText::new(updater::copy::version_available(release.version))
+                                .font(semi(13.5))
+                                .color(INK),
+                        );
+                        Frame::new()
+                            .fill(WELL)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(
+                                        RichText::new(format!("v{}", updater::current_app_version()))
+                                            .font(mono(12.0))
+                                            .color(INK2),
+                                    );
+                                    ui.label(RichText::new("→").font(mono(12.0)).color(MUTED));
+                                    ui.label(
+                                        RichText::new(&release.tag)
+                                            .font(mono(12.0))
+                                            .color(ORANGE_HI),
+                                    );
+                                });
+                            });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let x_btn = egui::Button::new(
+                                RichText::new("×").font(semi(15.0)).color(MUTED),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE);
+                            if ui
+                                .add(x_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Remind me next launch")
+                                .clicked()
+                            {
+                                app.updater.snooze_current();
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    // Row 2: 1-line summary + Release notes link + primary Download & Update CTA
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if !release.summary.is_empty() {
+                            ui.label(
+                                RichText::new(&release.summary)
+                                    .font(body(12.5))
+                                    .color(INK2),
+                            );
+                        }
+                        if info_link_btn(ui, updater::copy::LINK_RELEASE_NOTES).clicked() {
+                            app.open_github_release(ui, Some(&release.release_notes_url));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if primary_btn(ui, updater::copy::BTN_DOWNLOAD_UPDATE, true).clicked() {
+                                app.start_update_download(release.clone(), ui.ctx());
+                            }
+                        });
+                    });
+                });
+            paint_left_accent_rail(ui, resp.response.rect, ORANGE);
+            resp.response.rect.height()
+        }
+        UpdatePhase::Downloading {
+            downloaded_bytes,
+            total_bytes,
+            ..
+        } => {
+            let resp = Frame::new()
+                .fill(SURFACE2)
+                .stroke(Stroke::new(1.0, BORDER_HI))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let bytes_txt = match total_bytes {
+                        Some(tot) if tot > 0 => format!(
+                            "{:.1} / {:.1} MB",
+                            downloaded_bytes as f64 / (1024.0 * 1024.0),
+                            tot as f64 / (1024.0 * 1024.0),
+                        ),
+                        _ if downloaded_bytes > 0 => {
+                            format!("{:.1} MB", downloaded_bytes as f64 / (1024.0 * 1024.0))
+                        }
+                        _ => String::new(),
+                    };
+                    let frac = total_bytes
+                        .filter(|&t| t > 0)
+                        .map(|t| (downloaded_bytes as f32 / t as f32).clamp(0.0, 1.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let bar_w = (ui.available_width() - 96.0).max(160.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(bar_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(
+                                    RichText::new(updater::copy::STATUS_DOWNLOADING)
+                                        .font(semi(13.0))
+                                        .color(INK),
+                                );
+                                if !bytes_txt.is_empty() {
+                                    ui.label(RichText::new(bytes_txt).font(mono(12.0)).color(INK2));
+                                }
+                            });
+                            ui.add_space(5.0);
+                            draw_progress_bar(ui, bar_w, 8.0, frac);
+                        });
+                        if cancel_btn(ui, updater::copy::BTN_CANCEL).clicked() {
+                            app.cancel_update();
+                        }
+                    });
+                });
+            paint_left_accent_rail(ui, resp.response.rect, ORANGE);
+            resp.response.rect.height()
+        }
+        UpdatePhase::Verifying { .. } => {
+            let resp = Frame::new()
+                .fill(SURFACE2)
+                .stroke(Stroke::new(1.0, BORDER_HI))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let bar_w = (ui.available_width() - 96.0).max(160.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(bar_w);
+                            ui.label(
+                                RichText::new(updater::copy::STATUS_VERIFYING)
+                                    .font(semi(13.0))
+                                    .color(INK),
+                            );
+                            ui.add_space(5.0);
+                            draw_progress_bar(ui, bar_w, 8.0, None);
+                        });
+                        if cancel_btn(ui, updater::copy::BTN_CANCEL).clicked() {
+                            app.cancel_update();
+                        }
+                    });
+                });
+            paint_left_accent_rail(ui, resp.response.rect, ORANGE);
+            resp.response.rect.height()
+        }
+        UpdatePhase::ReadyToApply {
+            release,
+            paused_for_sim,
+            ..
+        } => {
+            let sim_running = app.is_sim_running();
+            let resp = Frame::new()
+                .fill(SURFACE2)
+                .stroke(Stroke::new(1.0, WIN_BORDER))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        status_dot(ui, WIN);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Verified {} (SHA-256) — ready to apply.",
+                                    release.tag
+                                ))
+                                .font(semi(13.0))
+                                .color(WIN),
+                            );
+                            let note = if sim_running {
+                                "A local simulation is running. Wait for it to finish, or click Restart & Apply now."
+                            } else if paused_for_sim {
+                                "Simulation finished. Click Restart & Apply to update and relaunch."
+                            } else {
+                                "Click Restart & Apply to finish installing this update."
+                            };
+                            ui.label(RichText::new(note).font(body(12.0)).color(INK2));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if secondary_btn(ui, updater::copy::BTN_LATER).clicked() {
+                                app.updater.drawer_open = false;
+                            }
+                            if primary_btn(ui, updater::copy::BTN_RESTART_AND_APPLY, true).clicked()
+                            {
+                                app.apply_staged_update(ui.ctx());
+                            }
+                        });
+                    });
+                });
+            paint_left_accent_rail(ui, resp.response.rect, WIN);
+            resp.response.rect.height()
+        }
+        UpdatePhase::Applying { release } => {
+            let resp = Frame::new()
+                .fill(SURFACE2)
+                .stroke(Stroke::new(1.0, WIN_BORDER))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        status_dot(ui, WIN);
+                        ui.label(
+                            RichText::new(updater::copy::updating_and_restarting(release.version))
+                                .font(semi(13.0))
+                                .color(WIN),
+                        );
+                    });
+                });
+            paint_left_accent_rail(ui, resp.response.rect, WIN);
+            resp.response.rect.height()
+        }
+        UpdatePhase::MacFinderFallback {
+            release,
+            staged_app_path,
+            permission_denied,
+        } => {
+            let (fill, border, rail_col) = if permission_denied {
+                (ERR_CARD_BG, LOSS, LOSS)
+            } else {
+                (SURFACE2, WIN_BORDER, WIN)
+            };
+            let resp = Frame::new()
+                .fill(fill)
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.vertical(|ui| {
+                            let primary_msg = if permission_denied {
+                                updater::copy::ERR_MACOS_PERMISSIONS.to_string()
+                            } else {
+                                updater::copy::macos_finder_fallback(release.version)
+                            };
+                            ui.label(
+                                RichText::new(primary_msg)
+                                    .font(semi(13.0))
+                                    .color(if permission_denied { INK } else { WIN }),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(updater::copy::MACOS_GATEKEEPER_REMINDER)
+                                    .font(body(12.0))
+                                    .color(INK2),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let x_btn = egui::Button::new(
+                                RichText::new("×").font(semi(15.0)).color(MUTED),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE);
+                            if ui
+                                .add(x_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                app.updater.drawer_open = false;
+                            }
+                            if primary_btn(ui, updater::copy::BTN_SHOW_IN_FINDER, true).clicked() {
+                                app.reveal_update_in_finder(ui, &staged_app_path);
+                            }
+                        });
+                    });
+                });
+            paint_left_accent_rail(ui, resp.response.rect, rail_col);
+            resp.response.rect.height()
+        }
+        UpdatePhase::Error {
+            message,
+            retry_release,
+            retry_staged_dir,
+            finder_fallback_path,
+            ..
+        } => {
+            let resp = Frame::new()
+                .fill(ERR_CARD_BG)
+                .stroke(Stroke::new(1.0, LOSS))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(RichText::new(&message).font(semi(13.0)).color(INK));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let x_btn = egui::Button::new(
+                                RichText::new("×").font(semi(15.0)).color(MUTED),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE);
+                            if ui
+                                .add(x_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                app.updater.dismiss_error();
+                            }
+                            if subtle_outline_btn(ui, updater::copy::BTN_OPEN_GITHUB_RELEASE)
+                                .clicked()
+                            {
+                                let url = retry_release
+                                    .as_ref()
+                                    .map(|r| r.release_notes_url.as_str());
+                                app.open_github_release(ui, url);
+                            }
+                            if let Some(ref finder_path) = finder_fallback_path
+                                && primary_btn(ui, updater::copy::BTN_SHOW_IN_FINDER, true)
+                                    .clicked()
+                            {
+                                app.reveal_update_in_finder(ui, finder_path);
+                            }
+                            if secondary_btn(ui, updater::copy::BTN_RETRY).clicked() {
+                                if retry_release.is_some()
+                                    && retry_staged_dir.as_ref().is_some_and(|d| d.is_dir())
+                                {
+                                    app.apply_staged_update(ui.ctx());
+                                } else if let Some(rel) = retry_release.clone() {
+                                    app.start_update_download(rel, ui.ctx());
+                                } else {
+                                    app.check_for_updates_manual(ui.ctx());
+                                }
+                            }
+                        });
+                    });
+                });
+            paint_left_accent_rail(ui, resp.response.rect, LOSS);
+            resp.response.rect.height()
+        }
+        _ => 0.0,
+    }
+}
+
+fn paint_left_accent_rail(ui: &Ui, r: egui::Rect, color: Color32) {
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(r.min, vec2(3.0, r.height())),
+        CornerRadius::same(2),
+        color,
+    );
+}
 
 /// Slim non-blocking setup banner shown directly under `top_bar` on analysis tabs
 /// when runs exist without SimulationCraft detected or Raidbots item data installed.
@@ -287,51 +657,149 @@ fn draw_engine_setup_card(app: &mut App, ui: &mut Ui) {
                     }
                 });
             });
-            return;
+        } else {
+            // Expanded Engine & Data Setup Card
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(copy::SETUP_HEADLINE)
+                        .font(display(18.0))
+                        .color(INK),
+                );
+                if both_ready && !downloading && !checking {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if subtle_link_btn(ui, "Collapse").clicked() {
+                            app.sim_ui.setup_expanded = Some(false);
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(copy::SETUP_EXPLANATION)
+                    .font(body(13.5))
+                    .color(INK2),
+            );
+            ui.add_space(10.0);
+
+            // Row 1: SimulationCraft (simc)
+            draw_simc_setup_row(app, ui, &simc_state);
+            ui.add_space(8.0);
+
+            // Row 2: Raidbots Item Data
+            draw_raidbots_setup_row(app, ui, &data_state);
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(copy::ATTRIBUTION_NOTE)
+                    .font(body(12.0))
+                    .color(MUTED),
+            );
+
+            if let Some(err) = app.sim_ui.setup_error.clone() {
+                ui.add_space(8.0);
+                draw_inline_error(app, ui, &err, true);
+            }
         }
 
-        // Expanded Engine & Data Setup Card
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(copy::SETUP_HEADLINE)
-                    .font(display(18.0))
-                    .color(INK),
-            );
-            if both_ready && !downloading && !checking {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if subtle_link_btn(ui, "Collapse").clicked() {
-                        app.sim_ui.setup_expanded = Some(false);
-                    }
-                });
-            }
-        });
+        // Quiet manual app update check footer row (always accessible in Engine & Data Setup).
+        draw_app_update_footer_row(app, ui);
+    });
+}
 
-        ui.add_space(2.0);
+fn draw_app_update_footer_row(app: &mut App, ui: &mut Ui) {
+    ui.add_space(10.0);
+    let (sep_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().line_segment(
+        [sep_r.left_center(), sep_r.right_center()],
+        Stroke::new(1.0, ROW_LINE),
+    );
+    ui.add_space(8.0);
+
+    let phase = app.updater.phase.clone();
+    let busy = app.updater.is_busy();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
         ui.label(
-            RichText::new(copy::SETUP_EXPLANATION)
-                .font(body(13.5))
-                .color(INK2),
-        );
-        ui.add_space(10.0);
-
-        // Row 1: SimulationCraft (simc)
-        draw_simc_setup_row(app, ui, &simc_state);
-        ui.add_space(8.0);
-
-        // Row 2: Raidbots Item Data
-        draw_raidbots_setup_row(app, ui, &data_state);
-
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(copy::ATTRIBUTION_NOTE)
-                .font(body(12.0))
+            RichText::new(format!("App v{}", updater::current_app_version()))
+                .font(mono(12.0))
                 .color(MUTED),
         );
-
-        if let Some(err) = app.sim_ui.setup_error.clone() {
-            ui.add_space(8.0);
-            draw_inline_error(app, ui, &err, true);
+        match &phase {
+            UpdatePhase::Checking { .. } => {
+                ui.label(
+                    RichText::new(updater::copy::STATUS_CHECKING)
+                        .font(body(12.5))
+                        .color(ORANGE),
+                );
+            }
+            UpdatePhase::UpToDate { version } => {
+                status_dot(ui, WIN);
+                ui.label(
+                    RichText::new(updater::copy::up_to_date(version))
+                        .font(body(12.5))
+                        .color(INK2),
+                );
+            }
+            UpdatePhase::Available(r) => {
+                status_dot(ui, ORANGE);
+                ui.label(
+                    RichText::new(updater::copy::version_available(r.version))
+                        .font(semi(12.5))
+                        .color(ORANGE_HI),
+                );
+            }
+            UpdatePhase::Downloading { .. } => {
+                ui.label(
+                    RichText::new(updater::copy::STATUS_DOWNLOADING)
+                        .font(body(12.5))
+                        .color(ORANGE),
+                );
+            }
+            UpdatePhase::Verifying { .. } => {
+                ui.label(
+                    RichText::new(updater::copy::STATUS_VERIFYING)
+                        .font(body(12.5))
+                        .color(ORANGE),
+                );
+            }
+            UpdatePhase::ReadyToApply { release, .. } => {
+                status_dot(ui, WIN);
+                ui.label(
+                    RichText::new(format!("Verified {} ready", release.tag))
+                        .font(body(12.5))
+                        .color(WIN),
+                );
+            }
+            UpdatePhase::Applying { release } => {
+                status_dot(ui, WIN);
+                ui.label(
+                    RichText::new(updater::copy::updating_and_restarting(release.version))
+                        .font(body(12.5))
+                        .color(WIN),
+                );
+            }
+            UpdatePhase::MacFinderFallback { release, .. } => {
+                status_dot(ui, WIN);
+                ui.label(
+                    RichText::new(updater::copy::macos_finder_fallback(release.version))
+                        .font(body(12.0))
+                        .color(INK2),
+                );
+            }
+            UpdatePhase::Idle | UpdatePhase::Error { .. } => {}
         }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let btn_label = if matches!(phase, UpdatePhase::Checking { .. }) {
+                updater::copy::STATUS_CHECKING
+            } else {
+                updater::copy::BTN_CHECK_FOR_UPDATES
+            };
+            if subtle_outline_btn_enabled(ui, btn_label, !busy).clicked() {
+                app.check_for_updates_manual(ui.ctx());
+            }
+        });
     });
 }
 
@@ -864,7 +1332,8 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui) {
     } else {
         let simc_ok = app.simc_ready();
         let has_valid_paste = matches!(app.sim_ui.parsed_cache, Some(Ok(_)));
-        let can_click = !app.sim_ui.simc_text.trim().is_empty();
+        let applying_update = app.updater.is_applying();
+        let can_click = !applying_update && !app.sim_ui.simc_text.trim().is_empty();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             let btn = egui::Button::new(
@@ -884,8 +1353,15 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui) {
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(5))
             .min_size(vec2(150.0, 34.0));
-            let resp = ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let resp = if !simc_ok {
+            let resp = ui.add_enabled(!applying_update, btn);
+            let resp = if !applying_update {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                resp
+            };
+            let resp = if applying_update {
+                resp.on_disabled_hover_text("Applying app update…")
+            } else if !simc_ok {
                 resp.on_hover_text(copy::ERR_MISSING_SIMC)
             } else if app.sim_ui.simc_text.trim().is_empty() {
                 resp.on_hover_text(copy::SIMC_PLACEHOLDER)

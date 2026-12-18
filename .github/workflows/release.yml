@@ -332,6 +332,42 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Generate SHA256SUMS.txt
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          cd dist
+          shopt -s nullglob
+          zips=(Nem-Sim-Coach-*.zip)
+          if [[ "${#zips[@]}" -lt 2 ]]; then
+            echo "Expected at least 2 release ZIPs in dist/, found ${#zips[@]}" >&2
+            exit 1
+          fi
+          for required in \
+            "Nem-Sim-Coach-${TAG}-macos-universal.zip" \
+            "Nem-Sim-Coach-${TAG}-windows-x64.zip"; do
+            if [[ ! -f "${required}" ]]; then
+              echo "Missing expected release ZIP: ${required}" >&2
+              exit 1
+            fi
+          done
+          mapfile -t sorted_zips < <(printf '%s\n' "${zips[@]}" | LC_ALL=C sort)
+          sha256sum -- "${sorted_zips[@]}" > SHA256SUMS.txt
+          if [[ ! -s SHA256SUMS.txt ]]; then
+            echo "Generated SHA256SUMS.txt is empty" >&2
+            exit 1
+          fi
+          while IFS= read -r line; do
+            if [[ ! "${line}" =~ ^[0-9a-f]{64}\ \ [^/]+\.zip$ ]]; then
+              echo "Unexpected SHA256SUMS.txt line format: ${line}" >&2
+              exit 1
+            fi
+          done < SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: List release assets
         run: ls -lh dist/
 
@@ -342,9 +378,9 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/*.zip --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release upload "${TAG}" dist/*.zip dist/SHA256SUMS.txt --clobber --repo "${GITHUB_REPOSITORY}"
           else
-            gh release create "${TAG}" dist/*.zip \
+            gh release create "${TAG}" dist/*.zip dist/SHA256SUMS.txt \
               --repo "${GITHUB_REPOSITORY}" \
               --title "Nem Sim Coach ${TAG}" \
               --generate-notes
