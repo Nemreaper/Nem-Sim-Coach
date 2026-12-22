@@ -214,8 +214,8 @@ pub struct FarmSource {
 /// The stage a focus reads, in order of preference.
 pub fn focus_tags(focus: Focus) -> &'static [Tag] {
     match focus {
-        Focus::MPlus => &[Tag::Route, Tag::Slice, Tag::T5, Tag::T8],
-        Focus::Raid => &[Tag::T1],
+        Focus::MPlus => &[Tag::Route, Tag::Slice, Tag::T5, Tag::T8, Tag::T3, Tag::T2],
+        Focus::Raid => &[Tag::T1, Tag::T2, Tag::T3],
         Focus::Both => &[],
     }
 }
@@ -749,7 +749,9 @@ fn make_row(
             .flatten()
             .collect::<Vec<_>>()
             .join(" · ");
-        slot = (!m.slot.is_empty()).then(|| crate::simc_input::norm_slot(&m.slot));
+        slot = (!m.slot.is_empty())
+            .then(|| crate::simc_input::norm_slot(&m.slot))
+            .or_else(|| (items.len() == 1).then(|| items[0].slot.clone()));
         origin = origin_from_meta(m);
         info = Some(i);
     } else if talents.is_some() && items.is_empty() {

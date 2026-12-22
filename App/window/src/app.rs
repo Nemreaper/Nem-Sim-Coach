@@ -434,14 +434,28 @@ impl App {
                 return;
             }
         };
+        if let sim_runner::SpecSimSupport::UnsupportedHealer {
+            spec_display,
+            message,
+        } = sim_runner::check_spec_sim_support(&parsed)
+        {
+            self.sim_ui.local_error = Some(InlineError {
+                message,
+                details: Some(format!(
+                    "Unsupported healer spec blocked pre-flight: {spec_display}"
+                )),
+                kind: ErrorKind::SimProcess,
+            });
+            return;
+        }
         let Some(root) = self.root.clone() else { return };
+        let effective_stages =
+            sim_runner::normalize_stages_for_class(&parsed.class_token, &self.sim_ui.stages);
         self.sim_ui.local_error = None;
         self.sim_ui.sim_progress = Some(SimProgress {
             stage_idx: 1,
-            stage_total: self.sim_ui.stages.len().max(1),
-            stage_label: self
-                .sim_ui
-                .stages
+            stage_total: effective_stages.len().max(1),
+            stage_label: effective_stages
                 .first()
                 .map(|t| t.long().to_string())
                 .unwrap_or_else(|| "1 Target".into()),
@@ -455,7 +469,7 @@ impl App {
             sim_type: self.sim_ui.sim_type,
             drop_ilvl: (self.sim_ui.sim_type == sim_runner::SimType::Droptimizer)
                 .then_some(self.sim_ui.drop_ilvl),
-            stages: self.sim_ui.stages.clone(),
+            stages: effective_stages,
         };
         self.sim_job = Some(sim_runner::start_local_sim(req, ctx.clone()));
     }
@@ -1072,12 +1086,18 @@ pub fn target_rows(rep: &Report, ids: &BTreeSet<u32>) -> Vec<usize> {
         .collect()
 }
 
-/// Stage columns to show: 1T, 5T, 8T, and the M+ stage (all simmed combat profiles visible).
+/// Stage columns to show: 1T, 2T, 3T, 5T, 8T, and the M+ stage (all simmed combat profiles visible).
 pub fn cols(rep: &Report) -> Vec<Tag> {
     let has = |t| rep.baselines.contains_key(&t);
     let mut v = Vec::new();
     if has(Tag::T1) {
         v.push(Tag::T1);
+    }
+    if has(Tag::T2) {
+        v.push(Tag::T2);
+    }
+    if has(Tag::T3) {
+        v.push(Tag::T3);
     }
     if has(Tag::T5) {
         v.push(Tag::T5);
@@ -2020,7 +2040,7 @@ pub fn talent_verdict(rep: Option<&Report>, on_talents_page: bool) -> (String, S
     if let Some(b) = rank::best_talents(rep) {
         let s = b.score.unwrap();
         let tradeoff = if rep.focus == Focus::Both {
-            let mplus_tag = [Tag::Route, Tag::Slice, Tag::T5, Tag::T8]
+            let mplus_tag = [Tag::Route, Tag::Slice, Tag::T5, Tag::T8, Tag::T3, Tag::T2]
                 .into_iter()
                 .find(|t| b.deltas.contains_key(t));
             let mut losses = Vec::new();

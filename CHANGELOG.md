@@ -2,6 +2,16 @@
 
 All notable changes to **Nem Sim Coach** are documented in this file.
 
+## [0.7.0] - 2026-12-22
+
+### Accuracy & Engine
+- Hardened Top Gear 2H/OH safety: emits `off_hand=empty` on 2H swaps, blocks illegal 2H+OH combinations, and fails closed when Raidbots metadata is missing.
+- Switched Demon Hunter Mythic+ simulations to `DungeonRoute`, avoiding `DungeonSlice` `rc=71` crashes and inaccuracy warnings.
+- Added pre-flight healer spec guard and Augmentation Evoker advisory before running simulations.
+- Preserved `embellishment=` tokens (ignoring `embellishment=none`), enforced the max-2 embellishment cap (`itemLimit` category `512`), and deduplicated unique-equipped weapons and Plume trinkets (`itemLimit` category `704`).
+- Updated 40-spec weapon-table accuracy: Survival Hunter 2H Axes/Swords and dual-wield 1H/Daggers, Devourer Demon Hunter (`1480`) Intellect Daggers, Outlaw Rogue off-hand-only Daggers, and exclusion of cosmetic warglaive (`258045`) and `nonSeasonal` Sporefall drops.
+- Improved socket/gem fallback handling, fixed Raidbots import whitespace, metadata, and slot-preservation edge cases, and bounded Top Gear combo generation.
+
 ## [0.6.0] - 2026-12-22
 
 > **Important upgrade note:** Previously saved Droptimizer and Top Gear reports keep their older scores until re-simmed. Re-run existing sims after upgrading to benefit from the enchant/gem carry-over and unique-equipped duplicate ring/trinket fixes.

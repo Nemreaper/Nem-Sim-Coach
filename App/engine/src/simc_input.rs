@@ -11,6 +11,7 @@ pub struct ItemSpec {
     pub enchant: Option<u32>,
     pub gems: Vec<u32>,
     pub crafted_stats: Vec<u32>,
+    pub embellishment: Option<String>,
     /// The text after `slot=`.
     pub raw: String,
 }
@@ -81,6 +82,12 @@ pub fn parse_item_line(line: &str) -> Option<ItemSpec> {
             "enchant_id" => it.enchant = v.trim().parse().ok(),
             "gem_id" => it.gems = nums(v),
             "crafted_stats" => it.crafted_stats = nums(v),
+            "embellishment" => {
+                let tok = v.trim();
+                if !tok.is_empty() {
+                    it.embellishment = Some(tok.to_string());
+                }
+            }
             _ => {}
         }
     }

@@ -7,6 +7,8 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tag {
     T1,
+    T2,
+    T3,
     T5,
     T8,
     Route,
@@ -14,11 +16,21 @@ pub enum Tag {
 }
 
 impl Tag {
-    pub const ALL: [Tag; 5] = [Tag::T1, Tag::T5, Tag::T8, Tag::Route, Tag::Slice];
+    pub const ALL: [Tag; 7] = [
+        Tag::T1,
+        Tag::T2,
+        Tag::T3,
+        Tag::T5,
+        Tag::T8,
+        Tag::Route,
+        Tag::Slice,
+    ];
 
     pub fn parse(s: &str) -> Option<Tag> {
         match s {
             "1t" => Some(Tag::T1),
+            "2t" => Some(Tag::T2),
+            "3t" => Some(Tag::T3),
             "5t" => Some(Tag::T5),
             "8t" => Some(Tag::T8),
             "rt" => Some(Tag::Route),
@@ -29,6 +41,8 @@ impl Tag {
     pub fn code(self) -> &'static str {
         match self {
             Tag::T1 => "1t",
+            Tag::T2 => "2t",
+            Tag::T3 => "3t",
             Tag::T5 => "5t",
             Tag::T8 => "8t",
             Tag::Route => "rt",
@@ -39,6 +53,8 @@ impl Tag {
     pub fn short(self) -> &'static str {
         match self {
             Tag::T1 => "1T",
+            Tag::T2 => "2T",
+            Tag::T3 => "3T",
             Tag::T5 => "5T",
             Tag::T8 => "8T",
             Tag::Route => "M+",
@@ -48,6 +64,8 @@ impl Tag {
     pub fn long(self) -> &'static str {
         match self {
             Tag::T1 => "1 Target",
+            Tag::T2 => "2 Target",
+            Tag::T3 => "3 Target",
             Tag::T5 => "5 Target",
             Tag::T8 => "8 Target",
             Tag::Route => "M+ Route",
@@ -136,6 +154,10 @@ pub fn infer_tag(fight_style: &str, targets: u32) -> Tag {
         Tag::T8
     } else if targets >= 4 {
         Tag::T5
+    } else if targets == 3 {
+        Tag::T3
+    } else if targets == 2 {
+        Tag::T2
     } else {
         Tag::T1
     }
@@ -197,18 +219,21 @@ struct Player {
     specialization: String,
     #[serde(default)]
     talents: Option<serde_json::Value>,
+    #[serde(default)]
     collected_data: Collected,
     #[serde(default)]
     gear: BTreeMap<String, JGear>,
     #[serde(default)]
     scale_factors: BTreeMap<String, f64>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Collected {
+    #[serde(default)]
     dps: Dps,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Dps {
+    #[serde(default)]
     mean: f64,
     #[serde(default)]
     mean_std_dev: f64,
@@ -453,12 +478,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn infers_all_five_stage_tags() {
+    fn infers_all_stage_tags_including_cleave_2t_3t() {
         assert_eq!(infer_tag("Patchwerk", 1), Tag::T1);
+        assert_eq!(infer_tag("Patchwerk", 2), Tag::T2);
+        assert_eq!(infer_tag("Patchwerk", 3), Tag::T3);
         assert_eq!(infer_tag("Patchwerk", 5), Tag::T5);
         assert_eq!(infer_tag("Patchwerk", 8), Tag::T8);
         assert_eq!(infer_tag("DungeonRoute", 1), Tag::Route);
         assert_eq!(infer_tag("DungeonSlice", 1), Tag::Slice);
+        assert_eq!(Tag::parse("2t"), Some(Tag::T2));
+        assert_eq!(Tag::parse("3t"), Some(Tag::T3));
+        assert_eq!(Tag::T2.short(), "2T");
+        assert_eq!(Tag::T2.long(), "2 Target");
+        assert_eq!(Tag::T3.short(), "3T");
+        assert_eq!(Tag::T3.long(), "3 Target");
+    }
+
+    #[test]
+    fn sim14_parses_missing_dps_without_failing() {
+        let json = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 2 },
+                "players": [{
+                    "name": "Healer",
+                    "specialization": "Restoration Druid",
+                    "collected_data": {}
+                }]
+            }
+        }"#;
+        let st = parse_stage(json).unwrap();
+        assert_eq!(st.infer_tag(), Tag::T2);
+        assert_eq!(st.mean, 0.0);
+        assert_eq!(st.err, 0.0);
     }
 
     #[test]

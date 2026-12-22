@@ -980,7 +980,8 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
 
     ui.add_space(8.0);
 
-    // 3. Live Parsed Character Summary Pill
+    // 3. Live Parsed Character Summary Pill + Spec Support Guard / Advisory
+    let mut blocked_healer_msg: Option<String> = None;
     match &app.sim_ui.parsed_cache {
         Some(Ok(parsed)) => {
             let full_spec = parsed.full_spec_display();
@@ -1011,6 +1012,41 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
                         ui.label(RichText::new(meta.trim()).font(mono(12.0)).color(INK2));
                     });
                 });
+
+            match sim_runner::check_spec_sim_support(parsed) {
+                sim_runner::SpecSimSupport::UnsupportedHealer { message, .. } => {
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(ERR_CARD_BG)
+                        .stroke(Stroke::new(1.0, LOSS))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(&message).font(body(12.5)).color(INK));
+                        });
+                    blocked_healer_msg = Some(message);
+                }
+                sim_runner::SpecSimSupport::Advisory { headline, detail } => {
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(SURFACE2)
+                        .stroke(Stroke::new(1.0, GOLD.gamma_multiply(0.65)))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                status_dot(ui, GOLD);
+                                ui.label(RichText::new(headline).font(semi(12.5)).color(GOLD));
+                                ui.label(RichText::new("·").color(MUTED));
+                                ui.label(RichText::new(detail).font(body(12.0)).color(INK2));
+                            });
+                        });
+                }
+                sim_runner::SpecSimSupport::Supported => {}
+            }
         }
         Some(Err(msg)) => {
             Frame::new()
@@ -1169,6 +1205,20 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
         }
     });
 
+    if let Some(Ok(parsed)) = &app.sim_ui.parsed_cache
+        && parsed.class_token == "demonhunter"
+        && app.sim_ui.stages.contains(&Tag::Slice)
+    {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Demon Hunter M+ sims run as M+ Route (DungeonRoute) because SimulationCraft marks DungeonSlice inaccurate for Demon Hunters.",
+            )
+            .font(body(11.5))
+            .color(GOLD),
+        );
+    }
+
     ui.add_space(14.0);
 
     // 5. Run Action & Live Progress Strip
@@ -1177,8 +1227,13 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
     } else {
         let simc_ok = app.simc_ready();
         let has_valid_paste = matches!(app.sim_ui.parsed_cache, Some(Ok(_)));
-        let can_run = !app.sim_ui.simc_text.trim().is_empty() && simc_ok && has_valid_paste;
-        let disabled_tip = if !simc_ok {
+        let can_run = !app.sim_ui.simc_text.trim().is_empty()
+            && simc_ok
+            && has_valid_paste
+            && blocked_healer_msg.is_none();
+        let disabled_tip: &str = if let Some(ref msg) = blocked_healer_msg {
+            msg.as_str()
+        } else if !simc_ok {
             copy::ERR_MISSING_SIMC
         } else if app.sim_ui.simc_text.trim().is_empty() {
             copy::SIMC_PLACEHOLDER

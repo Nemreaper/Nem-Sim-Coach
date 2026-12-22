@@ -9,6 +9,7 @@ use crate::sim_runner::{
 use engine::items::ItemDb;
 use engine::simc_json::{self, Tag};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -447,22 +448,27 @@ pub fn import_json_bytes(
 
     // If Raidbots `simbot.input` carries profileset definitions, regenerate ONLY validated
     // gear/talent profilesets into `<run_id>.simc` so untrusted directives are never persisted.
-    let mut wrote_simc = false;
+    let mut profileset_slots: HashMap<String, String> = HashMap::new();
     if let Some(input_str) = simbot.and_then(|s| s.get("input")).and_then(Value::as_str)
         && input_str.contains("profileset.")
         && let Some(clean_ps) = sanitize_imported_profilesets(input_str)
     {
+        for def in engine::simc_input::parse_profilesets(&clean_ps) {
+            if def.items.len() == 1 {
+                profileset_slots.insert(def.name, def.items[0].slot.clone());
+            }
+        }
         let _ = write_atomic_bytes(&sims_dir.join(format!("{run_id}.simc")), clean_ps.as_bytes());
-        wrote_simc = true;
     }
 
-    // If no `.simc` input was bundled and profileset names use Raidbots Droptimizer `/` encoding
+    // Whenever profileset names use Raidbots Droptimizer `/` encoding
     // (`instance/difficulty/encounter/itemId/ilvl/...`), synthesize `<run_id>_meta.json` using
-    // Raidbots static data if installed so Overview / Upgrades / Farm Targets resolve cleanly.
-    if !wrote_simc && !stage.sets.is_empty() {
+    // Raidbots static data if installed so Overview / Upgrades / Farm Targets resolve cleanly
+    // even when `simbot.input` was also present, while preserving known slot definitions.
+    if !stage.sets.is_empty() {
         let rb_dir = root.join("shared").join("raidbots");
         let db = ItemDb::from_raidbots(&rb_dir).ok();
-        let meta_entries = synthesize_raidbots_meta(&stage.sets, db.as_ref());
+        let meta_entries = synthesize_raidbots_meta(&stage.sets, db.as_ref(), &profileset_slots);
         if !meta_entries.is_empty()
             && let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta_entries)
         {
@@ -482,15 +488,20 @@ pub fn import_json_bytes(
 }
 
 /// Attempts to decode Raidbots Droptimizer profileset names (`inst/diff/enc/itemId/ilvl/...`)
-/// into `MetaEntry` records so item names & drop sources populate automatically.
+/// into `MetaEntry` records so item names & drop sources populate automatically, preserving any
+/// known slot from sanitized profilesets or JSON overrides.
 fn synthesize_raidbots_meta(
     sets: &[simc_json::SetResult],
     db: Option<&ItemDb>,
+    profileset_slots: &HashMap<String, String>,
 ) -> Vec<GeneratedMetaEntry> {
     let mut out = Vec::new();
     for s in sets {
         let parts: Vec<&str> = s.name.split('/').collect();
         if parts.len() < 4 {
+            continue;
+        }
+        if parts[0].parse::<i64>().is_err() || parts[2].parse::<i64>().is_err() {
             continue;
         }
         let Ok(item_id) = parts[3].parse::<u32>() else {
@@ -499,7 +510,19 @@ fn synthesize_raidbots_meta(
         if item_id == 0 {
             continue;
         }
-        let ilvl = parts.get(4).and_then(|x| x.parse::<u32>().ok());
+        let ilvl = parts
+            .get(4)
+            .and_then(|x| x.parse::<u32>().ok())
+            .filter(|&l| (100..=1000).contains(&l));
+        let slot = profileset_slots
+            .get(&s.name)
+            .cloned()
+            .or_else(|| {
+                s.overrides
+                    .as_ref()
+                    .and_then(|o| (o.gear.len() == 1).then(|| o.gear[0].slot.clone()))
+            })
+            .unwrap_or_default();
         let (item_name, source, boss) = if let Some(info) = db.and_then(|d| d.get(item_id)) {
             let src = match info.kind {
                 engine::items::SourceKind::Dungeon => "M+".to_string(),
@@ -523,7 +546,7 @@ fn synthesize_raidbots_meta(
         };
         out.push(GeneratedMetaEntry {
             name: s.name.clone(),
-            slot: String::new(),
+            slot,
             kind: "drop".into(),
             id: item_id,
             item: item_name,
@@ -956,6 +979,114 @@ profileset.\"bad_io\"+=json2=/etc/passwd\n";
 
         let chars = runs::discover(&base);
         assert_eq!(chars.len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sim15_sim4_sanitize_imported_profilesets_preserves_named_items_whitespace_and_embellishments() {
+        let raw = "profileset.\"bag_neck\"+=neck=Pendant of Malefic Fury, id=251142, ilevel=341, embellishment=arcanoweave_lining\n\
+profileset.\"bad_smuggle\"+=neck=,id=999999 html=smuggled.html\n\
+profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
+        let clean = sanitize_imported_profilesets(raw).unwrap();
+        assert!(
+            clean.contains(
+                "profileset.\"bag_neck\"+=neck=,id=251142,ilevel=341,embellishment=arcanoweave_lining\n"
+            ),
+            "expected named item + embellishment to survive sanitization:\n{clean}"
+        );
+        assert!(!clean.contains("999999"));
+        assert!(!clean.contains("smuggled"));
+        assert!(!clean.contains("12345"));
+    }
+
+    #[test]
+    fn sim16_synthesizes_droptimizer_meta_even_with_simbot_input_and_checks_ilvl_bounds() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_sim16_meta_bounds_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let rb_dir = base.join("shared").join("raidbots");
+        fs::create_dir_all(&rb_dir).unwrap();
+        fs::write(
+            rb_dir.join("rb_instances.json"),
+            r#"[{"id":-1,"name":"M+","type":"dungeon","encounters":[{"id":1030,"name":"Temple"}]},{"id":1030,"name":"Temple","type":"dungeon","encounters":[{"id":2144,"name":"Galvazzt"}]}]"#,
+        )
+        .unwrap();
+        fs::write(
+            rb_dir.join("rb_equippable-items.json"),
+            r#"[{"id":158366,"name":"Charged Sandstone Band","sources":[{"instanceId":1030,"encounterId":2144},{"instanceId":-1,"encounterId":1030}]}]"#,
+        )
+        .unwrap();
+
+        let dropt_json = r#"{
+            "version": "1210-01",
+            "simbot": {
+                "charClass": "hunter",
+                "player": "Nemranger",
+                "input": "profileset.\"1030/mythic-plus/2144/158366/334\"+=finger1=Charged Sandstone Band,id=158366,ilevel=334\nprofileset.\"1030/mythic-plus/2144/158366/12854\"+=finger1=Charged Sandstone Band,id=158366,bonus_id=12854\n"
+            },
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{
+                    "name": "Nemranger",
+                    "specialization": "Marksmanship Hunter",
+                    "collected_data": { "dps": { "mean": 150000.0, "mean_std_dev": 100.0 } },
+                    "gear": {
+                        "finger1": { "name": "old_signet", "encoded_item": "old,id=900", "ilevel": 320 }
+                    }
+                }],
+                "profilesets": {
+                    "results": [
+                        { "name": "1030/mythic-plus/2144/158366/334", "mean": 155000.0, "stddev": 300.0, "iterations": 1000 },
+                        { "name": "1030/mythic-plus/2144/158366/12854", "mean": 154000.0, "stddev": 300.0, "iterations": 1000 }
+                    ]
+                }
+            }
+        }"#;
+        let res = import_json_bytes(dropt_json.as_bytes(), &base, Some("rb_sim16_test")).unwrap();
+        let chars = runs::discover(&base);
+        let run = chars[0]
+            .runs
+            .iter()
+            .find(|r| r.id == res.run_id)
+            .expect("imported run found");
+        let meta_path = run.meta.as_ref().expect("meta.json must be synthesized even when .simc was written");
+        let meta = runs::read_meta(meta_path).unwrap();
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta[0].item, "Charged Sandstone Band");
+        assert_eq!(meta[0].slot, "finger1");
+        assert_eq!(meta[0].source, "M+");
+        assert_eq!(meta[0].boss, "Temple / Galvazzt");
+        assert_eq!(meta[0].ilvl, Some(334));
+        // Out-of-bounds bonus ID 12854 must NOT be treated as an ilvl.
+        assert_eq!(meta[1].ilvl, None);
+
+        // Verify F4: ranking preserves known slot AND equipped replacement item name!
+        let db = ItemDb::from_raidbots(&rb_dir).unwrap();
+        let inputs = Inputs::load(&run.dir);
+        let rep = rank::build(run, &Context { db: &db, inputs: &inputs }, Focus::Raid);
+        assert_eq!(rep.rows[0].slot.as_deref(), Some("finger1"));
+        assert_eq!(rep.rows[0].replaces.as_deref(), Some("Old Signet"));
+        assert!(rep.rows[0].subtitle.contains("Ring 1"));
+
+        // Also verify rank.rs fallback when an existing _meta.json has empty slot="".
+        let empty_slot_meta = serde_json::json!([{
+            "name": "1030/mythic-plus/2144/158366/334",
+            "slot": "",
+            "kind": "drop",
+            "id": 158366,
+            "item": "Charged Sandstone Band",
+            "source": "M+",
+            "boss": "Temple / Galvazzt",
+            "owned": false,
+            "ilvl": 334
+        }]);
+        fs::write(meta_path, serde_json::to_vec_pretty(&empty_slot_meta).unwrap()).unwrap();
+        let rep_fallback = rank::build(run, &Context { db: &db, inputs: &inputs }, Focus::Raid);
+        assert_eq!(rep_fallback.rows[0].slot.as_deref(), Some("finger1"));
+        assert_eq!(rep_fallback.rows[0].replaces.as_deref(), Some("Old Signet"));
 
         let _ = fs::remove_dir_all(&base);
     }
