@@ -24,7 +24,7 @@ pub struct Run {
 
 #[derive(Clone, Debug)]
 pub struct Character {
-    /// Folder name, e.g. `sub_trickster_nemreaper`.
+    /// `<class>/<char>` folder key, e.g. `rogue/sub_trickster_nemreaper`.
     pub key: String,
     pub dir: PathBuf,
     pub runs: Vec<Run>,
@@ -126,13 +126,14 @@ pub fn discover(root: &Path) -> Vec<Character> {
         return chars;
     };
     for c in classes.flatten() {
+        let class_name = c.file_name().to_string_lossy().into_owned();
         let Ok(inner) = std::fs::read_dir(c.path()) else {
             continue;
         };
         for ch in inner.flatten() {
             let dir = ch.path();
-            let key = ch.file_name().to_string_lossy().into_owned();
-            if !dir.is_dir() || key.to_lowercase().starts_with("archive") {
+            let folder = ch.file_name().to_string_lossy().into_owned();
+            if !dir.is_dir() || folder.to_lowercase().starts_with("archive") {
                 continue;
             }
             let mut runs = legacy_runs(&dir.join("sims"));
@@ -141,6 +142,7 @@ pub fn discover(root: &Path) -> Vec<Character> {
                 continue;
             }
             runs.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.id.cmp(&b.id)));
+            let key = format!("{class_name}/{folder}");
             chars.push(Character { key, dir, runs });
         }
     }

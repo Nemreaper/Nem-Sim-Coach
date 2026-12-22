@@ -16,9 +16,9 @@ use eframe::egui::{self, Align2, Color32, Frame, Rect, Stroke, StrokeKind, Ui, p
 use engine::items::SourceKind;
 use engine::rank::{self, Focus, Origin, Report, Row};
 use engine::simc_json::Tag;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 pub const RAIL_W: f32 = 316.0;
@@ -59,6 +59,9 @@ impl Tab {
         if norm.eq_ignore_ascii_case("sim") || norm.eq_ignore_ascii_case("import") {
             return Some(Tab::Sim);
         }
+        if norm.eq_ignore_ascii_case("farm") {
+            return Some(Tab::Farm);
+        }
         Tab::ALL.into_iter().find(|t| {
             t.label()
                 .replace([' ', '&'], "")
@@ -91,6 +94,17 @@ struct PendingSelect {
     import_stage: Option<Tag>,
 }
 
+type KslResult = Result<(String, usize), String>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct KslCacheKey {
+    char_key: String,
+    run_id: String,
+    focus: Focus,
+    snapshot_gen: u64,
+    ids: BTreeSet<u32>,
+}
+
 pub struct App {
     rx: Option<Receiver<Msg>>,
     reload: Option<ReloadHandle>,
@@ -119,6 +133,11 @@ pub struct App {
     pub slot_filter: Option<String>,
     pub source_filter: Option<&'static str>,
     pub targets: HashMap<(String, String), BTreeSet<u32>>,
+    pub manual_targets: HashSet<(String, String)>,
+    snapshot_gen: u64,
+    ksl_cache: Option<(KslCacheKey, KslResult)>,
+    #[cfg(test)]
+    ksl_rebuilds: usize,
     pub expanded: Option<String>,
     toast: Option<(String, f64)>,
     shot: Option<Shot>,
@@ -160,8 +179,10 @@ impl App {
             settings.custom_simc_path.clone(),
             cc.egui_ctx.clone(),
         ));
-        let mut sim_ui = SimUiState::default();
-        sim_ui.checking_simc = true;
+        let sim_ui = SimUiState {
+            checking_simc: true,
+            ..Default::default()
+        };
         let (rx, reload) = match root.clone() {
             Some(r) => {
                 let (rx, rh) = model::start(r, cc.egui_ctx.clone());
@@ -210,6 +231,11 @@ impl App {
             slot_filter: None,
             source_filter: None,
             targets: HashMap::new(),
+            manual_targets: HashSet::new(),
+            snapshot_gen: 0,
+            ksl_cache: None,
+            #[cfg(test)]
+            ksl_rebuilds: 0,
             expanded: None,
             toast: None,
             shot: args.shot.clone().map(|path| Shot {
@@ -442,6 +468,15 @@ impl App {
         self.pending_toast = Some(copy::ERR_CANCELLED.into());
     }
 
+    pub fn cancel_import(&mut self) {
+        if let Some(job) = self.import_job.take() {
+            job.cancel();
+        }
+        self.sim_ui.importing_url = false;
+        self.sim_ui.importing_local = false;
+        self.pending_toast = Some("Import cancelled.".into());
+    }
+
     pub fn try_start_raidbots_import(&mut self, ctx: &egui::Context) {
         if self.import_job.is_some() {
             return;
@@ -500,9 +535,13 @@ impl App {
                         let f = self.focus;
                         for c in &mut self.chars {
                             for r in &mut c.runs {
-                                rank::refocus(&mut r.report, f);
+                                rank::refocus(&mut Arc::make_mut(r).report, f);
                             }
                         }
+                        self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
+                        self.targets
+                            .retain(|k, _| self.manual_targets.contains(k));
+                        self.ksl_cache = None;
                         self.char_idx = self.char_idx.min(self.chars.len().saturating_sub(1));
                         got_snapshot = true;
                     }
@@ -516,107 +555,125 @@ impl App {
 
         // 2a. Poll background simc scanner / verifier
         let mut simc_finished = false;
+        let mut simc_disconnected = false;
         if let Some(job) = &self.simc_job {
-            while let Ok(msg) = job.rx.try_recv() {
-                match msg {
-                    SimcMsg::StartupDone { outcome } => {
-                        self.sim_ui.checking_simc = false;
-                        simc_finished = true;
-                        match outcome {
-                            StartupSimcOutcome::Verified(d) => {
-                                self.settings.simc_version_banner = Some(d.banner.clone());
-                                self.save_settings();
-                                self.detected_simc = Some(d);
-                                self.pending_simc_candidate = None;
-                                self.sim_ui.local_error = None;
-                                if self
-                                    .sim_ui
-                                    .setup_error
-                                    .as_ref()
-                                    .is_some_and(|e| e.kind == ErrorKind::MissingSimc)
-                                {
-                                    self.sim_ui.setup_error = None;
+            loop {
+                match job.rx.try_recv() {
+                    Ok(msg) => match msg {
+                        SimcMsg::StartupDone { outcome } => {
+                            self.sim_ui.checking_simc = false;
+                            simc_finished = true;
+                            match outcome {
+                                StartupSimcOutcome::Verified(d) => {
+                                    self.settings.simc_version_banner = Some(d.banner.clone());
+                                    self.save_settings();
+                                    self.detected_simc = Some(d);
+                                    self.pending_simc_candidate = None;
+                                    self.sim_ui.local_error = None;
+                                    if self
+                                        .sim_ui
+                                        .setup_error
+                                        .as_ref()
+                                        .is_some_and(|e| e.kind == ErrorKind::MissingSimc)
+                                    {
+                                        self.sim_ui.setup_error = None;
+                                    }
                                 }
-                            }
-                            StartupSimcOutcome::UnverifiedCandidate(path) => {
-                                self.detected_simc = None;
-                                self.pending_simc_candidate = Some(path);
-                            }
-                            StartupSimcOutcome::NotFound => {
-                                self.detected_simc = None;
-                                self.pending_simc_candidate = None;
+                                StartupSimcOutcome::UnverifiedCandidate(path) => {
+                                    self.detected_simc = None;
+                                    self.pending_simc_candidate = Some(path);
+                                }
+                                StartupSimcOutcome::NotFound => {
+                                    self.detected_simc = None;
+                                    self.pending_simc_candidate = None;
+                                }
                             }
                         }
-                    }
-                    SimcMsg::ScanDone {
-                        detected,
-                        user_triggered,
-                    } => {
-                        self.sim_ui.checking_simc = false;
-                        simc_finished = true;
-                        match detected {
-                            Some(d) => {
-                                self.settings.custom_simc_path = Some(d.path.clone());
-                                self.settings.simc_version_banner = Some(d.banner.clone());
-                                self.save_settings();
-                                self.detected_simc = Some(d);
-                                self.pending_simc_candidate = None;
-                                self.sim_ui.local_error = None;
-                                if self
-                                    .sim_ui
-                                    .setup_error
-                                    .as_ref()
-                                    .is_some_and(|e| e.kind == ErrorKind::MissingSimc)
-                                {
-                                    self.sim_ui.setup_error = None;
+                        SimcMsg::ScanDone {
+                            detected,
+                            user_triggered,
+                        } => {
+                            self.sim_ui.checking_simc = false;
+                            simc_finished = true;
+                            match detected {
+                                Some(d) => {
+                                    self.settings.custom_simc_path = Some(d.path.clone());
+                                    self.settings.simc_version_banner = Some(d.banner.clone());
+                                    self.save_settings();
+                                    self.detected_simc = Some(d);
+                                    self.pending_simc_candidate = None;
+                                    self.sim_ui.local_error = None;
+                                    if self
+                                        .sim_ui
+                                        .setup_error
+                                        .as_ref()
+                                        .is_some_and(|e| e.kind == ErrorKind::MissingSimc)
+                                    {
+                                        self.sim_ui.setup_error = None;
+                                    }
+                                    if user_triggered {
+                                        self.pending_toast =
+                                            Some("SimulationCraft detected and verified".into());
+                                    }
                                 }
-                                if user_triggered {
+                                None => {
+                                    self.detected_simc = None;
+                                    self.pending_simc_candidate = None;
+                                    if user_triggered {
+                                        self.pending_toast = Some(
+                                            "SimulationCraft not found — install it or browse to simc"
+                                                .into(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        SimcMsg::VerifyDone { result } => {
+                            self.sim_ui.checking_simc = false;
+                            simc_finished = true;
+                            match result {
+                                Ok(d) => {
+                                    self.settings.custom_simc_path = Some(d.path.clone());
+                                    self.settings.simc_version_banner = Some(d.banner.clone());
+                                    self.save_settings();
+                                    self.detected_simc = Some(d);
+                                    self.pending_simc_candidate = None;
+                                    self.sim_ui.setup_error = None;
+                                    self.sim_ui.local_error = None;
                                     self.pending_toast =
-                                        Some("SimulationCraft detected and verified".into());
+                                        Some("SimulationCraft binary verified and saved".into());
                                 }
-                            }
-                            None => {
-                                self.detected_simc = None;
-                                self.pending_simc_candidate = None;
-                                if user_triggered {
-                                    self.pending_toast = Some(
-                                        "SimulationCraft not found — install it or browse to simc"
-                                            .into(),
-                                    );
+                                Err(e) => {
+                                    self.sim_ui.setup_error = Some(InlineError {
+                                        message: copy::ERR_MISSING_SIMC.into(),
+                                        details: Some(e),
+                                        kind: ErrorKind::MissingSimc,
+                                    });
                                 }
                             }
                         }
-                    }
-                    SimcMsg::VerifyDone { result } => {
-                        self.sim_ui.checking_simc = false;
-                        simc_finished = true;
-                        match result {
-                            Ok(d) => {
-                                self.settings.custom_simc_path = Some(d.path.clone());
-                                self.settings.simc_version_banner = Some(d.banner.clone());
-                                self.save_settings();
-                                self.detected_simc = Some(d);
-                                self.pending_simc_candidate = None;
-                                self.sim_ui.setup_error = None;
-                                self.sim_ui.local_error = None;
-                                self.pending_toast =
-                                    Some("SimulationCraft binary verified and saved".into());
-                            }
-                            Err(e) => {
-                                self.sim_ui.setup_error = Some(InlineError {
-                                    message: copy::ERR_MISSING_SIMC.into(),
-                                    details: Some(e),
-                                    kind: ErrorKind::MissingSimc,
-                                });
-                            }
+                        SimcMsg::Cancelled => {
+                            self.sim_ui.checking_simc = false;
+                            simc_finished = true;
                         }
-                    }
-                    SimcMsg::Cancelled => {
-                        self.sim_ui.checking_simc = false;
-                        simc_finished = true;
+                    },
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        simc_disconnected = true;
+                        break;
                     }
                 }
             }
+        }
+        if simc_disconnected && !simc_finished {
+            simc_finished = true;
+            self.sim_ui.checking_simc = false;
+            self.sim_ui.setup_error = Some(InlineError {
+                message: "SimulationCraft check stopped unexpectedly. Click Re-scan to try again."
+                    .into(),
+                details: Some("simc worker channel disconnected before returning a result".into()),
+                kind: ErrorKind::MissingSimc,
+            });
         }
         if simc_finished {
             self.simc_job = None;
@@ -624,41 +681,59 @@ impl App {
 
         // 2b. Poll Raidbots static item data HTTPS downloader
         let mut data_finished = false;
+        let mut data_disconnected = false;
         if let Some(job) = &self.data_job {
-            while let Ok(msg) = job.rx.try_recv() {
-                match msg {
-                    EngineMsg::Progress { stage, done, total } => {
-                        self.sim_ui.download_progress = Some(DownloadProgress { stage, done, total });
-                    }
-                    EngineMsg::DownloadDone { raidbots_date } => {
-                        data_finished = true;
-                        self.sim_ui.download_progress = None;
-                        self.sim_ui.setup_error = None;
-                        self.settings.raidbots_date = Some(raidbots_date);
-                        self.save_settings();
-                        if let Some(r) = &self.reload {
-                            r.trigger(true);
+            loop {
+                match job.rx.try_recv() {
+                    Ok(msg) => match msg {
+                        EngineMsg::Progress { stage, done, total } => {
+                            self.sim_ui.download_progress =
+                                Some(DownloadProgress { stage, done, total });
                         }
-                        if self.simc_ready() && self.raidbots_files_ready() {
-                            self.sim_ui.setup_expanded = Some(false);
+                        EngineMsg::DownloadDone { raidbots_date } => {
+                            data_finished = true;
+                            self.sim_ui.download_progress = None;
+                            self.sim_ui.setup_error = None;
+                            self.settings.raidbots_date = Some(raidbots_date);
+                            self.save_settings();
+                            if let Some(r) = &self.reload {
+                                r.trigger(true);
+                            }
+                            if self.simc_ready() && self.raidbots_files_ready() {
+                                self.sim_ui.setup_expanded = Some(false);
+                            }
+                            self.pending_toast = Some("Raidbots item data ready".into());
                         }
-                        self.pending_toast = Some("Raidbots item data ready".into());
-                    }
-                    EngineMsg::Failed { message, details } => {
-                        data_finished = true;
-                        self.sim_ui.download_progress = None;
-                        self.sim_ui.setup_error = Some(InlineError {
-                            message,
-                            details: Some(details),
-                            kind: ErrorKind::Download,
-                        });
-                    }
-                    EngineMsg::Cancelled => {
-                        data_finished = true;
-                        self.sim_ui.download_progress = None;
+                        EngineMsg::Failed { message, details } => {
+                            data_finished = true;
+                            self.sim_ui.download_progress = None;
+                            self.sim_ui.setup_error = Some(InlineError {
+                                message,
+                                details: Some(details),
+                                kind: ErrorKind::Download,
+                            });
+                        }
+                        EngineMsg::Cancelled => {
+                            data_finished = true;
+                            self.sim_ui.download_progress = None;
+                        }
+                    },
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        data_disconnected = true;
+                        break;
                     }
                 }
             }
+        }
+        if data_disconnected && !data_finished {
+            data_finished = true;
+            self.sim_ui.download_progress = None;
+            self.sim_ui.setup_error = Some(InlineError {
+                message: copy::ERR_DOWNLOAD_INTERRUPTED.into(),
+                details: Some("Raidbots download worker disconnected unexpectedly".into()),
+                kind: ErrorKind::Download,
+            });
         }
         if data_finished {
             self.data_job = None;
@@ -666,108 +741,152 @@ impl App {
 
         // 3. Poll local sim runner
         let mut sim_finished = false;
+        let mut sim_disconnected = false;
         if let Some(job) = &self.sim_job {
-            while let Ok(msg) = job.rx.try_recv() {
-                match msg {
-                    SimMsg::Progress {
-                        stage_idx,
-                        stage_total,
-                        stage_label,
-                        elapsed_secs,
-                        log_tail,
-                    } => {
-                        self.sim_ui.sim_progress = Some(SimProgress {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(msg) => match msg {
+                        SimMsg::Progress {
                             stage_idx,
                             stage_total,
                             stage_label,
                             elapsed_secs,
                             log_tail,
-                        });
-                    }
-                    SimMsg::Completed {
-                        char_key,
-                        run_id,
-                        player,
-                    } => {
-                        sim_finished = true;
-                        self.sim_ui.sim_progress = None;
-                        self.sim_ui.local_error = None;
-                        self.pending_select = Some(PendingSelect {
+                        } => {
+                            self.sim_ui.sim_progress = Some(SimProgress {
+                                stage_idx,
+                                stage_total,
+                                stage_label,
+                                elapsed_secs,
+                                log_tail,
+                            });
+                        }
+                        SimMsg::Completed {
                             char_key,
                             run_id,
                             player,
-                            import_stage: None,
-                        });
-                        if let Some(r) = &self.reload {
-                            r.trigger(false);
+                        } => {
+                            sim_finished = true;
+                            self.sim_ui.sim_progress = None;
+                            self.sim_ui.local_error = None;
+                            self.pending_select = Some(PendingSelect {
+                                char_key,
+                                run_id,
+                                player,
+                                import_stage: None,
+                            });
+                            if let Some(r) = &self.reload {
+                                r.trigger(false);
+                            }
                         }
-                    }
-                    SimMsg::Cancelled => {
-                        sim_finished = true;
-                        self.sim_ui.sim_progress = None;
-                        self.pending_toast = Some(copy::ERR_CANCELLED.into());
-                    }
-                    SimMsg::Failed { message, details } => {
-                        sim_finished = true;
-                        self.sim_ui.sim_progress = None;
-                        self.sim_ui.local_error = Some(InlineError {
-                            message,
-                            details: Some(details),
-                            kind: ErrorKind::SimProcess,
-                        });
+                        SimMsg::Cancelled => {
+                            sim_finished = true;
+                            self.sim_ui.sim_progress = None;
+                            self.pending_toast = Some(copy::ERR_CANCELLED.into());
+                        }
+                        SimMsg::Failed { message, details } => {
+                            sim_finished = true;
+                            self.sim_ui.sim_progress = None;
+                            self.sim_ui.local_error = Some(InlineError {
+                                message,
+                                details: Some(details),
+                                kind: ErrorKind::SimProcess,
+                            });
+                        }
+                    },
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        sim_disconnected = true;
+                        break;
                     }
                 }
             }
+        }
+        if sim_disconnected && !sim_finished {
+            sim_finished = true;
+            self.sim_ui.sim_progress = None;
+            self.sim_ui.local_error = Some(InlineError {
+                message: copy::ERR_SIM_PROCESS.into(),
+                details: Some("local sim worker disconnected unexpectedly".into()),
+                kind: ErrorKind::SimProcess,
+            });
         }
         if sim_finished {
             self.sim_job = None;
         }
 
-        // 4. Poll Raidbots URL importer
+        // 4. Poll Raidbots URL / local JSON importer
         let mut import_finished = false;
+        let mut import_disconnected = false;
         if let Some(job) = &self.import_job {
-            while let Ok(msg) = job.rx.try_recv() {
-                match msg {
-                    ImportMsg::Done(res) => {
-                        import_finished = true;
-                        self.sim_ui.importing_url = false;
-                        self.sim_ui.importing_local = false;
-                        self.sim_ui.import_error = None;
-                        self.pending_select = Some(PendingSelect {
-                            char_key: res.char_key,
-                            run_id: res.run_id,
-                            player: res.player,
-                            import_stage: Some(res.tag),
-                        });
-                        if let Some(r) = &self.reload {
-                            r.trigger(false);
+            loop {
+                match job.rx.try_recv() {
+                    Ok(msg) => match msg {
+                        ImportMsg::Done(res) => {
+                            import_finished = true;
+                            self.sim_ui.importing_url = false;
+                            self.sim_ui.importing_local = false;
+                            self.sim_ui.import_error = None;
+                            self.pending_select = Some(PendingSelect {
+                                char_key: res.char_key,
+                                run_id: res.run_id,
+                                player: res.player,
+                                import_stage: Some(res.tag),
+                            });
+                            if let Some(r) = &self.reload {
+                                r.trigger(false);
+                            }
                         }
-                    }
-                    ImportMsg::Failed {
-                        message,
-                        details,
-                        is_local,
-                    } => {
-                        import_finished = true;
-                        self.sim_ui.importing_url = false;
-                        self.sim_ui.importing_local = false;
-                        self.sim_ui.import_error = Some(InlineError {
+                        ImportMsg::Failed {
                             message,
-                            details: Some(details),
-                            kind: if is_local {
-                                ErrorKind::LocalJson
-                            } else {
-                                ErrorKind::RaidbotsFetch
-                            },
-                        });
-                    }
-                    ImportMsg::Cancelled => {
-                        import_finished = true;
-                        self.sim_ui.importing_url = false;
-                        self.sim_ui.importing_local = false;
+                            details,
+                            is_local,
+                        } => {
+                            import_finished = true;
+                            self.sim_ui.importing_url = false;
+                            self.sim_ui.importing_local = false;
+                            self.sim_ui.import_error = Some(InlineError {
+                                message,
+                                details: Some(details),
+                                kind: if is_local {
+                                    ErrorKind::LocalJson
+                                } else {
+                                    ErrorKind::RaidbotsFetch
+                                },
+                            });
+                        }
+                        ImportMsg::Cancelled => {
+                            import_finished = true;
+                            self.sim_ui.importing_url = false;
+                            self.sim_ui.importing_local = false;
+                        }
+                    },
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        import_disconnected = true;
+                        break;
                     }
                 }
             }
+        }
+        if import_disconnected && !import_finished {
+            import_finished = true;
+            let was_local = self.sim_ui.importing_local;
+            self.sim_ui.importing_url = false;
+            self.sim_ui.importing_local = false;
+            self.sim_ui.import_error = Some(InlineError {
+                message: if was_local {
+                    copy::ERR_INVALID_LOCAL_JSON.into()
+                } else {
+                    "Report import stopped unexpectedly. Try again.".into()
+                },
+                details: Some("import worker channel disconnected unexpectedly".into()),
+                kind: if was_local {
+                    ErrorKind::LocalJson
+                } else {
+                    ErrorKind::RaidbotsFetch
+                },
+            });
         }
         if import_finished {
             self.import_job = None;
@@ -844,16 +963,20 @@ impl App {
         self.focus = f;
         for c in &mut self.chars {
             for r in &mut c.runs {
-                rank::refocus(&mut r.report, f);
+                rank::refocus(&mut Arc::make_mut(r).report, f);
             }
         }
+        // Refresh untouched default KeystoneLoot targets for the new focus while preserving
+        // any manual checkbox customizations made by the user.
+        self.targets.retain(|k, _| self.manual_targets.contains(k));
+        self.ksl_cache = None;
     }
 
     pub fn cur(&self) -> Option<&CharData> {
         self.chars.get(self.char_idx)
     }
 
-    pub fn gear(&self) -> Option<&RunData> {
+    pub fn gear(&self) -> Option<&Arc<RunData>> {
         let ch = self.cur()?;
         self.gear_sel
             .get(&ch.key)
@@ -861,7 +984,7 @@ impl App {
             .or_else(|| ch.default_gear())
     }
 
-    pub fn talents(&self) -> Option<&RunData> {
+    pub fn talents(&self) -> Option<&Arc<RunData>> {
         let ch = self.cur()?;
         self.talent_sel
             .get(&ch.key)
@@ -894,6 +1017,7 @@ impl App {
         let _ = self.target_ids();
         let Some(g) = self.gear() else { return };
         let key = (self.chars[self.char_idx].key.clone(), g.run.id.clone());
+        self.manual_targets.insert(key.clone());
         let set = self.targets.entry(key).or_default();
         if !set.remove(&id) {
             set.insert(id);
@@ -902,10 +1026,33 @@ impl App {
 
     pub fn ksl(&mut self) -> Result<(String, usize), String> {
         let ids = self.target_ids();
+        let (char_key, run_id) = {
+            let ch = self.cur().ok_or("no gear run")?;
+            let g = self.gear().ok_or("no gear run")?;
+            (ch.key.clone(), g.run.id.clone())
+        };
+        let cache_key = KslCacheKey {
+            char_key,
+            run_id,
+            focus: self.focus,
+            snapshot_gen: self.snapshot_gen,
+            ids: ids.clone(),
+        };
+        if let Some((ref cached_key, ref cached_res)) = self.ksl_cache
+            && *cached_key == cache_key
+        {
+            return cached_res.clone();
+        }
+        #[cfg(test)]
+        {
+            self.ksl_rebuilds += 1;
+        }
         let rep = &self.gear().ok_or("no gear run")?.report;
         let idx = target_rows(rep, &ids);
         let n = idx.len();
-        rank::ksl_string(rep, &idx).map(|s| (s, n))
+        let res = rank::ksl_string(rep, &idx).map(|s| (s, n));
+        self.ksl_cache = Some((cache_key, res.clone()));
+        res
     }
 
     pub fn toast(&mut self, ui: &Ui, text: String) {
@@ -925,7 +1072,7 @@ pub fn target_rows(rep: &Report, ids: &BTreeSet<u32>) -> Vec<usize> {
         .collect()
 }
 
-/// Stage columns to show: 1T, then 5T (or 8T), then the M+ stage.
+/// Stage columns to show: 1T, 5T, 8T, and the M+ stage (all simmed combat profiles visible).
 pub fn cols(rep: &Report) -> Vec<Tag> {
     let has = |t| rep.baselines.contains_key(&t);
     let mut v = Vec::new();
@@ -934,7 +1081,8 @@ pub fn cols(rep: &Report) -> Vec<Tag> {
     }
     if has(Tag::T5) {
         v.push(Tag::T5);
-    } else if has(Tag::T8) {
+    }
+    if has(Tag::T8) {
         v.push(Tag::T8);
     }
     if has(Tag::Route) {
@@ -945,18 +1093,21 @@ pub fn cols(rep: &Report) -> Vec<Tag> {
     v
 }
 
-/// The stage the current focus ranks by, for the whisker column.
+/// The stage the current focus ranks by, shared directly with `engine::rank::ranking_tag`
+/// so captions, hero highlights, and whiskers can never diverge from `rank::score`.
 pub fn focus_tag(rep: &Report, focus: Focus) -> Option<Tag> {
-    let c = cols(rep);
-    match focus {
-        Focus::Raid => c.iter().copied().find(|t| *t == Tag::T1),
-        _ => c
-            .iter()
-            .copied()
-            .rev()
-            .find(|t| t.is_mplus() || *t == Tag::T5 || *t == Tag::T8),
+    rank::ranking_tag(rep, focus)
+}
+
+/// The delta plotted by a single focus whisker column.
+/// In `Focus::Both`, plots `row.score` (the exact M+ / 1T mean used to rank rows) so a
+/// positively ranked row never plots a conflicting negative single-style whisker.
+pub fn focus_delta(row: &Row, rep: &Report, focus: Focus) -> Option<engine::rank::Delta> {
+    if focus == Focus::Both {
+        row.score
+    } else {
+        focus_tag(rep, focus).and_then(|t| row.deltas.get(&t).copied())
     }
-    .or_else(|| c.last().copied())
 }
 
 /// Tag pill text and color for a row.
@@ -1040,6 +1191,44 @@ impl eframe::App for App {
             ctx.set_zoom_factor(zoom);
         }
         self.poll();
+        if !ctx.text_edit_focused() {
+            let mut copy_ksl_shortcut = false;
+            ctx.input(|i| {
+                if i.modifiers.command && !i.modifiers.alt {
+                    if i.modifiers.shift && i.key_pressed(egui::Key::C) {
+                        copy_ksl_shortcut = true;
+                    } else if !i.modifiers.shift {
+                        for (idx, key) in [
+                            egui::Key::Num1,
+                            egui::Key::Num2,
+                            egui::Key::Num3,
+                            egui::Key::Num4,
+                            egui::Key::Num5,
+                            egui::Key::Num6,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if i.key_pressed(key) {
+                                self.tab = Tab::ALL[idx];
+                            }
+                        }
+                    }
+                }
+            });
+            if copy_ksl_shortcut {
+                match self.ksl() {
+                    Ok((s, n)) => {
+                        ctx.copy_text(s);
+                        self.pending_toast =
+                            Some(format!("Copied KeystoneLoot string with {n} items"));
+                    }
+                    Err(e) => {
+                        self.pending_toast = Some(format!("Cannot copy KeystoneLoot string: {e}"));
+                    }
+                }
+            }
+        }
         if let Some(t) = self.pending_toast.take() {
             self.toast(ui, t);
         }
@@ -1071,13 +1260,14 @@ impl eframe::App for App {
                     && ((!self.simc_ready() && !self.sim_ui.checking_simc)
                         || !self.raidbots_files_ready())
                 {
-                    let banner_r = Rect::from_min_size(
+                    let banner_bounds = Rect::from_min_max(
                         pos2(main.left() + PAD, body_top),
-                        vec2(main.width() - 2.0 * PAD, 44.0),
+                        pos2(main.right() - PAD, main.bottom() - PAD),
                     );
-                    let shown = at(ui, banner_r, |ui| sim_view::draw_setup_banner(self, ui));
-                    if shown {
-                        body_top += 54.0;
+                    let banner_h =
+                        at(ui, banner_bounds, |ui| sim_view::draw_setup_banner(self, ui));
+                    if banner_h > 0.0 {
+                        body_top += banner_h + 10.0;
                     }
                 }
                 let body = Rect::from_min_max(
@@ -1148,14 +1338,16 @@ impl App {
         let mut x = r.left() + PAD;
         let y0 = r.top() + 14.0;
         let compact = r.width() < 920.0;
-        for t in Tab::ALL {
+        for (idx, t) in Tab::ALL.into_iter().enumerate() {
             let w = if compact {
                 tab_width(&p, t.label()) - 8.0
             } else {
                 tab_width(&p, t.label())
             };
             let tr = Rect::from_min_size(pos2(x, y0), vec2(w, 34.0));
-            if tab(ui, tr, t.label(), self.tab == t, t.label()).clicked() {
+            let resp = tab(ui, tr, t.label(), self.tab == t, t.label())
+                .on_hover_text(format!("{} (Ctrl+{})", t.label(), idx + 1));
+            if resp.clicked() {
                 self.tab = t;
             }
             x += w + 2.0;
@@ -1204,6 +1396,9 @@ impl App {
             Stroke::new(1.0, dot_col.gamma_multiply(0.55)),
             StrokeKind::Inside,
         );
+        if status_resp.has_focus() {
+            focus_ring(&p, pill_r, 4.0);
+        }
         p.circle_filled(pos2(pill_r.left() + 10.0, pill_r.center().y), 3.5, dot_col);
         p.galley(
             pos2(pill_r.left() + 18.0, pill_r.center().y - label_g.size().y / 2.0),
@@ -1281,6 +1476,9 @@ impl App {
                 Stroke::new(1.0, stroke_col),
                 StrokeKind::Inside,
             );
+            if up_resp.has_focus() {
+                focus_ring(&p, up_r, 5.0);
+            }
             p.circle_filled(pos2(up_r.left() + 10.0, up_r.center().y), 3.5, ORANGE);
             let g = p.layout_no_wrap(up_text, semi(12.5), ORANGE_HI);
             p.galley(
@@ -1298,305 +1496,476 @@ impl App {
         let p = ui.painter().clone();
         p.rect_filled(r, 0.0, RAIL);
         p.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0, BORDER));
-        let x = r.left() + 20.0;
-        let w = r.width() - 40.0;
-        let right = r.right() - 20.0;
-        // Brand row.
-        mark(&p, pos2(x + 11.0, r.top() + 29.0), 11.0);
+        let bx = r.left() + 20.0;
+        let bright = r.right() - 20.0;
+        // Brand row (pinned above scroll area).
+        mark(&p, pos2(bx + 11.0, r.top() + 29.0), 11.0);
         p.galley(
-            pos2(x + 30.0, r.top() + 20.0),
+            pos2(bx + 30.0, r.top() + 20.0),
             p.layout_job(job("SIM COACH", display(15.0), INK, 2.2)),
             INK,
         );
         text_at(
             &p,
-            pos2(right, r.top() + 29.0),
+            pos2(bright, r.top() + 29.0),
             Align2::RIGHT_CENTER,
             env!("CARGO_PKG_VERSION"),
             mono(11.5),
             MUTED,
             80.0,
         );
-        let mut y = r.top() + 58.0;
+        let top_div = r.top() + 58.0;
         p.line_segment(
-            [pos2(r.left(), y), pos2(r.right(), y)],
+            [pos2(r.left(), top_div), pos2(r.right(), top_div)],
             Stroke::new(1.0, BORDER),
         );
         if self.cur().is_none() {
             return;
         }
-        // Character.
-        y += 14.0;
-        let (name, spec) = {
-            let c = self.cur().unwrap();
-            (c.name(), c.spec())
-        };
-        let ilvl = self.gear().map(|g| g.report.ilevel).unwrap_or(0.0);
-        text_at(
-            &p,
-            pos2(x, y),
-            Align2::LEFT_TOP,
-            &name,
-            display(24.0),
-            spec_color(&spec),
-            w,
-        );
-        y += 34.0;
-        let line = if ilvl > 0.0 {
-            format!("{spec} · ilvl {ilvl:.0}")
-        } else {
-            spec.clone()
-        };
-        text_at(&p, pos2(x, y), Align2::LEFT_TOP, &line, body(14.0), INK2, w);
-        y += 24.0;
-        if self.chars.len() > 1 {
-            let mut cx = x;
-            let names: Vec<String> = self.chars.iter().map(|c| c.name()).collect();
-            for (i, n) in names.iter().enumerate() {
-                let g = p.layout_no_wrap(n.clone(), semi(12.0), INK2);
-                let cr = Rect::from_min_size(pos2(cx, y), vec2(g.size().x + 16.0, 22.0));
-                let on = i == self.char_idx;
-                let resp = ui
-                    .interact(cr, ui.scope_id().with(("char", i)), egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                p.rect_filled(cr, 3.0, if on { SURFACE2 } else { WELL });
-                p.rect_stroke(
-                    cr,
-                    3.0,
-                    Stroke::new(1.0, if on { BORDER_HI } else { BORDER }),
-                    StrokeKind::Inside,
-                );
-                p.text(
-                    cr.center(),
-                    Align2::CENTER_CENTER,
-                    n,
-                    semi(12.0),
-                    if on {
-                        INK
-                    } else if resp.hovered() {
-                        INK2
+
+        let scroll_bounds = Rect::from_min_max(pos2(r.left() + 1.0, top_div + 1.0), r.right_bottom());
+        let mut clicked_char: Option<usize> = None;
+        let mut copied_ksl: Option<(String, usize)> = None;
+        at(ui, scroll_bounds, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("rail_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let avail_w = ui.available_width().max(240.0);
+                    let pad = 20.0;
+                    let w = (avail_w - 2.0 * pad).max(200.0);
+
+                    // Pre-calculate content height so we can paint onto a cleanly allocated canvas
+                    // inside the ScrollArea while keeping exact visual layout and interaction rects.
+                    let (name, spec) = {
+                        let c = self.cur().unwrap();
+                        (c.name(), c.spec())
+                    };
+                    let ilvl = self.gear().map(|g| g.report.ilevel).unwrap_or(0.0);
+                    let names: Vec<String> = self.chars.iter().map(|c| c.name()).collect();
+                    let p_meas = ui.painter().clone();
+
+                    // Pre-measure wrapping character chip rows.
+                    let mut chip_positions: Vec<(usize, f32, f32, f32)> = Vec::new();
+                    let mut chips_h = 0.0f32;
+                    if names.len() > 1 {
+                        let mut cx = 0.0f32;
+                        let mut cy = 0.0f32;
+                        for (i, n) in names.iter().enumerate() {
+                            let cw = (p_meas
+                                .layout_no_wrap(n.clone(), semi(12.0), INK2)
+                                .size()
+                                .x
+                                + 16.0)
+                                .min(w);
+                            if cx > 0.0 && cx + cw > w {
+                                cx = 0.0;
+                                cy += 28.0;
+                            }
+                            chip_positions.push((i, cx, cy, cw));
+                            cx += cw + 6.0;
+                        }
+                        chips_h = cy + 32.0;
+                    }
+
+                    let baselines_n = self
+                        .gear()
+                        .map(|g| g.report.baselines.len())
+                        .unwrap_or(0);
+                    let tal_run = self.talents().cloned();
+                    let (verdict, detail) =
+                        talent_verdict(tal_run.as_ref().map(|t| &t.report), false);
+                    let tal_detail_h = {
+                        let mut j = egui::text::LayoutJob::single_section(
+                            detail.clone(),
+                            egui::TextFormat {
+                                font_id: body(13.5),
+                                color: INK2,
+                                ..Default::default()
+                            },
+                        );
+                        j.wrap.max_width = w;
+                        p_meas.layout_job(j).size().y
+                    };
+                    let tal_meta_h = if tal_run.is_some() { 20.0 } else { 0.0 };
+
+                    let active_stages_n = self
+                        .gear()
+                        .map(|g| {
+                            Tag::ALL
+                                .iter()
+                                .filter(|t| g.run.stages.contains_key(t))
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    let stage_errors: Vec<String> = self
+                        .gear()
+                        .map(|g| g.report.stage_errors.clone())
+                        .unwrap_or_default();
+                    let stage_err_h: f32 = stage_errors
+                        .iter()
+                        .map(|e| {
+                            let mut j = egui::text::LayoutJob::single_section(
+                                e.clone(),
+                                egui::TextFormat {
+                                    font_id: body(12.5),
+                                    color: LOSS,
+                                    ..Default::default()
+                                },
+                            );
+                            j.wrap.max_width = w;
+                            p_meas.layout_job(j).size().y + 4.0
+                        })
+                        .sum();
+
+                    let note = if !self.status.is_empty() {
+                        self.status.clone()
+                    } else if self.raidbots {
+                        "Item names and sources from Raidbots data and candidates.json.".to_string()
                     } else {
-                        MUTED
-                    },
-                );
-                if resp.clicked() {
-                    self.char_idx = i;
-                    self.expanded = None;
-                    self.slot_filter = None;
-                }
-                cx = cr.right() + 6.0;
-            }
-            y += 32.0;
+                        "Item names from candidates.json.".to_string()
+                    };
+                    let note_galley = {
+                        let mut j = egui::text::LayoutJob::single_section(
+                            note,
+                            egui::TextFormat {
+                                font_id: body(12.0),
+                                color: MUTED,
+                                ..Default::default()
+                            },
+                        );
+                        j.wrap.max_width = w;
+                        p_meas.layout_job(j)
+                    };
+
+                    let content_h = 14.0
+                        + 34.0
+                        + 24.0
+                        + chips_h
+                        + 4.0
+                        + (baselines_n as f32) * 24.0
+                        + 10.0
+                        + 16.0
+                        + 128.0
+                        + 18.0
+                        + 16.0
+                        + 26.0
+                        + tal_meta_h
+                        + 22.0
+                        + tal_detail_h
+                        + 16.0
+                        + 16.0
+                        + 26.0
+                        + if self.gear().is_some() {
+                            26.0 + (active_stages_n as f32) * 24.0 + stage_err_h
+                        } else {
+                            0.0
+                        }
+                        + 24.0
+                        + note_galley.size().y
+                        + 16.0;
+                    let total_h = content_h.max(scroll_bounds.height());
+                    let (canvas, _) =
+                        ui.allocate_exact_size(vec2(avail_w, total_h), egui::Sense::hover());
+                    let p = ui.painter().clone();
+                    let x = canvas.left() + pad;
+                    let right = canvas.right() - pad;
+                    let mut y = canvas.top() + 14.0;
+
+                    // Character.
+                    text_at(
+                        &p,
+                        pos2(x, y),
+                        Align2::LEFT_TOP,
+                        &name,
+                        display(24.0),
+                        spec_color(&spec),
+                        w,
+                    );
+                    y += 34.0;
+                    let line = if ilvl > 0.0 {
+                        format!("{spec} · ilvl {ilvl:.0}")
+                    } else {
+                        spec.clone()
+                    };
+                    text_at(&p, pos2(x, y), Align2::LEFT_TOP, &line, body(14.0), INK2, w);
+                    y += 24.0;
+                    if !chip_positions.is_empty() {
+                        for (i, cx, cy, cw) in &chip_positions {
+                            let n = &names[*i];
+                            let cr = Rect::from_min_size(pos2(x + *cx, y + *cy), vec2(*cw, 22.0));
+                            let on = *i == self.char_idx;
+                            let resp = ui
+                                .interact(
+                                    cr,
+                                    ui.scope_id().with(("char", *i)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            p.rect_filled(cr, 3.0, if on { SURFACE2 } else { WELL });
+                            p.rect_stroke(
+                                cr,
+                                3.0,
+                                Stroke::new(1.0, if on { BORDER_HI } else { BORDER }),
+                                StrokeKind::Inside,
+                            );
+                            if resp.has_focus() {
+                                focus_ring(&p, cr, 3.0);
+                            }
+                            text_at(
+                                &p,
+                                cr.center(),
+                                Align2::CENTER_CENTER,
+                                n,
+                                semi(12.0),
+                                if on {
+                                    INK
+                                } else if resp.hovered() {
+                                    INK2
+                                } else {
+                                    MUTED
+                                },
+                                cr.width() - 8.0,
+                            );
+                            if resp.clicked() {
+                                clicked_char = Some(*i);
+                            }
+                        }
+                        y += chips_h;
+                    }
+
+                    // Baselines of the active gear run (tabular right-aligned DPS column).
+                    y += 4.0;
+                    if let Some(g) = self.gear() {
+                        let max_err_w = g
+                            .report
+                            .baselines
+                            .values()
+                            .map(|b| {
+                                p.layout_no_wrap(
+                                    format!("±{}", thousands(b.err)),
+                                    mono(11.5),
+                                    MUTED,
+                                )
+                                .size()
+                                .x
+                            })
+                            .fold(40.0f32, f32::max)
+                            .min(64.0);
+                        let dps_right = right - max_err_w - 8.0;
+                        for (t, b) in &g.report.baselines {
+                            text_at(
+                                &p,
+                                pos2(x, y + 9.0),
+                                Align2::LEFT_CENTER,
+                                t.long(),
+                                body(14.0),
+                                INK2,
+                                (dps_right - x - 76.0).max(80.0),
+                            );
+                            text_at(
+                                &p,
+                                pos2(right, y + 9.0),
+                                Align2::RIGHT_CENTER,
+                                &format!("±{}", thousands(b.err)),
+                                mono(11.5),
+                                MUTED,
+                                max_err_w + 4.0,
+                            );
+                            text_at(
+                                &p,
+                                pos2(dps_right, y + 9.0),
+                                Align2::RIGHT_CENTER,
+                                &thousands(b.mean),
+                                monob(15.0),
+                                INK,
+                                120.0,
+                            );
+                            y += 24.0;
+                        }
+                    }
+                    y += 10.0;
+                    p.line_segment(
+                        [pos2(canvas.left(), y), pos2(canvas.right(), y)],
+                        Stroke::new(1.0, BORDER),
+                    );
+
+                    // KeystoneLoot box (symmetrical 12px horizontal insets inside card).
+                    y += 16.0;
+                    let ksl = self.ksl();
+                    let n_targets = ksl.as_ref().map(|k| k.1).unwrap_or(0);
+                    let box_r = Rect::from_min_size(pos2(x - 6.0, y), vec2(w + 12.0, 128.0));
+                    p.rect_filled(box_r, 5.0, ORANGE_BG);
+                    p.rect_stroke(
+                        box_r,
+                        5.0,
+                        Stroke::new(1.0, ORANGE.gamma_multiply(0.55)),
+                        StrokeKind::Inside,
+                    );
+                    let ksl_pad = 12.0;
+                    let ksl_in_left = box_r.left() + ksl_pad;
+                    let ksl_in_right = box_r.right() - ksl_pad;
+                    let ksl_in_w = box_r.width() - 2.0 * ksl_pad;
+                    p.galley(
+                        pos2(ksl_in_left, y + 12.0),
+                        p.layout_job(job("KEYSTONELOOT", display(12.5), ORANGE, 1.6)),
+                        ORANGE,
+                    );
+                    text_at(
+                        &p,
+                        pos2(ksl_in_right, y + 20.0),
+                        Align2::RIGHT_CENTER,
+                        &format!(
+                            "{n_targets} target{}",
+                            if n_targets == 1 { "" } else { "s" }
+                        ),
+                        body(13.0),
+                        INK2,
+                        100.0,
+                    );
+                    let btn = Rect::from_min_size(pos2(ksl_in_left, y + 38.0), vec2(ksl_in_w, 44.0));
+                    let enabled = ksl.is_ok();
+                    let resp = ui
+                        .interact(btn, ui.scope_id().with("copy-ksl"), egui::Sense::click())
+                        .on_hover_cursor(if enabled {
+                            egui::CursorIcon::PointingHand
+                        } else {
+                            egui::CursorIcon::NotAllowed
+                        })
+                        .on_hover_text("Copy KeystoneLoot import string (Ctrl+Shift+C)");
+                    let fill = if !enabled {
+                        SURFACE2
+                    } else if resp.hovered() {
+                        ORANGE_HI
+                    } else {
+                        ORANGE
+                    };
+                    p.rect_filled(btn, 4.0, fill);
+                    if resp.has_focus() {
+                        focus_ring(&p, btn, 4.0);
+                    }
+                    let lbl_g = p.layout_job(job(
+                        if enabled { "COPY STRING" } else { "NO TARGETS" },
+                        display(14.5),
+                        if enabled { BG } else { MUTED },
+                        1.8,
+                    ));
+                    p.galley(btn.center() - lbl_g.size() / 2.0, lbl_g, BG);
+                    let preview = match &ksl {
+                        Ok((s, _)) => s.clone(),
+                        Err(e) => e.clone(),
+                    };
+                    text_at(
+                        &p,
+                        pos2(ksl_in_left, y + 104.0),
+                        Align2::LEFT_CENTER,
+                        &preview,
+                        mono(11.5),
+                        INK2,
+                        ksl_in_w,
+                    );
+                    if resp.clicked()
+                        && let Ok((s, n)) = ksl
+                    {
+                        copied_ksl = Some((s, n));
+                    }
+                    y = box_r.bottom() + 18.0;
+                    p.line_segment(
+                        [pos2(canvas.left(), y), pos2(canvas.right(), y)],
+                        Stroke::new(1.0, BORDER),
+                    );
+
+                    // Talents verdict (with run ID & date so separate-run provenance is explicit).
+                    y += 16.0;
+                    heading(&p, pos2(x, y), "TALENTS", ORANGE);
+                    y += 26.0;
+                    if let Some(tr) = &tal_run {
+                        text_at(
+                            &p,
+                            pos2(x, y),
+                            Align2::LEFT_TOP,
+                            &format!("{} · {}", tr.run.id, ymd(tr.run.modified)),
+                            mono(11.5),
+                            MUTED,
+                            w,
+                        );
+                        y += 20.0;
+                    }
+                    text_at(
+                        &p,
+                        pos2(x, y),
+                        Align2::LEFT_TOP,
+                        &verdict,
+                        semi(14.5),
+                        INK,
+                        w,
+                    );
+                    y += 22.0;
+                    let h = paragraph(&p, pos2(x, y), w, &[(&detail, body(13.5), INK2)]);
+                    y += h + 16.0;
+                    p.line_segment(
+                        [pos2(canvas.left(), y), pos2(canvas.right(), y)],
+                        Stroke::new(1.0, BORDER),
+                    );
+
+                    // Active run.
+                    y += 16.0;
+                    heading(&p, pos2(x, y), "ACTIVE RUN", ORANGE);
+                    y += 26.0;
+                    if let Some(g) = self.gear() {
+                        let line = format!(
+                            "{} · {} · {} sets",
+                            g.run.id,
+                            ymd(g.run.modified),
+                            g.sets()
+                        );
+                        text_at(&p, pos2(x, y), Align2::LEFT_TOP, &line, semi(14.0), INK, w);
+                        y += 26.0;
+                        for t in Tag::ALL {
+                            if !g.run.stages.contains_key(&t) {
+                                continue;
+                            }
+                            text_at(
+                                &p,
+                                pos2(x, y),
+                                Align2::LEFT_TOP,
+                                t.long(),
+                                body(14.0),
+                                INK2,
+                                w - 50.0,
+                            );
+                            text_at(
+                                &p,
+                                pos2(right, y),
+                                Align2::RIGHT_TOP,
+                                "done",
+                                semi(13.5),
+                                WIN,
+                                50.0,
+                            );
+                            y += 24.0;
+                        }
+                        for e in &stage_errors {
+                            let h = paragraph(&p, pos2(x, y), w, &[(e, body(12.5), LOSS)]);
+                            y += h + 4.0;
+                        }
+                    }
+
+                    // Footer pinned at bottom of canvas when space allows, else placed cleanly below Active Run.
+                    let footer_y = (canvas.bottom() - 16.0 - note_galley.size().y).max(y + 18.0);
+                    p.galley(pos2(x, footer_y), note_galley, MUTED);
+                });
+        });
+
+        if let Some(i) = clicked_char {
+            self.char_idx = i;
+            self.expanded = None;
+            self.slot_filter = None;
         }
-        // Baselines of the active gear run.
-        y += 4.0;
-        if let Some(g) = self.gear() {
-            for (t, b) in &g.report.baselines {
-                text_at(
-                    &p,
-                    pos2(x, y + 9.0),
-                    Align2::LEFT_CENTER,
-                    t.long(),
-                    body(14.0),
-                    INK2,
-                    120.0,
-                );
-                let e = text_at(
-                    &p,
-                    pos2(right, y + 9.0),
-                    Align2::RIGHT_CENTER,
-                    &format!("±{}", thousands(b.err)),
-                    mono(11.5),
-                    MUTED,
-                    60.0,
-                );
-                text_at(
-                    &p,
-                    pos2(e.left() - 8.0, y + 9.0),
-                    Align2::RIGHT_CENTER,
-                    &thousands(b.mean),
-                    monob(15.0),
-                    INK,
-                    120.0,
-                );
-                y += 24.0;
-            }
-        }
-        y += 10.0;
-        p.line_segment(
-            [pos2(r.left(), y), pos2(r.right(), y)],
-            Stroke::new(1.0, BORDER),
-        );
-        // KeystoneLoot box.
-        y += 16.0;
-        let ksl = self.ksl();
-        let n_targets = ksl.as_ref().map(|k| k.1).unwrap_or(0);
-        let box_r = Rect::from_min_size(pos2(x - 6.0, y), vec2(w + 12.0, 128.0));
-        p.rect_filled(box_r, 5.0, ORANGE_BG);
-        p.rect_stroke(
-            box_r,
-            5.0,
-            Stroke::new(1.0, ORANGE.gamma_multiply(0.55)),
-            StrokeKind::Inside,
-        );
-        p.galley(
-            pos2(x + 8.0, y + 12.0),
-            p.layout_job(job("KEYSTONELOOT", display(12.5), ORANGE, 1.6)),
-            ORANGE,
-        );
-        text_at(
-            &p,
-            pos2(box_r.right() - 14.0, y + 20.0),
-            Align2::RIGHT_CENTER,
-            &format!(
-                "{n_targets} target{}",
-                if n_targets == 1 { "" } else { "s" }
-            ),
-            body(13.0),
-            INK2,
-            100.0,
-        );
-        let btn = Rect::from_min_size(pos2(x + 8.0, y + 38.0), vec2(w - 4.0, 44.0));
-        let enabled = ksl.is_ok();
-        let resp = ui
-            .interact(btn, ui.scope_id().with("copy-ksl"), egui::Sense::click())
-            .on_hover_cursor(if enabled {
-                egui::CursorIcon::PointingHand
-            } else {
-                egui::CursorIcon::NotAllowed
-            });
-        let fill = if !enabled {
-            SURFACE2
-        } else if resp.hovered() {
-            ORANGE_HI
-        } else {
-            ORANGE
-        };
-        p.rect_filled(btn, 4.0, fill);
-        p.galley(
-            btn.center() - vec2(0.0, 0.0) - {
-                let g = p.layout_job(job(
-                    if enabled { "COPY STRING" } else { "NO TARGETS" },
-                    display(14.5),
-                    BG,
-                    1.8,
-                ));
-                g.size() / 2.0
-            },
-            p.layout_job(job(
-                if enabled { "COPY STRING" } else { "NO TARGETS" },
-                display(14.5),
-                if enabled { BG } else { MUTED },
-                1.8,
-            )),
-            BG,
-        );
-        let preview = match &ksl {
-            Ok((s, _)) => s.clone(),
-            Err(e) => e.clone(),
-        };
-        text_at(
-            &p,
-            pos2(x + 8.0, y + 104.0),
-            Align2::LEFT_CENTER,
-            &preview,
-            mono(11.5),
-            INK2,
-            w - 4.0,
-        );
-        if resp.clicked()
-            && let Ok((s, n)) = ksl
-        {
+        if let Some((s, n)) = copied_ksl {
             ui.ctx().copy_text(s);
             self.toast(ui, format!("Copied KeystoneLoot string with {n} items"));
-        }
-        y = box_r.bottom() + 18.0;
-        p.line_segment(
-            [pos2(r.left(), y), pos2(r.right(), y)],
-            Stroke::new(1.0, BORDER),
-        );
-        // Talents verdict.
-        y += 16.0;
-        heading(&p, pos2(x, y), "TALENTS", ORANGE);
-        y += 26.0;
-        let (verdict, detail) = talent_verdict(self.talents().map(|t| &t.report));
-        text_at(
-            &p,
-            pos2(x, y),
-            Align2::LEFT_TOP,
-            &verdict,
-            semi(14.5),
-            INK,
-            w,
-        );
-        y += 22.0;
-        let h = paragraph(&p, pos2(x, y), w, &[(&detail, body(13.5), INK2)]);
-        y += h + 16.0;
-        p.line_segment(
-            [pos2(r.left(), y), pos2(r.right(), y)],
-            Stroke::new(1.0, BORDER),
-        );
-        // Active run.
-        y += 16.0;
-        heading(&p, pos2(x, y), "ACTIVE RUN", ORANGE);
-        y += 26.0;
-        if let Some(g) = self.gear() {
-            let line = format!("{} · {} · {} sets", g.run.id, ymd(g.run.modified), g.sets());
-            text_at(&p, pos2(x, y), Align2::LEFT_TOP, &line, semi(14.0), INK, w);
-            y += 26.0;
-            for t in Tag::ALL {
-                let present = g.run.stages.contains_key(&t);
-                if !present {
-                    continue;
-                }
-                text_at(
-                    &p,
-                    pos2(x, y),
-                    Align2::LEFT_TOP,
-                    t.long(),
-                    body(14.0),
-                    INK2,
-                    w,
-                );
-                text_at(
-                    &p,
-                    pos2(right, y),
-                    Align2::RIGHT_TOP,
-                    "done",
-                    semi(13.5),
-                    WIN,
-                    60.0,
-                );
-                y += 24.0;
-            }
-            for e in &g.report.stage_errors {
-                let h = paragraph(&p, pos2(x, y), w, &[(e, body(12.5), LOSS)]);
-                y += h + 4.0;
-            }
-        }
-        // Footer.
-        let note = if !self.status.is_empty() {
-            self.status.clone()
-        } else if self.raidbots {
-            "Item names and sources from Raidbots data and candidates.json.".to_string()
-        } else {
-            "Item names from candidates.json.".to_string()
-        };
-        let fy = r.bottom() - 16.0;
-        let g = {
-            let mut j = egui::text::LayoutJob::single_section(
-                note,
-                egui::TextFormat {
-                    font_id: body(12.0),
-                    color: MUTED,
-                    ..Default::default()
-                },
-            );
-            j.wrap.max_width = w;
-            p.layout_job(j)
-        };
-        if fy - g.size().y > y + 8.0 {
-            p.galley(pos2(x, fy - g.size().y), g, MUTED);
         }
     }
 
@@ -1641,7 +2010,7 @@ impl App {
 }
 
 /// One-line talent verdict and its detail sentence.
-pub fn talent_verdict(rep: Option<&Report>) -> (String, String) {
+pub fn talent_verdict(rep: Option<&Report>, on_talents_page: bool) -> (String, String) {
     let Some(rep) = rep else {
         return (
             "No talent sim yet".into(),
@@ -1650,14 +2019,46 @@ pub fn talent_verdict(rep: Option<&Report>) -> (String, String) {
     };
     if let Some(b) = rank::best_talents(rep) {
         let s = b.score.unwrap();
-        return (
-            format!("Switch to {}", b.title),
+        let tradeoff = if rep.focus == Focus::Both {
+            let mplus_tag = [Tag::Route, Tag::Slice, Tag::T5, Tag::T8]
+                .into_iter()
+                .find(|t| b.deltas.contains_key(t));
+            let mut losses = Vec::new();
+            if let Some(mt) = mplus_tag
+                && let Some(d) = b.deltas.get(&mt)
+                && !d.noise()
+                && d.pct < 0.0
+            {
+                losses.push(format!("{} on {}", gain_text(d.pct), mt.long()));
+            }
+            if let Some(d) = b.deltas.get(&Tag::T1)
+                && !d.noise()
+                && d.pct < 0.0
+            {
+                losses.push(format!("{} on 1 Target", gain_text(d.pct)));
+            }
+            if losses.is_empty() {
+                String::new()
+            } else {
+                format!(" Trade-off: {}.", losses.join(", "))
+            }
+        } else {
+            String::new()
+        };
+        let detail = if on_talents_page {
             format!(
-                "{} for {} focus against your current build. Copy it on the Talents page.",
+                "{} for {} focus against your current build.{tradeoff}",
                 gain_text(s.pct),
                 rep.focus.label()
-            ),
-        );
+            )
+        } else {
+            format!(
+                "{} for {} focus against your current build.{tradeoff} Copy it on the Talents page.",
+                gain_text(s.pct),
+                rep.focus.label()
+            )
+        };
+        return (format!("Switch to {}", b.title), detail);
     }
     let n = rep.rows.iter().filter(|r| r.noise()).count();
     (
@@ -1728,6 +2129,10 @@ mod layout_tests {
             slot_filter: None,
             source_filter: None,
             targets: HashMap::new(),
+            manual_targets: HashSet::new(),
+            snapshot_gen: 0,
+            ksl_cache: None,
+            ksl_rebuilds: 0,
             expanded: None,
             toast: None,
             shot: None,
@@ -1782,6 +2187,389 @@ mod layout_tests {
         assert!(
             (32.0..=110.0).contains(&err_h),
             "Error drawer height should be compact (32..=110px), got {err_h:.1}px"
+        );
+    }
+
+    #[test]
+    fn s8_ksl_string_is_cached_until_inputs_change() {
+        use engine::items::{ItemDb, ItemInfo, SourceKind};
+        use engine::rank::{Context, Inputs};
+        use engine::runs::Run;
+        use engine::simc_json::parse_stage;
+        use std::collections::BTreeMap;
+        use std::time::SystemTime;
+
+        let json = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{
+                    "name": "Nemreaper",
+                    "specialization": "Subtlety Rogue",
+                    "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } }
+                }],
+                "profilesets": {
+                    "results": [
+                        {
+                            "name": "drop_ring_a",
+                            "mean": 104000.0,
+                            "mean_std_dev": 50.0,
+                            "overrides": { "gear": { "finger1": { "item_id": 158366, "item_level": 334 } } }
+                        },
+                        {
+                            "name": "drop_ring_b",
+                            "mean": 103000.0,
+                            "mean_std_dev": 50.0,
+                            "overrides": { "gear": { "finger2": { "item_id": 158367, "item_level": 334 } } }
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let mut stages = BTreeMap::new();
+        stages.insert(Tag::T1, parse_stage(json).unwrap());
+        let run = Run {
+            id: "drop_scan".into(),
+            dir: PathBuf::new(),
+            stages: BTreeMap::new(),
+            meta: None,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let mut db = ItemDb::default();
+        for (id, name) in [(158366, "Ring A"), (158367, "Ring B")] {
+            db.insert(
+                id,
+                ItemInfo {
+                    name: name.into(),
+                    kind: SourceKind::Dungeon,
+                    instance: Some("Temple".into()),
+                    boss: Some("Boss".into()),
+                },
+            );
+        }
+        let inputs = Inputs::default();
+        let report = rank::build_from_stages(
+            &run,
+            stages,
+            Vec::new(),
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::Raid,
+        );
+        let mut app = test_app();
+        app.focus = Focus::Raid;
+        app.chars.push(CharData {
+            key: "rogue/subtlety_nemreaper".into(),
+            dir: PathBuf::new(),
+            runs: vec![Arc::new(RunData { run, report })],
+        });
+
+        let (s1, n1) = app.ksl().unwrap();
+        assert_eq!(n1, 2);
+        assert_eq!(app.ksl_rebuilds, 1);
+
+        // Repeated calls with identical inputs reuse the cached string.
+        let (s2, n2) = app.ksl().unwrap();
+        assert_eq!(s1, s2);
+        assert_eq!(n2, 2);
+        assert_eq!(app.ksl_rebuilds, 1);
+
+        // Toggling a target invalidates and rebuilds once.
+        app.toggle_target(158367);
+        let (s3, n3) = app.ksl().unwrap();
+        assert_eq!(n3, 1);
+        assert_ne!(s1, s3);
+        assert_eq!(app.ksl_rebuilds, 2);
+
+        // Next call reuses the updated cache entry.
+        let (s4, _) = app.ksl().unwrap();
+        assert_eq!(s3, s4);
+        assert_eq!(app.ksl_rebuilds, 2);
+    }
+
+    #[test]
+    fn s11_disconnected_worker_channels_clear_jobs_and_surface_errors() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc::channel;
+
+        let mut app = test_app();
+
+        // 1. Disconnected simc_job clears checking_simc + simc_job and sets setup_error.
+        let (tx_simc, rx_simc) = channel::<SimcMsg>();
+        drop(tx_simc);
+        app.sim_ui.checking_simc = true;
+        app.simc_job = Some(SimcJobHandle {
+            rx: rx_simc,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+
+        // 2. Disconnected data_job clears download_progress + data_job and sets setup_error.
+        let (tx_data, rx_data) = channel::<EngineMsg>();
+        drop(tx_data);
+        app.sim_ui.download_progress = Some(DownloadProgress {
+            stage: "Downloading".into(),
+            done: 10,
+            total: Some(100),
+        });
+        app.data_job = Some(EngineJobHandle {
+            rx: rx_data,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+
+        // 3. Disconnected sim_job clears sim_progress + sim_job and sets local_error.
+        let (tx_sim, rx_sim) = channel::<SimMsg>();
+        drop(tx_sim);
+        app.sim_ui.sim_progress = Some(SimProgress {
+            stage_idx: 1,
+            stage_total: 1,
+            stage_label: "1 Target".into(),
+            elapsed_secs: 5,
+            log_tail: Vec::new(),
+        });
+        app.sim_job = Some(SimJobHandle::from_rx_for_test(rx_sim));
+
+        // 4. Disconnected import_job clears importing_url + import_job and sets import_error.
+        let (tx_imp, rx_imp) = channel::<ImportMsg>();
+        drop(tx_imp);
+        app.sim_ui.importing_url = true;
+        let (imp_handle, _) = ImportJobHandle::from_rx_for_test(rx_imp);
+        app.import_job = Some(imp_handle);
+
+        app.poll();
+
+        assert!(app.simc_job.is_none());
+        assert!(!app.sim_ui.checking_simc);
+        assert!(app.data_job.is_none());
+        assert!(app.sim_ui.download_progress.is_none());
+        assert!(app.sim_ui.setup_error.is_some());
+
+        assert!(app.sim_job.is_none());
+        assert!(app.sim_ui.sim_progress.is_none());
+        assert!(app.sim_ui.local_error.is_some());
+
+        assert!(app.import_job.is_none());
+        assert!(!app.sim_ui.importing_url);
+        assert!(app.sim_ui.import_error.is_some());
+
+        // 5. cancel_import signals the cancellation flag and clears UI state.
+        let (_tx_imp2, rx_imp2) = channel::<ImportMsg>();
+        let (imp_handle2, cancel_flag) = ImportJobHandle::from_rx_for_test(rx_imp2);
+        app.import_job = Some(imp_handle2);
+        app.sim_ui.importing_url = true;
+        app.cancel_import();
+        assert!(cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(app.import_job.is_none());
+        assert!(!app.sim_ui.importing_url);
+        assert!(!app.sim_ui.importing_local);
+    }
+
+    #[test]
+    fn f1_focus_change_refreshes_untouched_ksl_defaults_and_preserves_manual_picks() {
+        use engine::items::{ItemDb, ItemInfo, SourceKind};
+        use engine::rank::{Context, Inputs};
+        use engine::runs::Run;
+        use engine::simc_json::parse_stage;
+        use std::collections::BTreeMap;
+        use std::time::SystemTime;
+
+        // Ring A wins on 1T (Raid), loses on 5T (M+); Ring B wins on 5T (M+), loses on 1T (Raid).
+        let t1_json = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{
+                    "name": "Nemreaper",
+                    "specialization": "Subtlety Rogue",
+                    "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } }
+                }],
+                "profilesets": {
+                    "results": [
+                        { "name": "ring_raid", "mean": 105000.0, "mean_std_dev": 50.0,
+                          "overrides": { "gear": { "finger1": { "item_id": 158366, "item_level": 334 } } } },
+                        { "name": "ring_mplus", "mean": 96000.0, "mean_std_dev": 50.0,
+                          "overrides": { "gear": { "finger1": { "item_id": 158367, "item_level": 334 } } } }
+                    ]
+                }
+            }
+        }"#;
+        let t5_json = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 5 },
+                "players": [{
+                    "name": "Nemreaper",
+                    "specialization": "Subtlety Rogue",
+                    "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } }
+                }],
+                "profilesets": {
+                    "results": [
+                        { "name": "ring_raid", "mean": 96000.0, "mean_std_dev": 50.0,
+                          "overrides": { "gear": { "finger1": { "item_id": 158366, "item_level": 334 } } } },
+                        { "name": "ring_mplus", "mean": 105000.0, "mean_std_dev": 50.0,
+                          "overrides": { "gear": { "finger1": { "item_id": 158367, "item_level": 334 } } } }
+                    ]
+                }
+            }
+        }"#;
+        let mut stages = BTreeMap::new();
+        stages.insert(Tag::T1, parse_stage(t1_json).unwrap());
+        stages.insert(Tag::T5, parse_stage(t5_json).unwrap());
+        let run = Run {
+            id: "focus_scan".into(),
+            dir: PathBuf::new(),
+            stages: BTreeMap::new(),
+            meta: None,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let mut db = ItemDb::default();
+        for (id, name) in [(158366, "Raid Ring"), (158367, "M+ Ring")] {
+            db.insert(
+                id,
+                ItemInfo {
+                    name: name.into(),
+                    kind: SourceKind::Dungeon,
+                    instance: Some("Dungeon".into()),
+                    boss: Some("Boss".into()),
+                },
+            );
+        }
+        let inputs = Inputs::default();
+        let report = rank::build_from_stages(
+            &run,
+            stages,
+            Vec::new(),
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::MPlus,
+        );
+        let mut app = test_app();
+        app.focus = Focus::MPlus;
+        app.chars.push(CharData {
+            key: "rogue/sub".into(),
+            dir: PathBuf::new(),
+            runs: vec![Arc::new(RunData { run, report })],
+        });
+
+        // Untouched defaults pick the M+ ring initially.
+        assert_eq!(app.target_ids(), BTreeSet::from([158367]));
+
+        // Switching to Raid refreshes untouched defaults to the Raid ring.
+        app.set_focus(Focus::Raid);
+        assert_eq!(app.target_ids(), BTreeSet::from([158366]));
+
+        // Manual customization is preserved across subsequent focus changes.
+        app.toggle_target(158367);
+        assert_eq!(app.target_ids(), BTreeSet::from([158366, 158367]));
+        app.set_focus(Focus::MPlus);
+        assert_eq!(app.target_ids(), BTreeSet::from([158366, 158367]));
+    }
+
+    #[test]
+    fn tab_parse_accepts_farm_shorthand_and_setup_banner_measures_unclipped_height() {
+        assert_eq!(Tab::parse("farm"), Some(Tab::Farm));
+        assert_eq!(Tab::parse("farmtargets"), Some(Tab::Farm));
+        assert_eq!(Tab::parse("sim"), Some(Tab::Sim));
+
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut app = test_app();
+        app.chars.push(CharData {
+            key: "rogue/sub".into(),
+            dir: PathBuf::new(),
+            runs: Vec::new(),
+        });
+        let mut banner_h = 0.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1180.0, 720.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(BG))
+                .show(ui, |ui| {
+                    let bounds = Rect::from_min_size(pos2(20.0, 60.0), vec2(824.0, 640.0));
+                    banner_h = at(ui, bounds, |ui| sim_view::draw_setup_banner(&mut app, ui));
+                });
+        });
+        out.textures_delta.clear();
+        assert!(
+            (40.0..=80.0).contains(&banner_h),
+            "setup banner should return its unclipped measured height, got {banner_h:.1}px"
+        );
+    }
+
+    #[test]
+    fn cols_includes_8t_alongside_5t_and_focus_delta_uses_mean_in_both_mode() {
+        use engine::items::ItemDb;
+        use engine::rank::{Context, Inputs};
+        use engine::runs::Run;
+        use engine::simc_json::parse_stage;
+        use std::collections::BTreeMap;
+        use std::time::SystemTime;
+
+        let make_stage = |targets: u32, set_mean: f64| {
+            let json = format!(
+                r#"{{
+                "version": "1210-01",
+                "sim": {{
+                    "options": {{ "fight_style": "Patchwerk", "desired_targets": {targets} }},
+                    "players": [{{
+                        "name": "Nemreaper",
+                        "specialization": "Subtlety Rogue",
+                        "collected_data": {{ "dps": {{ "mean": 100000.0, "mean_std_dev": 50.0 }} }}
+                    }}],
+                    "profilesets": {{
+                        "results": [
+                            {{ "name": "build_a", "mean": {set_mean}, "mean_std_dev": 50.0,
+                               "overrides": {{ "talents": "ABC" }} }}
+                        ]
+                    }}
+                }}
+            }}"#
+            );
+            parse_stage(&json).unwrap()
+        };
+        let mut stages = BTreeMap::new();
+        stages.insert(Tag::T1, make_stage(1, 105950.0)); // +5.95%
+        stages.insert(Tag::T5, make_stage(5, 97590.0)); // -2.41%
+        stages.insert(Tag::T8, make_stage(8, 98410.0)); // -1.59%
+        let run = Run {
+            id: "multi_stage".into(),
+            dir: PathBuf::new(),
+            stages: BTreeMap::new(),
+            meta: None,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let db = ItemDb::default();
+        let inputs = Inputs::default();
+        let rep = rank::build_from_stages(
+            &run,
+            stages,
+            Vec::new(),
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::Both,
+        );
+        // 8T is never hidden when 5T is also simmed.
+        assert_eq!(cols(&rep), vec![Tag::T1, Tag::T5, Tag::T8]);
+        // M+ focus ranking stage matches engine::rank::score precedence (5T before 8T when no Route/Slice).
+        assert_eq!(focus_tag(&rep, Focus::MPlus), Some(Tag::T5));
+        assert_eq!(
+            focus_delta(&rep.rows[0], &rep, Focus::MPlus).map(|d| d.pct),
+            rep.rows[0].deltas.get(&Tag::T5).map(|d| d.pct)
+        );
+        // In Focus::Both, focus_delta plots the combined mean (~+1.77%), not the negative 8T/5T delta.
+        let fd = focus_delta(&rep.rows[0], &rep, Focus::Both).unwrap();
+        assert!(
+            fd.pct > 1.5 && fd.pct < 2.5,
+            "Focus::Both whisker must plot positive mean score, got {:.2}%",
+            fd.pct
         );
     }
 }

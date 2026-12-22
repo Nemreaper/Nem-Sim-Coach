@@ -50,13 +50,20 @@ pub struct SimProgress {
     pub log_tail: Vec<String>,
 }
 
+/// Maximum allowed `/simc` text paste size (1 MiB) to prevent UI thread freezes.
+pub const MAX_SIMC_TEXT_BYTES: usize = 1024 * 1024;
+pub const ERR_SIMC_TOO_LARGE: &str = "Pasted /simc text exceeds the 1 MiB limit. Copy only a single character's /simc output and try again.";
+
 pub struct SimUiState {
     pub setup_expanded: Option<bool>,
     pub input_tab: InputTab,
     pub simc_text: String,
+    pub simc_dirty: bool,
     pub parsed_cache: Option<Result<ParsedSimc, String>>,
     pub last_parsed_len: usize,
     pub last_parsed_hash: u64,
+    #[cfg(test)]
+    pub parse_hash_runs: usize,
     pub sim_type: SimType,
     pub sim_type_user_chosen: bool,
     pub drop_track: DropTrack,
@@ -80,9 +87,12 @@ impl Default for SimUiState {
             setup_expanded: None,
             input_tab: InputTab::LocalSim,
             simc_text: String::new(),
+            simc_dirty: false,
             parsed_cache: None,
             last_parsed_len: 0,
             last_parsed_hash: 0,
+            #[cfg(test)]
+            parse_hash_runs: 0,
             sim_type: SimType::TopGear,
             sim_type_user_chosen: false,
             drop_track: DropTrack::Myth,
@@ -103,7 +113,51 @@ impl Default for SimUiState {
 }
 
 impl SimUiState {
+    pub fn reject_oversized_simc_text(&mut self, actual_bytes: usize) {
+        self.simc_text.clear();
+        self.last_parsed_len = 0;
+        self.last_parsed_hash = 0;
+        self.simc_dirty = false;
+        self.parsed_cache = Some(Err(ERR_SIMC_TOO_LARGE.into()));
+        self.local_error = Some(InlineError {
+            message: ERR_SIMC_TOO_LARGE.into(),
+            details: Some(format!(
+                "input size {actual_bytes} bytes exceeded {MAX_SIMC_TEXT_BYTES} byte limit"
+            )),
+            kind: ErrorKind::SimProcess,
+        });
+    }
+
+    /// Applies newly pasted `/simc` text while enforcing `MAX_SIMC_TEXT_BYTES` before storing
+    /// or parsing so oversized pastes cannot freeze the UI thread.
+    pub fn apply_simc_text(&mut self, text: String) -> Result<(), String> {
+        if text.len() > MAX_SIMC_TEXT_BYTES {
+            self.reject_oversized_simc_text(text.len());
+            return Err(ERR_SIMC_TOO_LARGE.into());
+        }
+        self.simc_text = text;
+        self.local_error = None;
+        self.simc_dirty = true;
+        self.refresh_parsed_simc();
+        Ok(())
+    }
+
+    pub fn refresh_parsed_simc_if_dirty(&mut self) {
+        if self.simc_dirty {
+            self.refresh_parsed_simc();
+        }
+    }
+
     pub fn refresh_parsed_simc(&mut self) {
+        self.simc_dirty = false;
+        if self.simc_text.len() > MAX_SIMC_TEXT_BYTES {
+            self.reject_oversized_simc_text(self.simc_text.len());
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.parse_hash_runs += 1;
+        }
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.simc_text.hash(&mut h);
@@ -272,14 +326,15 @@ fn paint_left_accent_rail(ui: &Ui, r: egui::Rect, color: Color32) {
 
 /// Slim non-blocking setup banner shown directly under `top_bar` on analysis tabs
 /// when runs exist without SimulationCraft detected or Raidbots item data installed.
-pub fn draw_setup_banner(app: &mut App, ui: &mut Ui) -> bool {
+/// Returns the rendered height in logical pixels (or `0.0` when hidden).
+pub fn draw_setup_banner(app: &mut App, ui: &mut Ui) -> f32 {
     let simc_missing = !app.simc_ready() && !app.sim_ui.checking_simc;
     let data_missing = !app.raidbots_files_ready();
     if app.chars.is_empty()
         || app.settings.setup_banner_dismissed
         || (!simc_missing && !data_missing)
     {
-        return false;
+        return 0.0;
     }
     let pending_candidate = app
         .pending_simc_candidate
@@ -291,16 +346,18 @@ pub fn draw_setup_banner(app: &mut App, ui: &mut Ui) -> bool {
         (true, false, true) => "SimulationCraft wasn't found locally and Raidbots item data isn't installed yet.",
         (false, _, true) => "Raidbots item data isn't installed yet.",
         (true, false, false) => "SimulationCraft (simc) wasn't found locally.",
-        (false, _, false) => return false,
+        (false, _, false) => return 0.0,
     };
     let frame = Frame::new()
-        .fill(ORANGE_BG)
-        .stroke(Stroke::new(1.0, ORANGE))
+        .fill(SURFACE2)
+        .stroke(Stroke::new(1.0, GOLD.gamma_multiply(0.65)))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(14, 8));
     let resp = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            status_dot(ui, GOLD);
             ui.label(RichText::new(msg).font(semi(13.5)).color(INK));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if secondary_btn(ui, "Dismiss").clicked() {
@@ -308,12 +365,11 @@ pub fn draw_setup_banner(app: &mut App, ui: &mut Ui) -> bool {
                     app.save_settings();
                 }
                 if simc_missing {
-                    if let Some(cand_path) = pending_candidate.clone() {
-                        if primary_btn(ui, copy::BTN_VERIFY_SIMC, !app.sim_ui.checking_simc)
+                    if let Some(cand_path) = pending_candidate.clone()
+                        && warning_btn(ui, copy::BTN_VERIFY_SIMC, !app.sim_ui.checking_simc)
                             .clicked()
-                        {
-                            app.verify_simc_candidate(cand_path, ui.ctx());
-                        }
+                    {
+                        app.verify_simc_candidate(cand_path, ui.ctx());
                     }
                     if secondary_btn_enabled(ui, copy::BTN_RESCAN_SIMC, !app.sim_ui.checking_simc)
                         .clicked()
@@ -323,14 +379,14 @@ pub fn draw_setup_banner(app: &mut App, ui: &mut Ui) -> bool {
                     let get_resp = if data_missing || pending_candidate.is_some() {
                         secondary_btn(ui, copy::BTN_GET_SIMC)
                     } else {
-                        primary_btn(ui, copy::BTN_GET_SIMC, true)
+                        warning_btn(ui, copy::BTN_GET_SIMC, true)
                     };
                     if get_resp.clicked() {
                         app.open_simc_download(ui);
                     }
                 }
                 if data_missing
-                    && primary_btn(ui, copy::BTN_DOWNLOAD_RAIDBOTS_DATA, !app.is_downloading())
+                    && warning_btn(ui, copy::BTN_DOWNLOAD_RAIDBOTS_DATA, !app.is_downloading())
                         .clicked()
                 {
                     app.tab = crate::app::Tab::Sim;
@@ -340,28 +396,30 @@ pub fn draw_setup_banner(app: &mut App, ui: &mut Ui) -> bool {
             });
         });
     });
-    // 3px left ORANGE accent rail
+    // 3px left GOLD warning rail (keeps Blaze Orange exclusive to the #1 ACTION focal surface).
     let r = resp.response.rect;
     ui.painter().rect_filled(
         egui::Rect::from_min_size(r.min, vec2(3.0, r.height())),
         CornerRadius::same(2),
-        ORANGE,
+        GOLD,
     );
-    true
+    r.height()
 }
 
 /// Renders the `Sim & Import` tab inside `body`.
 pub fn draw_sim_page(app: &mut App, ui: &mut Ui, body: egui::Rect) {
-    app.sim_ui.refresh_parsed_simc();
+    app.sim_ui.refresh_parsed_simc_if_dirty();
+    let compact_h = body.height() < 680.0;
     at(ui, body, |ui| {
         egui::ScrollArea::vertical()
             .id_salt("sim_import_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(body.width().max(320.0));
-                ui.spacing_mut().item_spacing.y = 14.0;
+                // Respect scrollbar space so the right 1px card borders are never clipped.
+                ui.set_width((ui.available_width() - 2.0).max(320.0));
+                ui.spacing_mut().item_spacing.y = if compact_h { 10.0 } else { 14.0 };
                 draw_engine_setup_card(app, ui);
-                draw_workspace_card(app, ui);
+                draw_workspace_card(app, ui, compact_h);
             });
     });
 }
@@ -382,15 +440,25 @@ fn draw_engine_setup_card(app: &mut App, ui: &mut Ui) {
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(16, 14));
+        .inner_margin(Margin::symmetric(14, 12));
 
     card_frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
-        if !expanded && both_ready {
-            // Auto-collapsed 1-row summary bar once both simc and Raidbots data are Ready.
+        if !expanded && !downloading && !checking {
+            // Compact 1-row summary bar (works both when Ready and when Raidbots-only users collapse Setup).
+            let simc_col = match simc_state {
+                SimcState::Ready { .. } => WIN,
+                SimcState::Checking => ORANGE,
+                _ => GOLD,
+            };
+            let rb_col = match data_state {
+                DataState::Ready(_) => WIN,
+                DataState::Downloading => ORANGE,
+                DataState::NotInstalled => GOLD,
+            };
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                status_dot(ui, WIN);
+                ui.spacing_mut().item_spacing.x = 10.0;
+                status_dot(ui, simc_col);
                 ui.label(
                     RichText::new("SimulationCraft (simc)")
                         .font(semi(13.5))
@@ -399,12 +467,12 @@ fn draw_engine_setup_card(app: &mut App, ui: &mut Ui) {
                 ui.label(
                     RichText::new(simc_state.pill_text())
                         .font(mono(12.0))
-                        .color(WIN),
+                        .color(simc_col),
                 );
 
                 ui.label(RichText::new("·").color(MUTED));
 
-                status_dot(ui, WIN);
+                status_dot(ui, rb_col);
                 ui.label(
                     RichText::new("Raidbots Item Data")
                         .font(semi(13.5))
@@ -412,9 +480,9 @@ fn draw_engine_setup_card(app: &mut App, ui: &mut Ui) {
                 );
                 let rb_meta = match &data_state {
                     DataState::Ready(Some(d)) => format!("{} ({d})", copy::STATUS_READY),
-                    _ => copy::STATUS_READY.to_string(),
+                    _ => data_state.pill_text().to_string(),
                 };
-                ui.label(RichText::new(rb_meta).font(mono(12.0)).color(WIN));
+                ui.label(RichText::new(rb_meta).font(mono(12.0)).color(rb_col));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if secondary_btn(ui, "Manage…").clicked() {
@@ -423,14 +491,14 @@ fn draw_engine_setup_card(app: &mut App, ui: &mut Ui) {
                 });
             });
         } else {
-            // Expanded Engine & Data Setup Card
+            // Expanded Engine & Data Setup Card (2-column compact layout so Sim & Import fits above the fold).
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(copy::SETUP_HEADLINE)
-                        .font(display(18.0))
+                        .font(display(17.0))
                         .color(INK),
                 );
-                if both_ready && !downloading && !checking {
+                if !downloading && !checking {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if subtle_link_btn(ui, "Collapse").clicked() {
                             app.sim_ui.setup_expanded = Some(false);
@@ -442,22 +510,37 @@ fn draw_engine_setup_card(app: &mut App, ui: &mut Ui) {
             ui.add_space(2.0);
             ui.label(
                 RichText::new(copy::SETUP_EXPLANATION)
-                    .font(body(13.5))
+                    .font(body(13.0))
                     .color(INK2),
             );
-            ui.add_space(10.0);
-
-            // Row 1: SimulationCraft (simc)
-            draw_simc_setup_row(app, ui, &simc_state);
             ui.add_space(8.0);
 
-            // Row 2: Raidbots Item Data
-            draw_raidbots_setup_row(app, ui, &data_state);
+            if ui.available_width() >= 680.0 {
+                let col_gap = 10.0;
+                let col_w = ((ui.available_width() - col_gap) / 2.0).max(280.0);
+                // Keep both side-by-side setup cards visually aligned at the bottom edge.
+                let min_card_h = if col_w < 430.0 { 104.0 } else { 88.0 };
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = col_gap;
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        draw_simc_setup_row(app, ui, &simc_state, min_card_h);
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        draw_raidbots_setup_row(app, ui, &data_state, min_card_h);
+                    });
+                });
+            } else {
+                draw_simc_setup_row(app, ui, &simc_state, 0.0);
+                ui.add_space(8.0);
+                draw_raidbots_setup_row(app, ui, &data_state, 0.0);
+            }
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.label(
                 RichText::new(copy::ATTRIBUTION_NOTE)
-                    .font(body(12.0))
+                    .font(body(11.5))
                     .color(MUTED),
             );
 
@@ -530,7 +613,7 @@ fn draw_app_update_footer_row(app: &mut App, ui: &mut Ui) {
     });
 }
 
-fn draw_simc_setup_row(app: &mut App, ui: &mut Ui, state: &SimcState) {
+fn draw_simc_setup_row(app: &mut App, ui: &mut Ui, state: &SimcState, min_h: f32) {
     let (dot_col, pill_col) = match state {
         SimcState::NotFound => (GOLD, GOLD),
         SimcState::Unverified { .. } => (GOLD, GOLD),
@@ -551,6 +634,9 @@ fn draw_simc_setup_row(app: &mut App, ui: &mut Ui, state: &SimcState) {
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if min_h > 0.0 {
+                ui.set_min_height(min_h);
+            }
             ui.horizontal(|ui| {
                 status_dot(ui, dot_col);
                 ui.label(
@@ -591,28 +677,38 @@ fn draw_simc_setup_row(app: &mut App, ui: &mut Ui, state: &SimcState) {
                     );
                 }
                 SimcState::NotFound => {
-                    if let Some(custom) = &app.settings.custom_simc_path {
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "Saved path not found: {}",
-                                custom.display()
-                            ))
+                    ui.add_space(3.0);
+                    let sub = match &app.settings.custom_simc_path {
+                        Some(custom) => format!("Saved path not found: {}", custom.display()),
+                        None => "Install from simulationcraft.org or browse to simc".to_string(),
+                    };
+                    ui.label(
+                        RichText::new(sub)
                             .font(mono(11.5))
-                            .color(GOLD),
-                        );
-                    }
+                            .color(if app.settings.custom_simc_path.is_some() {
+                                GOLD
+                            } else {
+                                MUTED
+                            }),
+                    );
                 }
-                SimcState::Checking => {}
+                SimcState::Checking => {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("Scanning standard local paths…")
+                            .font(mono(11.5))
+                            .color(MUTED),
+                    );
+                }
             }
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                if let Some(cand_path) = unverified_path {
-                    if primary_btn(ui, copy::BTN_VERIFY_SIMC, !checking).clicked() {
-                        app.verify_simc_candidate(cand_path, ui.ctx());
-                    }
+                if let Some(cand_path) = unverified_path
+                    && primary_btn(ui, copy::BTN_VERIFY_SIMC, !checking).clicked()
+                {
+                    app.verify_simc_candidate(cand_path, ui.ctx());
                 }
                 let get_resp = if missing {
                     primary_btn(ui, copy::BTN_GET_SIMC, true)
@@ -640,7 +736,7 @@ fn draw_simc_setup_row(app: &mut App, ui: &mut Ui, state: &SimcState) {
         });
 }
 
-fn draw_raidbots_setup_row(app: &mut App, ui: &mut Ui, state: &DataState) {
+fn draw_raidbots_setup_row(app: &mut App, ui: &mut Ui, state: &DataState, min_h: f32) {
     let (dot_col, pill_col, date_meta) = match state {
         DataState::NotInstalled => (GOLD, GOLD, None),
         DataState::Downloading => (ORANGE, ORANGE, None),
@@ -654,6 +750,9 @@ fn draw_raidbots_setup_row(app: &mut App, ui: &mut Ui, state: &DataState) {
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if min_h > 0.0 {
+                ui.set_min_height(min_h);
+            }
             ui.horizontal(|ui| {
                 status_dot(ui, dot_col);
                 ui.label(
@@ -740,7 +839,7 @@ fn draw_download_progress_strip(app: &mut App, ui: &mut Ui) {
     });
 }
 
-fn draw_workspace_card(app: &mut App, ui: &mut Ui) {
+fn draw_workspace_card(app: &mut App, ui: &mut Ui, compact_h: bool) {
     Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
@@ -785,16 +884,16 @@ fn draw_workspace_card(app: &mut App, ui: &mut Ui) {
                     });
                 });
 
-            ui.add_space(14.0);
+            ui.add_space(if compact_h { 10.0 } else { 14.0 });
 
             match app.sim_ui.input_tab {
-                InputTab::LocalSim => draw_local_sim_tab(app, ui),
+                InputTab::LocalSim => draw_local_sim_tab(app, ui, compact_h),
                 InputTab::ImportRaidbots => draw_import_raidbots_tab(app, ui),
             }
         });
 }
 
-fn draw_local_sim_tab(app: &mut App, ui: &mut Ui) {
+fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
     // 1. Input Header Row
     ui.horizontal(|ui| {
         ui.label(
@@ -808,15 +907,16 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui) {
                 && subtle_link_btn(ui, "Clear").clicked()
             {
                 app.sim_ui.simc_text.clear();
+                app.sim_ui.simc_dirty = false;
+                app.sim_ui.last_parsed_len = 0;
+                app.sim_ui.last_parsed_hash = 0;
                 app.sim_ui.parsed_cache = None;
                 app.sim_ui.local_error = None;
             }
             if secondary_btn(ui, copy::BTN_PASTE_CLIPBOARD).clicked() {
                 match read_system_clipboard() {
                     Ok(text) if !text.trim().is_empty() => {
-                        app.sim_ui.simc_text = text;
-                        app.sim_ui.local_error = None;
-                        app.sim_ui.refresh_parsed_simc();
+                        let _ = app.sim_ui.apply_simc_text(text);
                     }
                     Ok(_) => {
                         app.toast(ui, "Clipboard is empty".into());
@@ -840,8 +940,25 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("simc_input_scroll")
-                .max_height(180.0)
+                .max_height(if compact_h { 92.0 } else { 170.0 })
                 .show(ui, |ui| {
+                    let mut oversized_paste: Option<usize> = None;
+                    ui.input_mut(|i| {
+                        i.events.retain(|ev| match ev {
+                            egui::Event::Paste(text)
+                                if app.sim_ui.simc_text.len().saturating_add(text.len())
+                                    > MAX_SIMC_TEXT_BYTES =>
+                            {
+                                oversized_paste =
+                                    Some(app.sim_ui.simc_text.len().saturating_add(text.len()));
+                                false
+                            }
+                            _ => true,
+                        });
+                    });
+                    if let Some(actual) = oversized_paste {
+                        app.sim_ui.reject_oversized_simc_text(actual);
+                    }
                     let edit = egui::TextEdit::multiline(&mut app.sim_ui.simc_text)
                         .font(mono(12.5))
                         .text_color(INK)
@@ -851,10 +968,11 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui) {
                                 .color(MUTED),
                         )
                         .frame(Frame::NONE)
-                        .desired_rows(7)
+                        .desired_rows(if compact_h { 4 } else { 7 })
                         .desired_width(f32::INFINITY);
                     if ui.add(edit).changed() {
                         app.sim_ui.local_error = None;
+                        app.sim_ui.simc_dirty = true;
                         app.sim_ui.refresh_parsed_simc();
                     }
                 });
@@ -1059,34 +1177,37 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui) {
     } else {
         let simc_ok = app.simc_ready();
         let has_valid_paste = matches!(app.sim_ui.parsed_cache, Some(Ok(_)));
-        let can_click = !app.sim_ui.simc_text.trim().is_empty();
+        let can_run = !app.sim_ui.simc_text.trim().is_empty() && simc_ok && has_valid_paste;
+        let disabled_tip = if !simc_ok {
+            copy::ERR_MISSING_SIMC
+        } else if app.sim_ui.simc_text.trim().is_empty() {
+            copy::SIMC_PLACEHOLDER
+        } else {
+            copy::ERR_INVALID_SIMC
+        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             let btn = egui::Button::new(
                 RichText::new(copy::BTN_RUN_LOCAL_SIM)
                     .font(semi(14.0))
-                    .color(if can_click && simc_ok && has_valid_paste {
-                        BG
-                    } else {
-                        MUTED
-                    }),
+                    .color(if can_run { BG } else { INK2 }),
             )
-            .fill(if can_click && simc_ok && has_valid_paste {
-                ORANGE
+            .fill(if can_run { ORANGE } else { SURFACE2 })
+            .stroke(if can_run {
+                Stroke::NONE
             } else {
-                SURFACE2
+                Stroke::new(1.0, BORDER_HI)
             })
-            .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(5))
             .min_size(vec2(150.0, 34.0));
-            let resp = ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let resp = if !simc_ok {
-                resp.on_hover_text(copy::ERR_MISSING_SIMC)
-            } else if app.sim_ui.simc_text.trim().is_empty() {
-                resp.on_hover_text(copy::SIMC_PLACEHOLDER)
-            } else {
-                resp
-            };
+            let resp = ui
+                .add_enabled(can_run, btn)
+                .on_hover_cursor(if can_run {
+                    egui::CursorIcon::PointingHand
+                } else {
+                    egui::CursorIcon::NotAllowed
+                })
+                .on_disabled_hover_text(disabled_tip);
             if resp.clicked() {
                 app.try_start_local_sim(ui.ctx());
             }
@@ -1191,7 +1312,8 @@ fn draw_import_raidbots_tab(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let btn_w = 148.0;
-        let input_w = (ui.available_width() - btn_w - 8.0).max(200.0);
+        let cancel_reserve = if fetching { 84.0 } else { 0.0 };
+        let input_w = (ui.available_width() - btn_w - cancel_reserve - 8.0).max(200.0);
         Frame::new()
             .fill(WELL)
             .stroke(Stroke::new(1.0, BORDER))
@@ -1239,6 +1361,9 @@ fn draw_import_raidbots_tab(app: &mut App, ui: &mut Ui) {
         {
             app.try_start_raidbots_import(ui.ctx());
         }
+        if fetching && cancel_btn(ui, copy::BTN_CANCEL).clicked() {
+            app.cancel_import();
+        }
     });
 
     ui.add_space(6.0);
@@ -1265,12 +1390,15 @@ fn draw_import_raidbots_tab(app: &mut App, ui: &mut Ui) {
         if secondary_btn_enabled(ui, local_lbl, !importing_busy).clicked() {
             app.pick_and_import_local_json(ui);
         }
+        if app.sim_ui.importing_local && cancel_btn(ui, copy::BTN_CANCEL).clicked() {
+            app.cancel_import();
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            if info_link_btn(ui, "Open Raidbots").clicked() {
-                if let Err(e) = raidbots_import::open_raidbots_in_browser() {
-                    app.toast(ui, format!("Could not open browser: {e}"));
-                }
+            if info_link_btn(ui, "Open Raidbots").clicked()
+                && let Err(e) = raidbots_import::open_raidbots_in_browser()
+            {
+                app.toast(ui, format!("Could not open browser: {e}"));
             }
             if info_link_btn(ui, "Copy /simc").clicked() {
                 ui.ctx().copy_text("/simc".into());
@@ -1443,10 +1571,37 @@ fn primary_btn(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
     let btn = egui::Button::new(
         RichText::new(text)
             .font(semi(13.0))
-            .color(if enabled { BG } else { MUTED }),
+            .color(if enabled { BG } else { INK2 }),
     )
     .fill(if enabled { ORANGE } else { SURFACE2 })
-    .stroke(Stroke::NONE)
+    .stroke(if enabled {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0, BORDER_HI)
+    })
+    .corner_radius(CornerRadius::same(4))
+    .min_size(vec2(0.0, 28.0));
+    ui.add_enabled(enabled, btn)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Gold-accented action button for warning/setup banners so Blaze Orange stays strictly
+/// reserved for the `#1 ACTION` hero and primary workflow CTAs.
+fn warning_btn(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .font(semi(13.0))
+            .color(if enabled { GOLD } else { MUTED }),
+    )
+    .fill(if enabled { WELL } else { SURFACE2 })
+    .stroke(Stroke::new(
+        1.0,
+        if enabled {
+            GOLD.gamma_multiply(0.8)
+        } else {
+            BORDER
+        },
+    ))
     .corner_radius(CornerRadius::same(4))
     .min_size(vec2(0.0, 28.0));
     ui.add_enabled(enabled, btn)
@@ -1515,4 +1670,53 @@ fn info_link_btn(ui: &mut Ui, text: &str) -> egui::Response {
 fn read_system_clipboard() -> Result<String, String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     cb.get_text().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s14_simc_text_enforces_1_mib_limit_with_clear_error() {
+        let base = "rogue=\"Nemreaper\"\nlevel=90\nspec=subtlety\nhead=,id=271510,ilevel=334\n# ";
+        let exact_pad = MAX_SIMC_TEXT_BYTES - base.len();
+        let exact = format!("{base}{}", "x".repeat(exact_pad));
+        assert_eq!(exact.len(), MAX_SIMC_TEXT_BYTES);
+
+        let mut ui_state = SimUiState::default();
+        assert!(ui_state.apply_simc_text(exact).is_ok());
+        assert!(matches!(ui_state.parsed_cache, Some(Ok(_))));
+        assert!(ui_state.local_error.is_none());
+
+        // One byte over the 1 MiB limit is rejected cleanly before parsing/display.
+        let over = format!("{base}{}", "x".repeat(exact_pad + 1));
+        assert_eq!(over.len(), MAX_SIMC_TEXT_BYTES + 1);
+        let err = ui_state.apply_simc_text(over).unwrap_err();
+        assert_eq!(err, ERR_SIMC_TOO_LARGE);
+        assert!(ui_state.simc_text.is_empty());
+        assert!(matches!(ui_state.parsed_cache, Some(Err(_))));
+        assert_eq!(
+            ui_state.local_error.as_ref().map(|e| e.message.as_str()),
+            Some(ERR_SIMC_TOO_LARGE)
+        );
+    }
+
+    #[test]
+    fn s8_simc_text_is_not_rehashed_on_clean_frames() {
+        let mut ui_state = SimUiState::default();
+        ui_state
+            .apply_simc_text("rogue=\"Nemreaper\"\nlevel=90\nspec=subtlety\nhead=,id=1,ilevel=334\n".into())
+            .unwrap();
+        assert_eq!(ui_state.parse_hash_runs, 1);
+
+        // Clean frames do not re-hash or re-parse.
+        ui_state.refresh_parsed_simc_if_dirty();
+        ui_state.refresh_parsed_simc_if_dirty();
+        assert_eq!(ui_state.parse_hash_runs, 1);
+
+        // Marking dirty triggers one refresh.
+        ui_state.simc_dirty = true;
+        ui_state.refresh_parsed_simc_if_dirty();
+        assert_eq!(ui_state.parse_hash_runs, 2);
+    }
 }

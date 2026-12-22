@@ -142,6 +142,40 @@ impl ImportJobHandle {
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_rx_for_test(rx: Receiver<ImportMsg>) -> (Self, Arc<AtomicBool>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                rx,
+                cancel: cancel.clone(),
+            },
+            cancel,
+        )
+    }
+}
+
+/// Maps a Raidbots `FetchError` to a clear, cause-specific user-facing message.
+pub fn raidbots_fetch_error_message(err: &FetchError) -> &'static str {
+    match err {
+        FetchError::Transport(_) => {
+            "Could not reach Raidbots (offline or timed out). Check your internet connection and try again."
+        }
+        FetchError::HttpStatus(429, _) => {
+            "Raidbots rate-limited this request (HTTP 429). Wait a moment and try again."
+        }
+        FetchError::HttpStatus(403 | 404, _) => {
+            "That Raidbots report was not found or is private (HTTP 403/404). Make sure the link is public and still exists."
+        }
+        FetchError::HttpStatus(500..=599, _) => {
+            "Raidbots returned a server error (5xx). Wait a moment and try again."
+        }
+        FetchError::TooLarge(_) => {
+            "That Raidbots report exceeded the 50 MB size limit."
+        }
+        _ => copy::ERR_INVALID_RAIDBOTS_URL,
+    }
 }
 
 impl Drop for ImportJobHandle {
@@ -191,7 +225,7 @@ pub fn start_raidbots_url_import(
             }
             Err(e) => {
                 let _ = tx.send(ImportMsg::Failed {
-                    message: copy::ERR_INVALID_RAIDBOTS_URL.into(),
+                    message: raidbots_fetch_error_message(&e).into(),
                     details: format!("Fetch {data_url} failed: {e}"),
                     is_local: false,
                 });
@@ -440,7 +474,7 @@ pub fn import_json_bytes(
     write_atomic_bytes(&json_dst, bytes)?;
 
     Ok(ImportSuccess {
-        char_key: char_slug,
+        char_key: format!("{class_slug}/{char_slug}"),
         run_id,
         player,
         tag,
@@ -825,5 +859,104 @@ profileset.\"bad_io\"+=json2=/etc/passwd\n";
         assert!(!clean.contains("reforge_plot_output_file"));
         assert!(!clean.contains("$("));
         assert!(!clean.contains("json2="));
+    }
+
+    #[test]
+    fn s10_raidbots_fetch_errors_map_to_distinct_messages() {
+        let cases = [
+            (
+                FetchError::Transport("connection timed out".into()),
+                "offline or timed out",
+            ),
+            (
+                FetchError::Transport("dns lookup failed".into()),
+                "offline or timed out",
+            ),
+            (
+                FetchError::HttpStatus(429, "https://www.raidbots.com/simbot/report/x/data.json".into()),
+                "rate-limited",
+            ),
+            (
+                FetchError::HttpStatus(403, "https://www.raidbots.com/simbot/report/x/data.json".into()),
+                "not found or is private",
+            ),
+            (
+                FetchError::HttpStatus(404, "https://www.raidbots.com/simbot/report/x/data.json".into()),
+                "not found or is private",
+            ),
+            (
+                FetchError::HttpStatus(500, "https://www.raidbots.com/simbot/report/x/data.json".into()),
+                "server error",
+            ),
+            (
+                FetchError::HttpStatus(503, "https://www.raidbots.com/simbot/report/x/data.json".into()),
+                "server error",
+            ),
+            (
+                FetchError::Policy("blocked".into()),
+                copy::ERR_INVALID_RAIDBOTS_URL,
+            ),
+        ];
+        for (err, expected_substr) in cases {
+            let msg = raidbots_fetch_error_message(&err);
+            assert!(
+                msg.contains(expected_substr),
+                "for {err:?}, expected message containing '{expected_substr}', got: '{msg}'"
+            );
+        }
+        // Distinct categories must not reuse the generic bad-link message.
+        let offline = raidbots_fetch_error_message(&FetchError::Transport("offline".into()));
+        let rate = raidbots_fetch_error_message(&FetchError::HttpStatus(429, String::new()));
+        let not_found = raidbots_fetch_error_message(&FetchError::HttpStatus(404, String::new()));
+        let server = raidbots_fetch_error_message(&FetchError::HttpStatus(502, String::new()));
+        let uniq: std::collections::HashSet<&str> = [
+            offline,
+            rate,
+            not_found,
+            server,
+            copy::ERR_INVALID_RAIDBOTS_URL,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(uniq.len(), 5, "all error classes must produce distinct messages");
+    }
+
+    #[test]
+    fn s4_import_keeps_distinct_folders_for_non_latin_characters() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_s4_non_latin_import_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let make_json = |player: &str| {
+            format!(
+                r#"{{
+                    "version": "1210-01",
+                    "simbot": {{ "charClass": "mage", "player": "{player}" }},
+                    "sim": {{
+                        "options": {{ "fight_style": "Patchwerk", "desired_targets": 1 }},
+                        "players": [{{
+                            "name": "{player}",
+                            "specialization": "Frost Mage",
+                            "collected_data": {{ "dps": {{ "mean": 100000.0, "mean_std_dev": 50.0 }} }}
+                        }}],
+                        "profilesets": {{ "results": [] }}
+                    }}
+                }}"#
+            )
+        };
+
+        let a = import_json_bytes(make_json("Артас").as_bytes(), &base, Some("run1")).unwrap();
+        let b = import_json_bytes(make_json("Сильвана").as_bytes(), &base, Some("run1")).unwrap();
+        assert_ne!(a.char_key, b.char_key);
+        assert!(a.char_key.starts_with("mage/frost_"));
+        assert!(b.char_key.starts_with("mage/frost_"));
+
+        let chars = runs::discover(&base);
+        assert_eq!(chars.len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -14,10 +14,12 @@ pub const RAIL: Color32 = Color32::from_rgb(0x0D, 0x10, 0x15);
 pub const BORDER: Color32 = Color32::from_rgb(0x26, 0x2F, 0x3F);
 pub const BORDER_HI: Color32 = Color32::from_rgb(0x34, 0x41, 0x56);
 pub const ROW_LINE: Color32 = Color32::from_rgb(0x1F, 0x26, 0x32);
-pub const GRID: Color32 = Color32::from_rgb(0x22, 0x2A, 0x38);
+/// Subtle ±2σ noise band behind whisker zero lines (distinct on SURFACE without competing with data).
+pub const GRID: Color32 = Color32::from_rgb(0x2B, 0x35, 0x48);
 pub const INK: Color32 = Color32::from_rgb(0xF5, 0xF7, 0xFA);
 pub const INK2: Color32 = Color32::from_rgb(0xA6, 0xB1, 0xC2);
-pub const MUTED: Color32 = Color32::from_rgb(0x6F, 0x7C, 0x91);
+/// Subdued secondary ink calibrated to >= 4.8:1 WCAG AA contrast on SURFACE, SURFACE2, and ORANGE_BG.
+pub const MUTED: Color32 = Color32::from_rgb(0x83, 0x90, 0xA6);
 /// Muted ink for small-sample rows.
 pub const INK3: Color32 = Color32::from_rgb(0x96, 0xA0, 0xB2);
 /// Nem Blaze Orange: only the active focal point.
@@ -211,4 +213,53 @@ pub fn install(ctx: &egui::Context) {
         s.interaction.tooltip_delay = 0.0;
         s.interaction.show_tooltips_only_when_still = false;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relative_luminance(c: Color32) -> f64 {
+        let lin = |u: u8| {
+            let s = u as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+
+    fn contrast_ratio(fg: Color32, bg: Color32) -> f64 {
+        let (l1, l2) = (relative_luminance(fg), relative_luminance(bg));
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn muted_and_primary_inks_meet_wcag_aa_contrast_on_all_card_surfaces() {
+        for (name, bg) in [
+            ("WELL", WELL),
+            ("BG", BG),
+            ("SURFACE", SURFACE),
+            ("SURFACE2", SURFACE2),
+            ("ORANGE_BG", ORANGE_BG),
+        ] {
+            let muted_cr = contrast_ratio(MUTED, bg);
+            assert!(
+                muted_cr >= 4.5,
+                "MUTED on {name} must be >= 4.5:1 WCAG AA, got {muted_cr:.2}:1"
+            );
+            let ink2_cr = contrast_ratio(INK2, bg);
+            assert!(
+                ink2_cr >= 6.5,
+                "INK2 on {name} must be >= 6.5:1, got {ink2_cr:.2}:1"
+            );
+            assert!(
+                relative_luminance(MUTED) < relative_luminance(INK2),
+                "MUTED must remain visually subdued below INK2"
+            );
+        }
+    }
 }

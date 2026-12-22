@@ -1,5 +1,5 @@
 //! The five pages: Overview, Upgrades, Farm Targets, Talents, Runs.
-use crate::app::{App, Tab, cols, focus_tag, row_tag, ymd};
+use crate::app::{App, Tab, cols, focus_delta, focus_tag, row_tag, ymd};
 use crate::draw::*;
 use crate::theme::body as bf;
 use crate::theme::*;
@@ -12,8 +12,13 @@ const ROW_H: f32 = 50.0;
 const HEAD_H: f32 = 48.0;
 const COLS_H: f32 = 32.0;
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 fn slot_label(s: &str) -> String {
     match s {
+        "finger" => "Ring".into(),
         "finger1" => "Ring 1".into(),
         "finger2" => "Ring 2".into(),
         "trinket1" => "Trinket 1".into(),
@@ -46,30 +51,110 @@ pub fn overview(app: &mut App, ui: &mut Ui, body: Rect) {
         no_gear(ui, body);
         return;
     };
+    let tal = app.talents().cloned();
     let rep = &g.report;
-    let hero = Rect::from_min_size(body.min, vec2(body.width(), 146.0));
-    hero_card(ui, hero, rep, app.focus);
-    let mut lower_top = hero.bottom() + 16.0;
-    let weights_info = rep.focus_scale_factors().or_else(|| {
-        app.cur()?
-            .runs
+    let shown_best = [
+        rank::best_row(rep).and_then(|r| r.score).map(|s| s.pct),
+        tal.as_deref()
+            .and_then(|t| rank::best_talents(&t.report))
+            .and_then(|r| r.score)
+            .map(|s| s.pct),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(f64::NEG_INFINITY, f64::max);
+
+    // Surface any newer run on this character that tested a strictly larger real gain
+    // so metadata-prioritized defaults never hide a newer, stronger result.
+    let newer_better: Option<(String, String, f64, RunKind)> = app.cur().and_then(|ch| {
+        ch.runs
             .iter()
-            .filter(|r| !r.report.scale_factors.is_empty())
-            .max_by_key(|r| r.run.modified)
-            .and_then(|r| r.report.focus_scale_factors())
+            .filter(|r| {
+                r.run.id != g.run.id
+                    && Some(r.run.id.as_str()) != tal.as_deref().map(|t| t.run.id.as_str())
+                    && r.run.modified > g.run.modified
+            })
+            .filter_map(|r| {
+                let top = rank::best_row(&r.report)?;
+                let pct = top.score?.pct;
+                (pct > shown_best + 0.05).then(|| {
+                    (
+                        r.run.id.clone(),
+                        ymd(r.run.modified),
+                        pct,
+                        r.report.kind,
+                    )
+                })
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2))
     });
+
+    let hero = Rect::from_min_size(body.min, vec2(body.width(), 148.0));
+    let mut copied_tal: Option<(String, String)> = None;
+    let mut open_newer: Option<(String, RunKind)> = None;
+    hero_card(
+        ui,
+        hero,
+        &g,
+        tal.as_deref(),
+        newer_better.as_ref(),
+        app.focus,
+        &mut copied_tal,
+        &mut open_newer,
+    );
+    if let Some((name, ts)) = copied_tal {
+        ui.ctx().copy_text(ts);
+        app.toast(ui, format!("Copied talent string: {name}"));
+    }
+    if let Some((run_id, kind)) = open_newer
+        && let Some(ch_key) = app.cur().map(|c| c.key.clone())
+    {
+        match kind {
+            RunKind::Talents => {
+                app.talent_sel.insert(ch_key, run_id);
+                app.tab = Tab::Talents;
+            }
+            _ => {
+                app.gear_sel.insert(ch_key, run_id);
+                app.expanded = None;
+            }
+        }
+        return;
+    }
+    let mut lower_top = hero.bottom() + 16.0;
+    let weights_info = rep
+        .focus_scale_factors()
+        .map(|(lbl, w)| (format!("{} · {} · {lbl}", g.run.id, ymd(g.run.modified)), w))
+        .or_else(|| {
+            app.cur()?
+                .runs
+                .iter()
+                .filter(|r| !r.report.scale_factors.is_empty())
+                .max_by_key(|r| r.run.modified)
+                .and_then(|r| {
+                    r.report.focus_scale_factors().map(|(lbl, w)| {
+                        (format!("{} · {} · {lbl}", r.run.id, ymd(r.run.modified)), w)
+                    })
+                })
+        });
     if let Some((stage_lbl, weights)) = weights_info {
         let sw_r = Rect::from_min_size(pos2(body.left(), lower_top), vec2(body.width(), 38.0));
         stat_weights_bar(ui, sw_r, &stage_lbl, &weights);
         lower_top = sw_r.bottom() + 14.0;
     }
-    let farm_w = 300.0f32.min(body.width() * 0.34);
+    let farm_w = (body.width() * 0.32).clamp(280.0, 420.0);
     let table = Rect::from_min_max(
         pos2(body.left(), lower_top),
         pos2(body.right() - farm_w - 16.0, body.bottom()),
     );
     let farm_r = Rect::from_min_max(pos2(table.right() + 16.0, lower_top), body.right_bottom());
     let rows: Vec<usize> = (0..rep.rows.len()).collect();
+    let table_note = format!(
+        "{} · {} · {}",
+        rep.run_id,
+        ymd(g.run.modified),
+        focus_caption(rep, app.focus)
+    );
     gains_table(
         ui,
         table,
@@ -77,11 +162,13 @@ pub fn overview(app: &mut App, ui: &mut Ui, body: Rect) {
         app.focus,
         &rows,
         "GAINS BY FIGHT STYLE",
-        &focus_caption(rep, app.focus),
+        &table_note,
         false,
     );
-    if let Some(name) = farm_next(ui, farm_r, rep) {
-        app.expanded = Some(name);
+    if let Some(target) = farm_next(ui, farm_r, rep) {
+        if let Some(name) = target {
+            app.expanded = Some(name);
+        }
         app.tab = Tab::Farm;
     }
 }
@@ -102,7 +189,7 @@ fn stat_weights_bar(ui: &mut Ui, r: Rect, stage_label: &str, weights: &[(String,
         stage_label,
         bf(12.5),
         INK2,
-        140.0,
+        240.0,
     );
     let summary = weights
         .iter()
@@ -153,29 +240,88 @@ fn action_words(r: &Row) -> (String, String) {
         }
         Origin::Upgrade => ("UPGRADE".into(), format!("Upgrade {}", r.title)),
         Origin::Combo => ("TRY THIS SET".into(), r.title.clone()),
-        _ => (slot.to_uppercase(), r.title.clone()),
+        Origin::Talent => ("TALENT SWAP".into(), r.title.clone()),
+        _ => (
+            if slot.is_empty() {
+                "TOP ACTION".into()
+            } else {
+                slot.to_uppercase()
+            },
+            r.title.clone(),
+        ),
     }
 }
 
-fn hero_card(ui: &mut Ui, r: Rect, rep: &Report, focus: Focus) {
+#[allow(clippy::too_many_arguments)]
+fn hero_card(
+    ui: &mut Ui,
+    r: Rect,
+    gear_run: &crate::model::RunData,
+    tal_run: Option<&crate::model::RunData>,
+    newer_better: Option<&(String, String, f64, RunKind)>,
+    focus: Focus,
+    copied_tal: &mut Option<(String, String)>,
+    open_newer: &mut Option<(String, RunKind)>,
+) {
     let p = ui.painter().clone();
-    let top = rank::top_action(rep);
-    if top.is_some() {
+    let gear_rep = &gear_run.report;
+    // Consider every real gain in the selected gear run (including combined gear+talent rows).
+    let gear_top = rank::best_row(gear_rep);
+    let tal_top = tal_run.and_then(|t| rank::best_talents(&t.report));
+    let gear_pct = gear_top
+        .and_then(|x| x.score)
+        .map(|s| s.pct)
+        .unwrap_or(f64::NEG_INFINITY);
+    let tal_pct = tal_top
+        .and_then(|x| x.score)
+        .map(|s| s.pct)
+        .unwrap_or(f64::NEG_INFINITY);
+    let talent_wins = tal_top.is_some() && tal_pct > gear_pct;
+    let has_action = talent_wins || gear_top.is_some();
+
+    if has_action {
         hot_card(&p, r);
     } else {
         card(&p, r);
     }
     let x = r.left() + 20.0;
-    let tiles = cols(rep);
-    let tile_w = if r.width() < 900.0 { 112.0 } else { 148.0 };
+    let active_rep = if talent_wins {
+        &tal_run.unwrap().report
+    } else {
+        gear_rep
+    };
+    let all_tiles = cols(active_rep);
+    let compact = r.width() < 900.0;
+    // On narrow viewports keep up to 3 tiles so hero copy has room; surface any hidden loss inline.
+    let tiles: Vec<Tag> = if compact && all_tiles.len() > 3 {
+        all_tiles
+            .iter()
+            .copied()
+            .filter(|t| *t != Tag::T8)
+            .collect()
+    } else {
+        all_tiles.clone()
+    };
+    let tile_w = if compact {
+        124.0
+    } else if tiles.len() >= 4 && r.width() < 1200.0 {
+        128.0
+    } else {
+        146.0
+    };
     let tiles_w = tiles.len() as f32 * (tile_w + 8.0);
     let text_w = (r.width() - 40.0 - tiles_w - 16.0).max(200.0);
-    let Some(row) = top else {
+
+    if !has_action {
         text_at(
             &p,
             pos2(x, r.top() + 22.0),
             Align2::LEFT_TOP,
-            "NOTHING TO CHANGE",
+            &format!(
+                "NOTHING TO CHANGE · {} · {}",
+                gear_rep.run_id.to_uppercase(),
+                ymd(gear_run.run.modified)
+            ),
             display(12.5),
             INK2,
             text_w,
@@ -189,89 +335,317 @@ fn hero_card(ui: &mut Ui, r: Rect, rep: &Report, focus: Focus) {
             INK,
             text_w,
         );
-        let n = rep.rows.len();
-        let noise = rep.rows.iter().filter(|x| x.noise()).count();
+        let n = gear_rep.rows.len();
+        let noise = gear_rep.rows.iter().filter(|x| x.noise()).count();
         paragraph(
             &p,
             pos2(x, r.top() + 88.0),
             text_w,
             &[(
                 &format!(
-                    "{n} changes tested in run {}. {noise} are within noise; the rest lose DPS.",
-                    rep.run_id
+                    "{n} changes tested in run {} ({}). {noise} are within noise; the rest lose DPS.",
+                    gear_rep.run_id,
+                    ymd(gear_run.run.modified)
                 ),
                 bf(14.5),
                 INK2,
             )],
         );
         return;
-    };
+    }
+
     let b = badge(&p, pos2(x, r.top() + 18.0), "#1 ACTION");
-    let (eyebrow, title) = action_words(row);
-    p.galley(
-        pos2(b.right() + 12.0, b.center().y - 8.0),
-        {
-            let mut j = job(&eyebrow, display(12.5), ORANGE, 1.4);
-            j.wrap.max_width = text_w - b.width() - 12.0;
+    let hero_row: &Row;
+    let eyebrow_font = display(if compact { 11.5 } else { 12.5 });
+    let eyebrow_spacing = if compact { 0.5 } else { 1.1 };
+    if talent_wins {
+        let tr = tal_run.unwrap();
+        let row = tal_top.unwrap();
+        hero_row = row;
+        let eyebrow = if compact {
+            format!(
+                "TALENTS · {} · {}",
+                tr.run.id.to_uppercase(),
+                ymd(tr.run.modified)
+            )
+        } else {
+            format!(
+                "TALENT SWAP · {} · {}",
+                tr.run.id.to_uppercase(),
+                ymd(tr.run.modified)
+            )
+        };
+        let ey_g = {
+            let mut j = job(&eyebrow, eyebrow_font, ORANGE, eyebrow_spacing);
+            j.wrap.max_width = (text_w - b.width() - 10.0).max(60.0);
             j.wrap.break_anywhere = true;
             j.wrap.overflow_character = Some('…');
             p.layout_job(j)
-        },
-        ORANGE,
-    );
-    text_at(
-        &p,
-        pos2(x, r.top() + 50.0),
-        Align2::LEFT_TOP,
-        &title,
-        display(if r.width() < 900.0 { 23.0 } else { 27.0 }),
-        INK,
-        text_w,
-    );
-    // Detail sentence: slot and what it replaces, then the best farm source.
-    let mut parts: Vec<(String, egui::FontId, egui::Color32)> = Vec::new();
-    let mut first = String::new();
-    if let Some(s) = &row.slot {
-        first.push_str(&slot_label(s));
-        if let Some(rep_name) = &row.replaces
-            && rep_name != &row.title
-        {
-            first.push_str(&format!(", replacing {rep_name}"));
+        };
+        p.galley(
+            pos2(b.right() + 10.0, b.center().y - ey_g.size().y / 2.0),
+            ey_g,
+            ORANGE,
+        );
+        let title = format!("Switch to {}", row.title);
+        let copy_reserve = if row.talents.is_some() { 108.0 } else { 0.0 };
+        let title_r = text_at(
+            &p,
+            pos2(x, r.top() + 50.0),
+            Align2::LEFT_TOP,
+            &title,
+            display(if compact { 21.5 } else { 26.0 }),
+            INK,
+            (text_w - copy_reserve).max(140.0),
+        );
+        if let Some(ts) = &row.talents {
+            let bx = (title_r.right() + 12.0).min(x + text_w - 96.0);
+            let br = Rect::from_min_size(pos2(bx, title_r.center().y - 13.0), vec2(96.0, 26.0));
+            let resp = ui
+                .interact(
+                    br,
+                    ui.scope_id().with("hero-copy-tal"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Copy recommended talent import string");
+            p.rect_filled(br, 4.0, if resp.hovered() { ORANGE_HI } else { ORANGE });
+            if resp.has_focus() {
+                focus_ring(&p, br, 4.0);
+            }
+            p.text(
+                br.center(),
+                Align2::CENTER_CENTER,
+                "COPY BUILD",
+                monob(11.5),
+                BG,
+            );
+            if resp.clicked() {
+                *copied_tal = Some((row.title.clone(), ts.clone()));
+            }
         }
-        first.push_str(". ");
-    } else if !row.subtitle.is_empty() {
-        first.push_str(&format!("{}. ", row.subtitle));
+        // Detail line: clearly separate the talent sim from the gear run (never add gains).
+        let mut parts: Vec<(String, egui::FontId, egui::Color32)> = Vec::new();
+        if let Some(gr) = gear_top {
+            let (_, gtitle) = action_words(gr);
+            let gpct = gr.score.map(|s| gain_text(s.pct)).unwrap_or_default();
+            parts.push((
+                format!(
+                    "Gear run ({} · {}): ",
+                    gear_run.run.id,
+                    ymd(gear_run.run.modified)
+                ),
+                bf(13.5),
+                INK2,
+            ));
+            parts.push((gtitle, semi(13.5), INK));
+            if !gpct.is_empty() {
+                parts.push((format!(" ({gpct})."), monob(13.0), WIN));
+            }
+        } else {
+            parts.push((
+                format!(
+                    "Free in-game loadout switch from {} ({}).",
+                    tr.run.id,
+                    ymd(tr.run.modified)
+                ),
+                bf(13.5),
+                INK2,
+            ));
+        }
+        let refs: Vec<(&str, egui::FontId, egui::Color32)> = parts
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.clone(), *c))
+            .collect();
+        let dh = paragraph(&p, pos2(x, r.top() + 88.0), text_w, &refs);
+        if let Some((nid, ndate, npct, nkind)) = newer_better {
+            let prefix = if ndate == &ymd(gear_run.run.modified) {
+                "Other run"
+            } else {
+                "Newer run"
+            };
+            let link_txt = format!(
+                "{prefix} {nid} ({ndate}) tested {} — Open →",
+                gain_text(*npct)
+            );
+            let ly = (r.top() + 92.0 + dh).min(r.bottom() - 22.0);
+            let lr = text_at(&p, pos2(x, ly), Align2::LEFT_TOP, &link_txt, semi(12.5), INFO, text_w);
+            let lresp = ui
+                .interact(
+                    lr.expand2(vec2(2.0, 2.0)),
+                    ui.scope_id().with("hero-open-newer"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Switch to this newer run (separate baseline, not summed)");
+            if lresp.has_focus() {
+                focus_ring(&p, lr, 2.0);
+            }
+            if lresp.clicked() {
+                *open_newer = Some((nid.clone(), *nkind));
+            }
+        }
+    } else {
+        let row = gear_top.unwrap();
+        hero_row = row;
+        let (eyebrow_base, title) = action_words(row);
+        let eyebrow = format!(
+            "{eyebrow_base} · {} · {}",
+            gear_run.run.id.to_uppercase(),
+            ymd(gear_run.run.modified)
+        );
+        let ey_g = {
+            let mut j = job(&eyebrow, eyebrow_font, ORANGE, eyebrow_spacing);
+            j.wrap.max_width = (text_w - b.width() - 10.0).max(60.0);
+            j.wrap.break_anywhere = true;
+            j.wrap.overflow_character = Some('…');
+            p.layout_job(j)
+        };
+        p.galley(
+            pos2(b.right() + 10.0, b.center().y - ey_g.size().y / 2.0),
+            ey_g,
+            ORANGE,
+        );
+        let copy_reserve = if row.talents.is_some() { 108.0 } else { 0.0 };
+        let title_r = text_at(
+            &p,
+            pos2(x, r.top() + 50.0),
+            Align2::LEFT_TOP,
+            &title,
+            display(if compact { 21.5 } else { 26.0 }),
+            INK,
+            (text_w - copy_reserve).max(140.0),
+        );
+        if let Some(ts) = &row.talents {
+            let bx = (title_r.right() + 12.0).min(x + text_w - 96.0);
+            let br = Rect::from_min_size(pos2(bx, title_r.center().y - 13.0), vec2(96.0, 26.0));
+            let resp = ui
+                .interact(
+                    br,
+                    ui.scope_id().with("hero-copy-tal"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Copy talent import string from this row");
+            p.rect_filled(br, 4.0, if resp.hovered() { ORANGE_HI } else { ORANGE });
+            if resp.has_focus() {
+                focus_ring(&p, br, 4.0);
+            }
+            p.text(
+                br.center(),
+                Align2::CENTER_CENTER,
+                "COPY BUILD",
+                monob(11.5),
+                BG,
+            );
+            if resp.clicked() {
+                *copied_tal = Some((row.title.clone(), ts.clone()));
+            }
+        }
+        // Detail sentence: slot and what it replaces, then next farm or hidden-stage loss note.
+        let mut parts: Vec<(String, egui::FontId, egui::Color32)> = Vec::new();
+        let mut first = String::new();
+        if let Some(s) = &row.slot {
+            first.push_str(&slot_label(s));
+            if let Some(rep_name) = &row.replaces
+                && rep_name != &row.title
+            {
+                first.push_str(&format!(", replacing {rep_name}"));
+            }
+            first.push_str(". ");
+        } else if !row.subtitle.is_empty() {
+            first.push_str(&format!("{}. ", row.subtitle));
+        }
+        parts.push((first, bf(14.0), INK2));
+        // Surface any real loss on a simmed stage not shown in the compact tile set (e.g., 8T).
+        let hidden_losses: Vec<String> = row
+            .deltas
+            .iter()
+            .filter(|(t, d)| !tiles.contains(t) && !d.noise() && d.pct < 0.0)
+            .map(|(t, d)| format!("{} {}", t.short(), gain_text(d.pct)))
+            .collect();
+        if !hidden_losses.is_empty() {
+            parts.push((
+                format!("Loss on {}. ", hidden_losses.join(", ")),
+                semi(13.5),
+                LOSS,
+            ));
+        } else if let (Some(tr), Some(trow)) = (tal_run, tal_top)
+            && let Some(ts) = trow.score
+        {
+            parts.push((
+                format!(
+                    "Separate talent run ({} · {}): ",
+                    tr.run.id,
+                    ymd(tr.run.modified)
+                ),
+                bf(13.5),
+                INK2,
+            ));
+            parts.push((format!("Switch to {}", trow.title), semi(13.5), INK));
+            parts.push((format!(" ({}).", gain_text(ts.pct)), monob(13.0), WIN));
+        } else {
+            let farms = rank::farm_sources(gear_rep);
+            let next = farms.iter().find(|f| {
+                f.upgrades > 0
+                    && Some(&f.name) != row.info.as_ref().and_then(|i| i.instance.as_ref())
+            });
+            if let Some(f) = next {
+                parts.push(("Then farm ".into(), bf(14.0), INK2));
+                parts.push((f.name.clone(), semi(14.0), INK));
+                parts.push((
+                    format!(
+                        ": {} upgrade{}, best {}.",
+                        f.upgrades,
+                        if f.upgrades == 1 { "" } else { "s" },
+                        gain_text(f.best)
+                    ),
+                    bf(14.0),
+                    INK2,
+                ));
+            }
+        }
+        let refs: Vec<(&str, egui::FontId, egui::Color32)> = parts
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.clone(), *c))
+            .collect();
+        let dh = paragraph(&p, pos2(x, r.top() + 88.0), text_w, &refs);
+        if let Some((nid, ndate, npct, nkind)) = newer_better {
+            let prefix = if ndate == &ymd(gear_run.run.modified) {
+                "Other run"
+            } else {
+                "Newer run"
+            };
+            let link_txt = format!(
+                "{prefix} {nid} ({ndate}) tested {} — Open →",
+                gain_text(*npct)
+            );
+            let ly = (r.top() + 92.0 + dh).min(r.bottom() - 22.0);
+            let lr = text_at(&p, pos2(x, ly), Align2::LEFT_TOP, &link_txt, semi(12.5), INFO, text_w);
+            let lresp = ui
+                .interact(
+                    lr.expand2(vec2(2.0, 2.0)),
+                    ui.scope_id().with("hero-open-newer"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Switch to this newer run (separate baseline, not summed)");
+            if lresp.has_focus() {
+                focus_ring(&p, lr, 2.0);
+            }
+            if lresp.clicked() {
+                *open_newer = Some((nid.clone(), *nkind));
+            }
+        }
     }
-    parts.push((first, bf(14.5), INK2));
-    let farms = rank::farm_sources(rep);
-    let next = farms.iter().find(|f| {
-        f.upgrades > 0 && Some(&f.name) != row.info.as_ref().and_then(|i| i.instance.as_ref())
-    });
-    if let Some(f) = next {
-        parts.push(("Then farm ".into(), bf(14.5), INK2));
-        parts.push((f.name.clone(), semi(14.5), INK));
-        parts.push((
-            format!(
-                ": {} upgrade{}, best {}.",
-                f.upgrades,
-                if f.upgrades == 1 { "" } else { "s" },
-                gain_text(f.best)
-            ),
-            bf(14.5),
-            INK2,
-        ));
-    }
-    let refs: Vec<(&str, egui::FontId, egui::Color32)> = parts
-        .iter()
-        .map(|(a, b, c)| (a.as_str(), b.clone(), *c))
-        .collect();
-    paragraph(&p, pos2(x, r.top() + 92.0), text_w, &refs);
-    // Fight-style tiles.
-    let ftag = focus_tag(rep, focus);
+
+    // Fight-style tiles (responsive label sizing so label and ±err never collide at 1180x720).
+    let ftag = focus_tag(active_rep, focus);
     let mut tx = r.right() - 20.0 - tiles_w + 8.0;
-    let axis = Axis::fit(row.deltas.values().map(|d| (d.pct, d.err)));
+    let axis = Axis::fit(hero_row.deltas.values().map(|d| (d.pct, d.err)));
+    let tight_tile = tile_w < 134.0;
     for t in tiles {
-        let tr = Rect::from_min_size(pos2(tx, r.top() + 30.0), vec2(tile_w, 80.0));
+        let tr = Rect::from_min_size(pos2(tx, r.top() + 30.0), vec2(tile_w, 82.0));
         let hot = Some(t) == ftag && focus != Focus::Both;
         p.rect_filled(tr, 4.0, WELL);
         p.rect_stroke(
@@ -280,33 +654,49 @@ fn hero_card(ui: &mut Ui, r: Rect, rep: &Report, focus: Focus) {
             Stroke::new(1.0, if hot { ORANGE } else { BORDER }),
             StrokeKind::Inside,
         );
-        p.galley(
-            pos2(tr.left() + 10.0, tr.top() + 9.0),
-            p.layout_job(job(&t.long().to_uppercase(), semi(10.5), INK2, 1.2)),
-            INK2,
-        );
-        if let Some(d) = row.deltas.get(&t) {
+        let err_r = hero_row.deltas.get(&t).map(|d| {
             text_at(
                 &p,
-                pos2(tr.right() - 10.0, tr.top() + 15.0),
+                pos2(tr.right() - 9.0, tr.top() + 15.0),
                 Align2::RIGHT_CENTER,
                 &format!("±{:.2}", d.err),
-                mono(10.5),
+                mono(if tight_tile { 10.0 } else { 10.5 }),
                 MUTED,
-                60.0,
-            );
+                52.0,
+            )
+        });
+        let lbl_max_w = err_r
+            .map(|er| (er.left() - (tr.left() + 9.0) - 6.0).max(36.0))
+            .unwrap_or(tile_w - 18.0);
+        let mut lbl_job = job(
+            &t.long().to_uppercase(),
+            semi(if tight_tile { 10.0 } else { 10.5 }),
+            INK2,
+            if tight_tile { 0.5 } else { 1.1 },
+        );
+        lbl_job.wrap.max_width = lbl_max_w;
+        lbl_job.wrap.break_anywhere = true;
+        lbl_job.wrap.overflow_character = Some('…');
+        let lbl_g = p.layout_job(lbl_job);
+        p.galley(
+            pos2(tr.left() + 9.0, tr.top() + 15.0 - lbl_g.size().y / 2.0),
+            lbl_g,
+            INK2,
+        );
+
+        if let Some(d) = hero_row.deltas.get(&t) {
             text_at(
                 &p,
-                pos2(tr.left() + 10.0, tr.top() + 40.0),
+                pos2(tr.left() + 9.0, tr.top() + 41.0),
                 Align2::LEFT_CENTER,
                 &gain_text(d.pct),
-                monob(21.0),
+                monob(if tight_tile { 19.5 } else { 21.0 }),
                 gain_color(d.pct, d.noise()),
-                tile_w - 20.0,
+                tile_w - 18.0,
             );
             let wr = Rect::from_min_size(
-                pos2(tr.left() + 10.0, tr.top() + 58.0),
-                vec2(tile_w - 20.0, 16.0),
+                pos2(tr.left() + 9.0, tr.top() + 60.0),
+                vec2(tile_w - 18.0, 16.0),
             );
             let c = if hot {
                 ORANGE
@@ -317,20 +707,20 @@ fn hero_card(ui: &mut Ui, r: Rect, rep: &Report, focus: Focus) {
         } else {
             text_at(
                 &p,
-                pos2(tr.left() + 10.0, tr.top() + 40.0),
+                pos2(tr.left() + 9.0, tr.top() + 41.0),
                 Align2::LEFT_CENTER,
                 "not simmed",
                 bf(13.0),
                 MUTED,
-                tile_w,
+                tile_w - 18.0,
             );
         }
         tx += tile_w + 8.0;
     }
 }
 
-/// Ranked table with a value column per fight style. `whiskers_all` draws a whisker per
-/// style (Upgrades page); otherwise one whisker for the focus style.
+/// Ranked table with a value column per fight style. `whiskers_all` draws a shared-scale whisker
+/// per style on wide Upgrades viewports (>= 1320px); otherwise one whisker matching the active focus.
 #[allow(clippy::too_many_arguments)]
 fn gains_table(
     ui: &mut Ui,
@@ -352,56 +742,65 @@ fn gains_table(
         note,
         bf(13.0),
         INK2,
-        r.width() * 0.5,
+        r.width() * 0.55,
     );
     hline(&p, r.left(), r.right(), r.top() + HEAD_H);
     let tags = cols(rep);
     let ftag = focus_tag(rep, focus);
-    let narrow = r.width() < 900.0;
-    // Below about 700 px the whisker column gives way to the item names.
-    let wh_tags: Vec<Tag> = if whiskers_all && !narrow {
-        tags.clone()
-    } else if r.width() < 700.0 {
-        Vec::new()
+    // Only expand to per-style whiskers when there is generous horizontal room (wide Upgrades).
+    let multi_wh = whiskers_all && r.width() >= 1320.0;
+    let show_single_wh = !multi_wh && r.width() >= 700.0;
+    let right_edge = r.right() - 22.0;
+    let pill_w = 96.0;
+    let val_w = if r.width() < 640.0 { 56.0 } else { 62.0 };
+    let wh_w = if multi_wh {
+        136.0
     } else {
-        ftag.into_iter().collect()
+        (r.width() * 0.16).clamp(112.0, 200.0)
     };
-    // Column layout from the right: pill, then per style value (+ whisker).
-    let pill_w = 104.0;
-    let val_w = 68.0;
-    let wh_w = if whiskers_all && !narrow {
-        150.0
-    } else {
-        140.0
-    };
-    let mut colx: Vec<(Tag, f32, Option<Rect>)> = Vec::new();
+
     let item_x = r.left() + 16.0;
-    let mut x = r.right() - 16.0 - pill_w - 8.0;
-    // Lay out whiskers and values right-to-left, then flip.
+    let mut x = right_edge - pill_w - 10.0;
+    let single_wh_rect: Option<(f32, f32)> = if show_single_wh {
+        let wl = x - wh_w;
+        x = wl - 28.0;
+        Some((wl, wl + wh_w))
+    } else {
+        None
+    };
+
+    // Lay out value columns (+ per-style whiskers when in wide multi-whisker mode) right-to-left.
     let mut specs = Vec::new();
     for t in tags.iter().rev() {
-        let has_wh = wh_tags.contains(t);
-        let wl = if has_wh { x - wh_w } else { x };
-        let vr = if has_wh { wl - 26.0 } else { wl };
-        specs.push((*t, vr, has_wh.then_some((wl, x))));
+        let wl = if multi_wh { x - wh_w } else { x };
+        let vr = if multi_wh { wl - 20.0 } else { wl };
+        specs.push((*t, vr, multi_wh.then_some((wl, x))));
         x = vr - val_w;
     }
     let item_w = (x - item_x - 8.0).max(120.0);
     let y_head = r.top() + HEAD_H + COLS_H / 2.0;
-    let axis_for = |t: Tag| {
+
+    // One shared axis across all styles in multi-whisker mode so equal distances mean equal gains;
+    // in single-whisker mode, fit the exact focus delta (which plots row.score in Focus::Both).
+    let shared_axis = if multi_wh {
+        Axis::fit(rows.iter().flat_map(|&i| {
+            tags.iter()
+                .filter_map(move |t| rep.rows[i].deltas.get(t).map(|d| (d.pct, d.err)))
+        }))
+    } else {
         Axis::fit(
             rows.iter()
-                .filter_map(|&i| rep.rows[i].deltas.get(&t).map(|d| (d.pct, d.err))),
+                .filter_map(|&i| focus_delta(&rep.rows[i], rep, focus).map(|d| (d.pct, d.err))),
         )
     };
-    let axes: std::collections::HashMap<Tag, Axis> =
-        tags.iter().map(|t| (*t, axis_for(*t))).collect();
+
+    let mut colx: Vec<(Tag, f32, Option<Rect>)> = Vec::new();
     caption(&p, pos2(item_x, y_head), Align2::LEFT_CENTER, "ITEM");
     for (t, vr, wh) in &specs {
         caption(&p, pos2(*vr, y_head), Align2::RIGHT_CENTER, t.short());
         if let Some((a, b)) = wh {
             let wr = Rect::from_min_max(pos2(*a, y_head - 8.0), pos2(*b, y_head + 8.0));
-            whisker_ticks(&p, wr, axes[t], y_head);
+            whisker_ticks(&p, wr, shared_axis, y_head);
         }
         colx.push((
             *t,
@@ -409,21 +808,26 @@ fn gains_table(
             wh.map(|(a, b)| Rect::from_min_max(pos2(a, 0.0), pos2(b, 0.0))),
         ));
     }
+    if let Some((a, b)) = single_wh_rect {
+        let wr = Rect::from_min_max(pos2(a, y_head - 8.0), pos2(b, y_head + 8.0));
+        whisker_ticks(&p, wr, shared_axis, y_head);
+    }
     hline(&p, r.left(), r.right(), r.top() + HEAD_H + COLS_H);
     let list = Rect::from_min_max(
         pos2(r.left() + 1.0, r.top() + HEAD_H + COLS_H + 1.0),
         pos2(r.right() - 1.0, r.bottom() - 1.0),
     );
-    let top_name = rank::top_action(rep).map(|x| x.name.clone());
+    let top_name = rank::best_row(rep).map(|x| x.name.clone());
     at(ui, list, |ui| {
         egui::ScrollArea::vertical()
             .id_salt(("gains", title))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
+                let row_w = ui.available_width().max(200.0);
                 if rows.is_empty() {
                     let (rr, _) =
-                        ui.allocate_exact_size(vec2(list.width(), ROW_H), egui::Sense::hover());
+                        ui.allocate_exact_size(vec2(row_w, ROW_H), egui::Sense::hover());
                     text_at(
                         ui.painter(),
                         pos2(item_x, rr.center().y),
@@ -431,13 +835,13 @@ fn gains_table(
                         "No items match the filters.",
                         bf(14.0),
                         INK2,
-                        list.width(),
+                        row_w,
                     );
                 }
                 for &i in rows {
                     let row = &rep.rows[i];
                     let (rr, _) =
-                        ui.allocate_exact_size(vec2(list.width(), ROW_H), egui::Sense::hover());
+                        ui.allocate_exact_size(vec2(row_w, ROW_H), egui::Sense::hover());
                     if !ui.is_rect_visible(rr) {
                         continue;
                     }
@@ -490,13 +894,12 @@ fn gains_table(
                                     pos2(w.left(), cy - 8.0),
                                     pos2(w.right(), cy + 8.0),
                                 );
-                                let ax = axes[t];
-                                let c = if is_top && Some(*t) == ftag {
+                                let c = if is_top && Some(*t) == ftag && focus != Focus::Both {
                                     ORANGE
                                 } else {
                                     gain_color(d.pct, dn)
                                 };
-                                whisker(&p, wr, ax, d.pct, d.err, c, dn);
+                                whisker(&p, wr, shared_axis, d.pct, d.err, c, dn);
                             }
                         } else {
                             text_at(
@@ -510,11 +913,23 @@ fn gains_table(
                             );
                         }
                     }
+                    if let Some((a, b)) = single_wh_rect
+                        && let Some(d) = focus_delta(row, rep, focus)
+                    {
+                        let dn = d.noise();
+                        let wr = Rect::from_min_max(pos2(a, cy - 8.0), pos2(b, cy + 8.0));
+                        let c = if is_top {
+                            ORANGE
+                        } else {
+                            gain_color(d.pct, dn)
+                        };
+                        whisker(&p, wr, shared_axis, d.pct, d.err, c, dn);
+                    }
                     let (txt, col, dashed) = row_tag(row);
                     pill(
                         &p,
-                        pos2(rr.right() - 16.0 - pill_w, cy),
-                        Align2::LEFT_CENTER,
+                        pos2(right_edge, cy),
+                        Align2::RIGHT_CENTER,
                         txt,
                         col,
                         dashed,
@@ -563,8 +978,9 @@ fn row_tooltip(ui: &mut Ui, row: &Row) {
     }
 }
 
-/// Farm Next list on the overview. Returns the source clicked.
-fn farm_next(ui: &mut Ui, r: Rect, rep: &Report) -> Option<String> {
+/// Farm Next list on the overview. Returns `Some(Some(source_name))` when a source is clicked,
+/// or `Some(None)` when the "+N more on Farm Targets" footer is clicked.
+fn farm_next(ui: &mut Ui, r: Rect, rep: &Report) -> Option<Option<String>> {
     let p = ui.painter().clone();
     card(&p, r);
     heading(
@@ -586,7 +1002,7 @@ fn farm_next(ui: &mut Ui, r: Rect, rep: &Report) -> Option<String> {
     let farms = rank::farm_sources(rep);
     let mut y = r.top() + HEAD_H;
     let max_best = farms.iter().map(|f| f.best).fold(0.01, f64::max);
-    let mut clicked = None;
+    let mut clicked: Option<Option<String>> = None;
     if farms.is_empty() {
         paragraph(
             &p,
@@ -600,23 +1016,34 @@ fn farm_next(ui: &mut Ui, r: Rect, rep: &Report) -> Option<String> {
         );
         return None;
     }
+    let footer_h = 34.0;
     for (n, f) in farms.iter().enumerate() {
         let h = 70.0;
-        if y + h > r.bottom() - 4.0 {
+        let has_more_after = n + 1 < farms.len();
+        let reserve = if has_more_after { footer_h } else { 4.0 };
+        if y + h + reserve > r.bottom() {
             let more = farms.len() - n;
+            let fr = Rect::from_min_max(
+                pos2(r.left() + 1.0, y),
+                pos2(r.right() - 1.0, (y + footer_h).min(r.bottom() - 1.0)),
+            );
+            let fresp = row_click(ui, fr, "farm-more").on_hover_cursor(egui::CursorIcon::PointingHand);
             text_at(
                 &p,
-                pos2(r.left() + 16.0, y + 16.0),
+                pos2(r.left() + 16.0, fr.center().y),
                 Align2::LEFT_CENTER,
-                &format!("+{more} more on Farm Targets"),
-                bf(13.0),
-                INK2,
-                r.width(),
+                &format!("+{more} more on Farm Targets →"),
+                semi(13.0),
+                if fresp.hovered() { ORANGE_HI } else { INK2 },
+                r.width() - 32.0,
             );
+            if fresp.clicked() {
+                clicked = Some(None);
+            }
             break;
         }
         let rr = Rect::from_min_size(pos2(r.left() + 1.0, y), vec2(r.width() - 2.0, h));
-        let resp = row_hover(ui, rr, ("farm", n)).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let resp = row_click(ui, rr, ("farm", n)).on_hover_cursor(egui::CursorIcon::PointingHand);
         let dim = f.upgrades == 0;
         let x = r.left() + 16.0;
         text_at(
@@ -653,14 +1080,27 @@ fn farm_next(ui: &mut Ui, r: Rect, rep: &Report) -> Option<String> {
             if dim { MUTED } else { INK },
             gr.left() - nx - 8.0,
         );
+        let compact_farm = r.width() < 292.0;
         let kind = match f.kind {
-            SourceKind::Dungeon => "M+ dungeon",
+            SourceKind::Dungeon => {
+                if compact_farm {
+                    "M+"
+                } else {
+                    "M+ dungeon"
+                }
+            }
             SourceKind::Raid => "Raid",
             SourceKind::Delves => "Delves",
             k => k.label(),
         };
         let sub = if dim {
             format!("{kind} · 0 upgrades · {} within noise", f.noise)
+        } else if compact_farm {
+            format!(
+                "{kind} · {} upg · sum {}",
+                f.upgrades,
+                gain_text(f.sum)
+            )
         } else {
             format!(
                 "{kind} · {} upgrade{} · sum {}",
@@ -686,7 +1126,7 @@ fn farm_next(ui: &mut Ui, r: Rect, rep: &Report) -> Option<String> {
         }
         hline(&p, rr.left(), rr.right(), rr.bottom());
         if resp.clicked() {
-            clicked = Some(f.name.clone());
+            clicked = Some(Some(f.name.clone()));
         }
         y += h;
     }
@@ -735,17 +1175,6 @@ pub fn upgrades(app: &mut App, ui: &mut Ui, body: Rect) {
         }
     }
     let y = body.top() + 4.0;
-    let mut x = body.left();
-    let l = text_at(
-        &p,
-        pos2(x, y + 14.0),
-        Align2::LEFT_CENTER,
-        "SLOT",
-        semi(12.0),
-        INK2,
-        60.0,
-    );
-    x = l.right() + 10.0;
     let mut slot_items: Vec<String> = vec!["All".into()];
     slot_items.extend(groups.iter().map(|s| slot_label(s)));
     let slot_on = app
@@ -754,31 +1183,89 @@ pub fn upgrades(app: &mut App, ui: &mut Ui, body: Rect) {
         .and_then(|s| groups.iter().position(|g| g == s).map(|i| i + 1))
         .unwrap_or(0);
     let refs: Vec<&str> = slot_items.iter().map(|s| s.as_str()).collect();
-    let max_slot_w = segmented_width(&p, &refs).min(body.width() * 0.6);
-    let sr = Rect::from_min_size(pos2(x, y), vec2(max_slot_w, 28.0));
-    if let Some(i) = segmented(ui, sr, &refs, slot_on, "slots") {
-        app.slot_filter = (i > 0).then(|| groups[i - 1].clone());
-    }
-    x = sr.right() + 20.0;
-    let l = text_at(
-        &p,
-        pos2(x, y + 14.0),
-        Align2::LEFT_CENTER,
-        "SOURCE",
-        semi(12.0),
-        INK2,
-        70.0,
-    );
-    x = l.right() + 10.0;
+    let slot_lbl_w = p.layout_no_wrap("SLOT".into(), semi(12.0), INK2).size().x;
+    let src_lbl_w = p.layout_no_wrap("SOURCE".into(), semi(12.0), INK2).size().x;
+    let slot_nat_w = segmented_width(&p, &refs);
+    let src_nat_w = segmented_width(&p, &SOURCES);
+    let single_row_w = slot_lbl_w + 10.0 + slot_nat_w + 20.0 + src_lbl_w + 10.0 + src_nat_w;
+    let stacked = single_row_w > body.width();
+
     let src_on = app
         .source_filter
         .and_then(|s| SOURCES.iter().position(|x| *x == s))
         .unwrap_or(0);
-    let srw = segmented_width(&p, &SOURCES).min(body.right() - x);
-    let srr = Rect::from_min_size(pos2(x, y), vec2(srw, 28.0));
-    if let Some(i) = segmented(ui, srr, &SOURCES, src_on, "sources") {
-        app.source_filter = (i > 0).then_some(SOURCES[i]);
-    }
+
+    let table_top = if !stacked {
+        let mut x = body.left();
+        let l = text_at(
+            &p,
+            pos2(x, y + 14.0),
+            Align2::LEFT_CENTER,
+            "SLOT",
+            semi(12.0),
+            INK2,
+            60.0,
+        );
+        x = l.right() + 10.0;
+        let sr = Rect::from_min_size(pos2(x, y), vec2(slot_nat_w, 28.0));
+        if let Some(i) = segmented(ui, sr, &refs, slot_on, "slots") {
+            app.slot_filter = (i > 0).then(|| groups[i - 1].clone());
+        }
+        x = sr.right() + 20.0;
+        let l = text_at(
+            &p,
+            pos2(x, y + 14.0),
+            Align2::LEFT_CENTER,
+            "SOURCE",
+            semi(12.0),
+            INK2,
+            70.0,
+        );
+        x = l.right() + 10.0;
+        let srr = Rect::from_min_size(pos2(x, y), vec2(src_nat_w.min(body.right() - x), 28.0));
+        if let Some(i) = segmented(ui, srr, &SOURCES, src_on, "sources") {
+            app.source_filter = (i > 0).then_some(SOURCES[i]);
+        }
+        body.top() + 46.0
+    } else {
+        // Two clean uncompressed rows so filter labels never collide on narrow viewports.
+        let label_col = src_lbl_w.max(slot_lbl_w) + 10.0;
+        text_at(
+            &p,
+            pos2(body.left(), y + 14.0),
+            Align2::LEFT_CENTER,
+            "SLOT",
+            semi(12.0),
+            INK2,
+            60.0,
+        );
+        let max_row_w = (body.width() - label_col).max(200.0);
+        let sr = Rect::from_min_size(
+            pos2(body.left() + label_col, y),
+            vec2(slot_nat_w.min(max_row_w), 28.0),
+        );
+        if let Some(i) = segmented(ui, sr, &refs, slot_on, "slots") {
+            app.slot_filter = (i > 0).then(|| groups[i - 1].clone());
+        }
+        let y2 = y + 34.0;
+        text_at(
+            &p,
+            pos2(body.left(), y2 + 14.0),
+            Align2::LEFT_CENTER,
+            "SOURCE",
+            semi(12.0),
+            INK2,
+            70.0,
+        );
+        let srr = Rect::from_min_size(
+            pos2(body.left() + label_col, y2),
+            vec2(src_nat_w.min(max_row_w), 28.0),
+        );
+        if let Some(i) = segmented(ui, srr, &SOURCES, src_on, "sources") {
+            app.source_filter = (i > 0).then_some(SOURCES[i]);
+        }
+        body.top() + 80.0
+    };
     let rows: Vec<usize> = rep
         .rows
         .iter()
@@ -798,7 +1285,7 @@ pub fn upgrades(app: &mut App, ui: &mut Ui, body: Rect) {
         "{} items · {ups} upgrades · {noise} within noise · {loss} loss",
         rows.len()
     );
-    let table = Rect::from_min_max(pos2(body.left(), body.top() + 46.0), body.right_bottom());
+    let table = Rect::from_min_max(pos2(body.left(), table_top), body.right_bottom());
     gains_table(
         ui,
         table,
@@ -846,7 +1333,6 @@ pub fn farm(app: &mut App, ui: &mut Ui, body: Rect) {
         .unwrap_or_else(|| farms[0].name.clone());
     let ids = app.target_ids();
     let tags = cols(rep);
-    let ftag = focus_tag(rep, app.focus);
     let mut toggles: Vec<u32> = Vec::new();
     let mut expand: Option<String> = None;
     egui::ScrollArea::vertical()
@@ -854,7 +1340,8 @@ pub fn farm(app: &mut App, ui: &mut Ui, body: Rect) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
-            let w = body.width();
+            // Use available_width inside the ScrollArea so the right 1px card border is never clipped.
+            let w = (ui.available_width() - 2.0).max(320.0);
             for (n, f) in farms.iter().enumerate() {
                 let is_open = f.name == open;
                 let rows: Vec<usize> = f.rows.clone();
@@ -870,14 +1357,37 @@ pub fn farm(app: &mut App, ui: &mut Ui, body: Rect) {
                 let p = ui.painter().clone();
                 let dim = f.upgrades == 0;
                 if is_open && n == 0 {
-                    hot_card(&p, r);
+                    // Keep item rows on neutral SURFACE for full red/green gain contrast,
+                    // while highlighting the #1 header strip and card frame in Blaze Orange.
+                    p.rect_filled(r, 6.0, SURFACE);
+                    p.rect_filled(
+                        Rect::from_min_size(r.min, vec2(r.width(), HEAD_H)),
+                        egui::CornerRadius {
+                            nw: 6,
+                            ne: 6,
+                            sw: 0,
+                            se: 0,
+                        },
+                        ORANGE_BG,
+                    );
+                    p.rect_stroke(r, 6.0, Stroke::new(1.5, ORANGE), StrokeKind::Inside);
                 } else {
                     card(&p, r);
                 }
-                let head = Rect::from_min_size(r.min, vec2(r.width(), if is_open { HEAD_H } else { r.height() }));
+                let head = Rect::from_min_size(
+                    r.min,
+                    vec2(r.width(), if is_open { HEAD_H } else { r.height() }),
+                );
                 let hr = ui
-                    .interact(head, ui.scope_id().with(("farm-head", n)), egui::Sense::click())
+                    .interact(
+                        head,
+                        ui.scope_id().with(("farm-head", n)),
+                        egui::Sense::click(),
+                    )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if hr.has_focus() {
+                    focus_ring(&p, head.shrink(1.5), 4.0);
+                }
                 if hr.clicked() {
                     expand = Some(f.name.clone());
                 }
@@ -885,9 +1395,20 @@ pub fn farm(app: &mut App, ui: &mut Ui, body: Rect) {
                 let title = format!("#{} · {}", n + 1, f.name.to_uppercase());
                 let tcol = if dim { MUTED } else if n == 0 { ORANGE } else { INK };
                 let tr = p.layout_job(job(&title, display(14.0), tcol, 1.4));
-                let tw = tr.size().x;
+                let tw = tr.size().x + 18.0;
                 let ty = if is_open { head.top() + 17.0 } else { head.center().y - 9.0 };
-                p.galley(pos2(x, ty), tr, tcol);
+                // Crisp vector expand/collapse chevron (never depends on Unicode font glyphs).
+                let chev_cy = ty + tr.size().y / 2.0;
+                let chev_col = if dim { MUTED } else if is_open { ORANGE } else { INK2 };
+                let cs = Stroke::new(1.6, chev_col);
+                if is_open {
+                    p.line_segment([pos2(x, chev_cy - 2.0), pos2(x + 4.0, chev_cy + 2.5)], cs);
+                    p.line_segment([pos2(x + 4.0, chev_cy + 2.5), pos2(x + 8.0, chev_cy - 2.0)], cs);
+                } else {
+                    p.line_segment([pos2(x + 2.0, chev_cy - 4.0), pos2(x + 6.5, chev_cy)], cs);
+                    p.line_segment([pos2(x + 6.5, chev_cy), pos2(x + 2.0, chev_cy + 4.0)], cs);
+                }
+                p.galley(pos2(x + 16.0, ty), tr, tcol);
                 let kind = match f.kind {
                     SourceKind::Dungeon => "M+ dungeon",
                     SourceKind::Raid => "Raid",
@@ -918,8 +1439,8 @@ pub fn farm(app: &mut App, ui: &mut Ui, body: Rect) {
                 }
                 hline(&p, r.left(), r.right(), r.top() + HEAD_H);
                 // Columns.
-                let val_w = 80.0;
-                let wh_w = 170.0;
+                let val_w = if r.width() < 900.0 { 64.0 } else { 76.0 };
+                let wh_w = if r.width() < 900.0 { 132.0 } else { 166.0 };
                 let right = r.right() - 16.0;
                 let wh_r = (right - wh_w, right);
                 let mut vx = wh_r.0 - 30.0;
@@ -933,7 +1454,10 @@ pub fn farm(app: &mut App, ui: &mut Ui, body: Rect) {
                 for (t, cx) in &cols_x {
                     caption(&p, pos2(*cx, yh), Align2::RIGHT_CENTER, t.short());
                 }
-                let axis = Axis::fit(rows.iter().filter_map(|&i| ftag.and_then(|t| rep.rows[i].deltas.get(&t)).map(|d| (d.pct, d.err))));
+                let axis = Axis::fit(
+                    rows.iter()
+                        .filter_map(|&i| focus_delta(&rep.rows[i], rep, app.focus).map(|d| (d.pct, d.err))),
+                );
                 whisker_ticks(&p, Rect::from_min_max(pos2(wh_r.0, yh - 8.0), pos2(wh_r.1, yh + 8.0)), axis, yh);
                 hline(&p, r.left(), r.right(), r.top() + HEAD_H + COLS_H);
                 let mut y = r.top() + HEAD_H + COLS_H;
@@ -963,7 +1487,7 @@ pub fn farm(app: &mut App, ui: &mut Ui, body: Rect) {
                             text_at(&p, pos2(*cx, cy), Align2::RIGHT_CENTER, &gain_text(d.pct), monob(13.5), gain_color(d.pct, d.noise() || noise), val_w);
                         }
                     }
-                    if let Some(d) = ftag.and_then(|t| row.deltas.get(&t)) {
+                    if let Some(d) = focus_delta(row, rep, app.focus) {
                         let wr = Rect::from_min_max(pos2(wh_r.0, cy - 8.0), pos2(wh_r.1, cy + 8.0));
                         whisker(&p, wr, axis, d.pct, d.err, gain_color(d.pct, d.noise()), d.noise());
                     }
@@ -1013,15 +1537,22 @@ pub fn talents(app: &mut App, ui: &mut Ui, body: Rect) {
         return;
     };
     let rep = &t.report;
-    let (verdict, detail) = crate::app::talent_verdict(Some(rep));
+    let (verdict, detail) = crate::app::talent_verdict(Some(rep), true);
+    let best_tal = rank::best_talents(rep);
     let hero = Rect::from_min_size(body.min, vec2(body.width(), 108.0));
     let p = ui.painter().clone();
-    if rank::best_talents(rep).is_some() {
+    if best_tal.is_some() {
         hot_card(&p, hero);
     } else {
         card(&p, hero);
     }
+    let mut copy: Option<(String, String)> = None;
     let x = hero.left() + 20.0;
+    let btn_reserve = if best_tal.and_then(|b| b.talents.as_ref()).is_some() {
+        148.0
+    } else {
+        0.0
+    };
     text_at(
         &p,
         pos2(x, hero.top() + 20.0),
@@ -1033,7 +1564,7 @@ pub fn talents(app: &mut App, ui: &mut Ui, body: Rect) {
         ),
         display(12.0),
         ORANGE,
-        hero.width() - 40.0,
+        hero.width() - 40.0 - btn_reserve,
     );
     text_at(
         &p,
@@ -1042,7 +1573,7 @@ pub fn talents(app: &mut App, ui: &mut Ui, body: Rect) {
         &verdict,
         display(24.0),
         INK,
-        hero.width() * 0.6,
+        hero.width() - 40.0 - btn_reserve,
     );
     text_at(
         &p,
@@ -1051,11 +1582,40 @@ pub fn talents(app: &mut App, ui: &mut Ui, body: Rect) {
         &detail,
         bf(14.0),
         INK2,
-        hero.width() - 40.0,
+        hero.width() - 40.0 - btn_reserve,
     );
+    if let Some(best) = best_tal
+        && let Some(ts) = &best.talents
+    {
+        let br = Rect::from_min_size(
+            pos2(hero.right() - 20.0 - 126.0, hero.center().y - 18.0),
+            vec2(126.0, 36.0),
+        );
+        let b = ui
+            .interact(
+                br,
+                ui.scope_id().with("copy-best-tal"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Copy recommended talent import string");
+        p.rect_filled(br, 4.0, if b.hovered() { ORANGE_HI } else { ORANGE });
+        if b.has_focus() {
+            focus_ring(&p, br, 4.0);
+        }
+        p.text(
+            br.center(),
+            Align2::CENTER_CENTER,
+            "COPY BUILD",
+            display(13.5),
+            BG,
+        );
+        if b.clicked() {
+            copy = Some((best.title.clone(), ts.clone()));
+        }
+    }
     let table = Rect::from_min_max(pos2(body.left(), hero.bottom() + 16.0), body.right_bottom());
     let rows: Vec<usize> = (0..rep.rows.len()).collect();
-    let mut copy: Option<(String, String)> = None;
     talent_table(ui, table, rep, app.focus, &rows, &mut copy);
     if let Some((name, s)) = copy {
         ui.ctx().copy_text(s);
@@ -1090,19 +1650,21 @@ fn talent_table(
     );
     hline(&p, r.left(), r.right(), r.top() + HEAD_H);
     let tags = cols(rep);
-    let ftag = focus_tag(rep, focus);
-    let right = r.right() - 16.0;
+    let right = r.right() - 22.0;
     let btn_w = 70.0;
-    let pill_w = 116.0;
+    let pill_w = 104.0;
+    let narrow = r.width() < 900.0;
+    let wh_w = if narrow { 132.0 } else { 180.0 };
+    let val_w = if narrow { 62.0 } else { 78.0 };
     let wh = (
-        right - btn_w - pill_w - 16.0 - 180.0,
-        right - btn_w - pill_w - 16.0,
+        right - btn_w - pill_w - 14.0 - wh_w,
+        right - btn_w - pill_w - 14.0,
     );
     let mut cols_x = Vec::new();
-    let mut vx = wh.0 - 30.0;
+    let mut vx = wh.0 - 22.0;
     for t in tags.iter().rev() {
         cols_x.push((*t, vx));
-        vx -= 80.0;
+        vx -= val_w;
     }
     let x = r.left() + 16.0;
     let yh = r.top() + HEAD_H + COLS_H / 2.0;
@@ -1110,10 +1672,10 @@ fn talent_table(
     for (t, cx) in &cols_x {
         caption(&p, pos2(*cx, yh), Align2::RIGHT_CENTER, t.short());
     }
-    let axis = Axis::fit(rows.iter().filter_map(|&i| {
-        ftag.and_then(|t| rep.rows[i].deltas.get(&t))
-            .map(|d| (d.pct, d.err))
-    }));
+    let axis = Axis::fit(
+        rows.iter()
+            .filter_map(|&i| focus_delta(&rep.rows[i], rep, focus).map(|d| (d.pct, d.err))),
+    );
     whisker_ticks(
         &p,
         Rect::from_min_max(pos2(wh.0, yh - 8.0), pos2(wh.1, yh + 8.0)),
@@ -1121,100 +1683,117 @@ fn talent_table(
         yh,
     );
     hline(&p, r.left(), r.right(), r.top() + HEAD_H + COLS_H);
-    let mut y = r.top() + HEAD_H + COLS_H;
-    let item_w = vx - x;
-    for &i in rows {
-        let row = &rep.rows[i];
-        if y + ROW_H > r.bottom() {
-            break;
-        }
-        let rr = Rect::from_min_size(pos2(r.left() + 1.0, y), vec2(r.width() - 2.0, ROW_H));
-        let resp = row_hover(ui, rr, ("tal", i));
-        let noise = row.noise();
-        let (tc, sc) = if noise { (MUTED, MUTED) } else { (INK, INK2) };
-        text_at(
-            &p,
-            pos2(x, rr.top() + 16.0),
-            Align2::LEFT_CENTER,
-            &row.title,
-            semi(14.5),
-            tc,
-            item_w,
-        );
-        let sub = row
-            .talents
-            .as_deref()
-            .map(|t| format!("{}…", &t[..t.len().min(28)]))
-            .unwrap_or_else(|| row.subtitle.clone());
-        text_at(
-            &p,
-            pos2(x, rr.top() + 34.0),
-            Align2::LEFT_CENTER,
-            &sub,
-            mono(11.5),
-            sc,
-            item_w,
-        );
-        let cy = rr.center().y;
-        for (t, cx) in &cols_x {
-            if let Some(d) = row.deltas.get(t) {
-                text_at(
-                    &p,
-                    pos2(*cx, cy),
-                    Align2::RIGHT_CENTER,
-                    &gain_text(d.pct),
-                    monob(13.5),
-                    gain_color(d.pct, d.noise() || noise),
-                    80.0,
-                );
-            }
-        }
-        if let Some(d) = ftag.and_then(|t| row.deltas.get(&t)) {
-            whisker(
-                &p,
-                Rect::from_min_max(pos2(wh.0, cy - 8.0), pos2(wh.1, cy + 8.0)),
-                axis,
-                d.pct,
-                d.err,
-                gain_color(d.pct, d.noise()),
-                d.noise(),
-            );
-        }
-        let (txt, col, dashed) = if noise {
-            ("WITHIN NOISE", MUTED, true)
-        } else if row.score.is_some_and(|s| s.pct > 0.0) {
-            ("BETTER", WIN, false)
-        } else {
-            ("WORSE", LOSS, false)
-        };
-        pill(
-            &p,
-            pos2(right - btn_w - 8.0, cy),
-            Align2::RIGHT_CENTER,
-            txt,
-            col,
-            dashed,
-        );
-        if let Some(ts) = &row.talents {
-            let br = Rect::from_min_size(pos2(right - btn_w, cy - 13.0), vec2(btn_w, 26.0));
-            let b = ui
-                .interact(
-                    br,
-                    ui.scope_id().with(("copy-tal", i)),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            p.rect_filled(br, 4.0, if b.hovered() { SURFACE2 } else { WELL });
-            p.rect_stroke(br, 4.0, Stroke::new(1.0, BORDER_HI), StrokeKind::Inside);
-            p.text(br.center(), Align2::CENTER_CENTER, "COPY", monob(11.5), INK);
-            if b.clicked() {
-                *copy = Some((row.title.clone(), ts.clone()));
-            }
-        }
-        hline(&p, rr.left(), rr.right(), rr.bottom());
-        resp.on_hover_ui(|ui| row_tooltip(ui, row));
-        y += ROW_H;
-    }
+    let item_w = (vx - x - 8.0).max(120.0);
+    let list = Rect::from_min_max(
+        pos2(r.left() + 1.0, r.top() + HEAD_H + COLS_H + 1.0),
+        pos2(r.right() - 1.0, r.bottom() - 1.0),
+    );
+    at(ui, list, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("talents")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let row_w = ui.available_width().max(200.0);
+                for &i in rows {
+                    let row = &rep.rows[i];
+                    let (rr, _) =
+                        ui.allocate_exact_size(vec2(row_w, ROW_H), egui::Sense::hover());
+                    if !ui.is_rect_visible(rr) {
+                        continue;
+                    }
+                    let resp = row_hover(ui, rr, ("tal", i));
+                    let p = ui.painter().clone();
+                    let noise = row.noise();
+                    let (tc, sc) = if noise { (MUTED, MUTED) } else { (INK, INK2) };
+                    text_at(
+                        &p,
+                        pos2(x, rr.top() + 16.0),
+                        Align2::LEFT_CENTER,
+                        &row.title,
+                        semi(14.5),
+                        tc,
+                        item_w,
+                    );
+                    let sub = row
+                        .talents
+                        .as_deref()
+                        .map(|t| format!("{}…", truncate_chars(t, 28)))
+                        .unwrap_or_else(|| row.subtitle.clone());
+                    text_at(
+                        &p,
+                        pos2(x, rr.top() + 34.0),
+                        Align2::LEFT_CENTER,
+                        &sub,
+                        mono(11.5),
+                        sc,
+                        item_w,
+                    );
+                    let cy = rr.center().y;
+                    for (t, cx) in &cols_x {
+                        if let Some(d) = row.deltas.get(t) {
+                            text_at(
+                                &p,
+                                pos2(*cx, cy),
+                                Align2::RIGHT_CENTER,
+                                &gain_text(d.pct),
+                                monob(13.5),
+                                gain_color(d.pct, d.noise() || noise),
+                                val_w,
+                            );
+                        }
+                    }
+                    if let Some(d) = focus_delta(row, rep, focus) {
+                        whisker(
+                            &p,
+                            Rect::from_min_max(pos2(wh.0, cy - 8.0), pos2(wh.1, cy + 8.0)),
+                            axis,
+                            d.pct,
+                            d.err,
+                            gain_color(d.pct, d.noise()),
+                            d.noise(),
+                        );
+                    }
+                    let (txt, col, dashed) = if noise {
+                        ("WITHIN NOISE", MUTED, true)
+                    } else if row.score.is_some_and(|s| s.pct > 0.0) {
+                        ("BETTER", WIN, false)
+                    } else {
+                        ("WORSE", LOSS, false)
+                    };
+                    pill(
+                        &p,
+                        pos2(right - btn_w - 8.0, cy),
+                        Align2::RIGHT_CENTER,
+                        txt,
+                        col,
+                        dashed,
+                    );
+                    if let Some(ts) = &row.talents {
+                        let br =
+                            Rect::from_min_size(pos2(right - btn_w, cy - 13.0), vec2(btn_w, 26.0));
+                        let b = ui
+                            .interact(
+                                br,
+                                ui.scope_id().with(("copy-tal", i)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        p.rect_filled(br, 4.0, if b.hovered() { SURFACE2 } else { WELL });
+                        p.rect_stroke(br, 4.0, Stroke::new(1.0, BORDER_HI), StrokeKind::Inside);
+                        if b.has_focus() {
+                            focus_ring(&p, br, 4.0);
+                        }
+                        p.text(br.center(), Align2::CENTER_CENTER, "COPY", monob(11.5), INK);
+                        if b.clicked() {
+                            *copy = Some((row.title.clone(), ts.clone()));
+                        }
+                    }
+                    hline(&p, rr.left(), rr.right(), rr.bottom());
+                    resp.on_hover_ui(|ui| row_tooltip(ui, row));
+                }
+            });
+    });
 }
 
 // ---------------------------------------------------------------- Runs
@@ -1231,26 +1810,31 @@ pub fn runs(app: &mut App, ui: &mut Ui, body: Rect) {
         "SIM RUNS",
         ORANGE,
     );
-    text_at(
+    let sub_r = text_at(
         &p,
         pos2(body.right() - 16.0, body.top() + 24.0),
         Align2::RIGHT_CENTER,
         &format!(
             "{} · {} runs · click a run to show it",
-            ch.dir.display(),
+            ch.key,
             ch.runs.len()
         ),
         bf(13.0),
         INK2,
-        body.width() * 0.7,
+        body.width() * 0.72,
     );
+    ui.interact(sub_r, ui.scope_id().with("runs-dir"), egui::Sense::hover())
+        .on_hover_text(ch.dir.display().to_string());
     hline(&p, body.left(), body.right(), body.top() + HEAD_H);
     let x = body.left() + 16.0;
     let yh = body.top() + HEAD_H + COLS_H / 2.0;
-    let c_kind = x + 300.0;
-    let c_stage = c_kind + 110.0;
-    let c_sets = body.right() - 260.0;
-    let c_date = body.right() - 150.0;
+    // Responsive right-anchored columns so 5 stage pills (1T..DS) never collide with SETS at 1180x720.
+    let right_col = body.right() - 22.0;
+    let c_date = right_col - 76.0;
+    let c_sets = c_date - 102.0;
+    let stage_budget = 192.0;
+    let c_stage = (c_sets - 44.0 - stage_budget).max(x + 220.0);
+    let c_kind = (c_stage - 82.0).max(x + 140.0);
     caption(&p, pos2(x, yh), Align2::LEFT_CENTER, "RUN");
     caption(&p, pos2(c_kind, yh), Align2::LEFT_CENTER, "KIND");
     caption(&p, pos2(c_stage, yh), Align2::LEFT_CENTER, "STAGES");
@@ -1268,13 +1852,14 @@ pub fn runs(app: &mut App, ui: &mut Ui, body: Rect) {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
+                let row_w = ui.available_width().max(200.0);
                 for (i, rd) in ch.runs.iter().enumerate() {
                     let (rr, _) =
-                        ui.allocate_exact_size(vec2(list.width(), 40.0), egui::Sense::hover());
+                        ui.allocate_exact_size(vec2(row_w, 40.0), egui::Sense::hover());
                     if !ui.is_rect_visible(rr) {
                         continue;
                     }
-                    let resp = row_hover(ui, rr, ("run", i))
+                    let resp = row_click(ui, rr, ("run", i))
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let p = ui.painter().clone();
                     let active =
@@ -1318,11 +1903,15 @@ pub fn runs(app: &mut App, ui: &mut Ui, body: Rect) {
                     let mut sx = c_stage;
                     for t in Tag::ALL {
                         if rd.run.stages.contains_key(&t) {
+                            let badge_lbl = match t {
+                                Tag::Slice => "DS",
+                                _ => t.short(),
+                            };
                             let pr = pill(
                                 &p,
                                 pos2(sx, cy),
                                 Align2::LEFT_CENTER,
-                                t.code().to_uppercase().as_str(),
+                                badge_lbl,
                                 INK2,
                                 false,
                             );
@@ -1347,17 +1936,23 @@ pub fn runs(app: &mut App, ui: &mut Ui, body: Rect) {
                         INK2,
                         110.0,
                     );
+                    let is_gear_active = Some(&rd.run.id) == gear_id.as_ref();
+                    let is_tal_active = Some(&rd.run.id) == tal_id.as_ref();
                     let state = if !rd.report.stage_errors.is_empty() {
                         ("ERROR", LOSS)
-                    } else if active {
+                    } else if is_gear_active && is_tal_active {
                         ("SHOWN", ORANGE)
+                    } else if is_gear_active {
+                        ("GEAR", ORANGE)
+                    } else if is_tal_active {
+                        ("TALENTS", INFO)
                     } else {
                         ("", INK2)
                     };
                     if !state.0.is_empty() {
                         pill(
                             &p,
-                            pos2(rr.right() - 16.0, cy),
+                            pos2(right_col, cy),
                             Align2::RIGHT_CENTER,
                             state.0,
                             state.1,
@@ -1387,5 +1982,23 @@ pub fn runs(app: &mut App, ui: &mut Ui, body: Rect) {
                 app.tab = Tab::Overview;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s5_truncate_chars_handles_multibyte_boundary_without_panicking() {
+        // 27 ASCII bytes + 3-byte UTF-8 star ('★' spans bytes 27..30, crossing byte 28).
+        let s = format!("{}★trailing", "A".repeat(27));
+        assert!(!s.is_char_boundary(28));
+        let out = truncate_chars(&s, 28);
+        assert_eq!(out, format!("{}★", "A".repeat(27)));
+        assert_eq!(out.chars().count(), 28);
+
+        // Short strings stay intact.
+        assert_eq!(truncate_chars("short", 28), "short");
     }
 }

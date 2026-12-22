@@ -100,6 +100,16 @@ pub fn hot_card(p: &Painter, rect: Rect) {
     p.rect_stroke(rect, 6.0, Stroke::new(1.5, ORANGE), StrokeKind::Inside);
 }
 
+/// Crisp keyboard focus ring for custom-painted interactive controls.
+pub fn focus_ring(p: &Painter, rect: Rect, rounding: f32) {
+    p.rect_stroke(
+        rect.expand(1.5),
+        rounding + 1.0,
+        Stroke::new(1.5, ORANGE_HI),
+        StrokeKind::Outside,
+    );
+}
+
 /// Bordered tag, e.g. "IN BAGS". `dashed` draws the within-noise style. Returns its rect.
 pub fn pill(p: &Painter, pos: Pos2, anchor: Align2, text: &str, fg: Color32, dashed: bool) -> Rect {
     let g = p.layout_job(job(text, monob(11.0), fg, 0.8));
@@ -155,6 +165,9 @@ pub fn tab(ui: &mut Ui, rect: Rect, text: &str, on: bool, id: &str) -> Response 
     } else if resp.hovered() {
         p.rect_filled(rect, 4.0, SURFACE);
     }
+    if resp.has_focus() {
+        focus_ring(p, rect, 4.0);
+    }
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -201,6 +214,9 @@ pub fn segmented(ui: &mut Ui, rect: Rect, items: &[&str], on: usize, id: &str) -
             );
         } else if resp.hovered() {
             p.rect_filled(r, 3.0, SURFACE);
+        }
+        if resp.has_focus() {
+            focus_ring(&p, r, 3.0);
         }
         p.text(
             r.center(),
@@ -251,6 +267,9 @@ pub fn checkbox(
     if on {
         p.rect_filled(r.shrink(3.5), 1.0, INK);
     }
+    if resp.has_focus() {
+        focus_ring(p, r, 2.0);
+    }
     resp.clicked()
 }
 
@@ -263,15 +282,18 @@ pub struct Axis {
 
 impl Axis {
     /// Covers every gain +-1 sigma and zero, with ticks at whole percents.
+    /// Soft-clamps extreme negative losses so positive upgrades keep readable whisker room.
     pub fn fit(values: impl Iterator<Item = (f64, f64)>) -> Axis {
         let (mut lo, mut hi) = (-0.5f64, 1.0f64);
         for (v, e) in values {
             lo = lo.min(v - e);
             hi = hi.max(v + e);
         }
+        let hi_c = (hi + 0.15).min(25.0);
+        let lo_floor = -(hi_c * 1.4).clamp(2.2, 5.0);
         Axis {
-            lo: (lo - 0.15).max(-12.0),
-            hi: (hi + 0.15).min(25.0),
+            lo: (lo - 0.15).max(lo_floor),
+            hi: hi_c,
         }
     }
     pub fn x(&self, r: Rect, v: f64) -> f32 {
@@ -299,7 +321,7 @@ impl Axis {
 }
 
 /// Gain whisker: a shaded noise band (+-2 sigma around zero), the zero line, a +-1 sigma bar
-/// with caps and a dot. `hollow` draws the within-noise dot.
+/// with caps and a dot. `hollow` draws the within-noise dot. Off-scale values draw an arrow cue.
 pub fn whisker(p: &Painter, r: Rect, axis: Axis, pct: f64, err: f64, color: Color32, hollow: bool) {
     let y = r.center().y;
     let x0 = axis.x(r, 0.0);
@@ -313,17 +335,39 @@ pub fn whisker(p: &Painter, r: Rect, axis: Axis, pct: f64, err: f64, color: Colo
         [pos2(x0, y - 8.0), pos2(x0, y + 8.0)],
         Stroke::new(1.0, BORDER_HI),
     );
+    if pct < axis.lo {
+        let lx = r.left() + 2.0;
+        let s = Stroke::new(1.5, color);
+        p.line_segment([pos2(lx + 4.5, y - 3.5), pos2(lx, y)], s);
+        p.line_segment([pos2(lx + 4.5, y + 3.5), pos2(lx, y)], s);
+        p.line_segment([pos2(lx + 1.0, y), pos2(lx + 9.0, y)], s);
+        return;
+    }
+    if pct > axis.hi {
+        let rx = r.right() - 2.0;
+        let s = Stroke::new(1.5, color);
+        p.line_segment([pos2(rx - 4.5, y - 3.5), pos2(rx, y)], s);
+        p.line_segment([pos2(rx - 4.5, y + 3.5), pos2(rx, y)], s);
+        p.line_segment([pos2(rx - 9.0, y), pos2(rx - 1.0, y)], s);
+        return;
+    }
     let (a, c) = (axis.x(r, pct - err), axis.x(r, pct + err));
     let s = Stroke::new(1.5, color);
-    p.line_segment([pos2(a, y), pos2(c, y)], s);
-    p.line_segment([pos2(a, y - 4.0), pos2(a, y + 4.0)], s);
-    p.line_segment([pos2(c, y - 4.0), pos2(c, y + 4.0)], s);
+    // Suppress vertical end-caps when the ±1σ span falls inside the dot diameter so tight-error
+    // sims render as crisp circles rather than square-edged artifacts.
+    if (c - a) > 10.0 {
+        p.line_segment([pos2(a, y), pos2(c, y)], s);
+        p.line_segment([pos2(a, y - 4.0), pos2(a, y + 4.0)], s);
+        p.line_segment([pos2(c, y - 4.0), pos2(c, y + 4.0)], s);
+    } else if (c - a) > 7.0 {
+        p.line_segment([pos2(a, y), pos2(c, y)], s);
+    }
     let x = axis.x(r, pct);
     if hollow {
-        p.circle_filled(pos2(x, y), 4.0, SURFACE);
-        p.circle_stroke(pos2(x, y), 4.0, Stroke::new(1.5, color));
+        p.circle_filled(pos2(x, y), 3.75, SURFACE);
+        p.circle_stroke(pos2(x, y), 3.75, Stroke::new(1.5, color));
     } else {
-        p.circle_filled(pos2(x, y), 4.0, color);
+        p.circle_filled(pos2(x, y), 3.75, color);
     }
 }
 
@@ -389,12 +433,25 @@ pub fn mark(p: &Painter, c: Pos2, r: f32) {
     p.text(c, Align2::CENTER_CENTER, "N", display(r * 0.95), INK);
 }
 
-/// Hover-sensitive full-width row.
+/// Hover-sensitive passive display row (does not steal keyboard Tab focus).
 pub fn row_hover(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Response {
-    let resp = ui.interact(rect, ui.scope_id().with(("row", id)), Sense::click());
+    let resp = ui.interact(rect, ui.scope_id().with(("row", id)), Sense::hover());
     if resp.hovered() {
         ui.painter()
             .rect_filled(rect, 0.0, SURFACE2.gamma_multiply(0.6));
+    }
+    resp
+}
+
+/// Clickable full-width row with hover highlight and keyboard focus ring.
+pub fn row_click(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Response {
+    let resp = ui.interact(rect, ui.scope_id().with(("row-click", id)), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 0.0, SURFACE2.gamma_multiply(0.6));
+    }
+    if resp.has_focus() {
+        focus_ring(ui.painter(), rect.shrink(1.5), 2.0);
     }
     resp
 }

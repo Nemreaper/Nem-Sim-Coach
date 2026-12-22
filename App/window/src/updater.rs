@@ -378,6 +378,7 @@ where
 
 /// Streams an HTTPS URL into `writer` with manual hop-by-hop redirect validation, bounded
 /// size cap, explicit overall deadline, and prompt `Arc<AtomicBool>` cancellation checks.
+#[allow(clippy::too_many_arguments)]
 pub fn fetch_updater_to_writer<W, F>(
     agent: &ureq::Agent,
     initial_url: &str,
@@ -713,10 +714,18 @@ impl UpdaterController {
     /// Polls background update check messages.
     pub fn poll(&mut self) {
         let mut finished = false;
+        let mut disconnected = false;
         let mut msgs = Vec::new();
         if let Some(job) = &self.job {
-            while let Ok(msg) = job.rx.try_recv() {
-                msgs.push(msg);
+            loop {
+                match job.rx.try_recv() {
+                    Ok(msg) => msgs.push(msg),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
         }
         for msg in msgs {
@@ -758,6 +767,20 @@ impl UpdaterController {
                 }
                 UpdaterMsg::Cancelled => {
                     finished = true;
+                    self.phase = UpdatePhase::Idle;
+                }
+            }
+        }
+        if disconnected && !finished {
+            finished = true;
+            if let UpdatePhase::Checking { manual } = self.phase {
+                if manual {
+                    self.phase = UpdatePhase::Error {
+                        message: copy::ERR_CHECK_FAILED.into(),
+                        details: Some("update check worker disconnected unexpectedly".into()),
+                    };
+                    self.drawer_open = true;
+                } else {
                     self.phase = UpdatePhase::Idle;
                 }
             }

@@ -63,56 +63,56 @@ pub fn single(spec_id: u32, items: Vec<KslItem>) -> KslList {
     m
 }
 
+/// All 40 WoW specializations and their Blizzard/SimC spec IDs.
+pub const ALL_SPECS: [(&str, u32); 40] = [
+    ("Blood Death Knight", 250),
+    ("Frost Death Knight", 251),
+    ("Unholy Death Knight", 252),
+    ("Havoc Demon Hunter", 577),
+    ("Vengeance Demon Hunter", 581),
+    ("Devourer Demon Hunter", 1480),
+    ("Balance Druid", 102),
+    ("Feral Druid", 103),
+    ("Guardian Druid", 104),
+    ("Restoration Druid", 105),
+    ("Devastation Evoker", 1467),
+    ("Preservation Evoker", 1468),
+    ("Augmentation Evoker", 1473),
+    ("Beast Mastery Hunter", 253),
+    ("Marksmanship Hunter", 254),
+    ("Survival Hunter", 255),
+    ("Arcane Mage", 62),
+    ("Fire Mage", 63),
+    ("Frost Mage", 64),
+    ("Brewmaster Monk", 268),
+    ("Mistweaver Monk", 270),
+    ("Windwalker Monk", 269),
+    ("Holy Paladin", 65),
+    ("Protection Paladin", 66),
+    ("Retribution Paladin", 70),
+    ("Discipline Priest", 256),
+    ("Holy Priest", 257),
+    ("Shadow Priest", 258),
+    ("Assassination Rogue", 259),
+    ("Outlaw Rogue", 260),
+    ("Subtlety Rogue", 261),
+    ("Elemental Shaman", 262),
+    ("Enhancement Shaman", 263),
+    ("Restoration Shaman", 264),
+    ("Affliction Warlock", 265),
+    ("Demonology Warlock", 266),
+    ("Destruction Warlock", 267),
+    ("Arms Warrior", 71),
+    ("Fury Warrior", 72),
+    ("Protection Warrior", 73),
+];
+
 /// Spec id from SimC's `specialization` text, e.g. "Subtlety Rogue".
 pub fn spec_id(spec: &str) -> Option<u32> {
-    const T: [(&str, u32); 38] = [
-        ("Blood Death Knight", 250),
-        ("Frost Death Knight", 251),
-        ("Unholy Death Knight", 252),
-        ("Havoc Demon Hunter", 577),
-        ("Vengeance Demon Hunter", 581),
-        ("Balance Druid", 102),
-        ("Feral Druid", 103),
-        ("Guardian Druid", 104),
-        ("Restoration Druid", 105),
-        ("Devastation Evoker", 1467),
-        ("Preservation Evoker", 1468),
-        ("Augmentation Evoker", 1473),
-        ("Beast Mastery Hunter", 253),
-        ("Marksmanship Hunter", 254),
-        ("Survival Hunter", 255),
-        ("Arcane Mage", 62),
-        ("Fire Mage", 63),
-        ("Frost Mage", 64),
-        ("Brewmaster Monk", 268),
-        ("Mistweaver Monk", 270),
-        ("Windwalker Monk", 269),
-        ("Holy Paladin", 65),
-        ("Protection Paladin", 66),
-        ("Retribution Paladin", 70),
-        ("Discipline Priest", 256),
-        ("Holy Priest", 257),
-        ("Shadow Priest", 258),
-        ("Assassination Rogue", 259),
-        ("Outlaw Rogue", 260),
-        ("Subtlety Rogue", 261),
-        ("Elemental Shaman", 262),
-        ("Enhancement Shaman", 263),
-        ("Restoration Shaman", 264),
-        ("Affliction Warlock", 265),
-        ("Demonology Warlock", 266),
-        ("Destruction Warlock", 267),
-        ("Arms Warrior", 71),
-        ("Fury Warrior", 72),
-    ];
-    T.iter()
+    ALL_SPECS
+        .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(spec.trim()))
         .map(|(_, id)| *id)
-        .or_else(|| {
-            spec.trim()
-                .eq_ignore_ascii_case("Protection Warrior")
-                .then_some(73)
-        })
 }
 
 #[cfg(test)]
@@ -145,5 +145,16 @@ mod tests {
     fn spec_ids() {
         assert_eq!(spec_id("Subtlety Rogue"), Some(261));
         assert_eq!(spec_id("Marksmanship Hunter"), Some(254));
+        assert_eq!(spec_id("Devourer Demon Hunter"), Some(1480));
+        assert_eq!(spec_id("devourer demon hunter"), Some(1480));
+        assert_eq!(spec_id("Protection Warrior"), Some(73));
+
+        // All 40 specs resolve cleanly and have unique IDs.
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(ALL_SPECS.len(), 40);
+        for (name, id) in ALL_SPECS {
+            assert_eq!(spec_id(name), Some(id), "missing spec id for {name}");
+            assert!(seen.insert(id), "duplicate spec id {id} for {name}");
+        }
     }
 }

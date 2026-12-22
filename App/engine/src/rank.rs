@@ -220,6 +220,22 @@ pub fn focus_tags(focus: Focus) -> &'static [Tag] {
     }
 }
 
+/// The primary fight-style stage `score()` selects for `report` under `focus`.
+pub fn ranking_tag(report: &Report, focus: Focus) -> Option<Tag> {
+    let pick = |f: Focus| {
+        focus_tags(f)
+            .iter()
+            .copied()
+            .find(|t| report.baselines.contains_key(t))
+    };
+    match focus {
+        Focus::Both => pick(Focus::MPlus)
+            .or_else(|| pick(Focus::Raid))
+            .or_else(|| report.baselines.keys().next().copied()),
+        f => pick(f).or_else(|| report.baselines.keys().next().copied()),
+    }
+}
+
 pub fn score(deltas: &BTreeMap<Tag, Delta>, focus: Focus) -> Option<Delta> {
     let pick = |f: Focus| focus_tags(f).iter().find_map(|t| deltas.get(t).copied());
     match focus {
@@ -264,6 +280,23 @@ impl Inputs {
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
         Inputs { files }
+    }
+
+    /// The definitions of the file whose stem matches `run_id`, falling back to `best_for`.
+    pub fn best_for_run(
+        &self,
+        run_id: &str,
+        names: &[&str],
+    ) -> Option<&HashMap<String, ProfilesetDef>> {
+        if !run_id.is_empty()
+            && let Some((_, defs)) = self
+                .files
+                .iter()
+                .find(|(p, _)| p.file_stem().and_then(|s| s.to_str()) == Some(run_id))
+        {
+            return Some(defs);
+        }
+        self.best_for(names)
     }
 
     /// The definitions of the file that covers the most of `names`.
@@ -418,7 +451,7 @@ pub fn build(run: &Run, ctx: &Context, focus: Focus) -> Report {
 pub fn build_from_stages(
     run: &Run,
     stages: BTreeMap<Tag, Stage>,
-    stage_errors: Vec<String>,
+    mut stage_errors: Vec<String>,
     ctx: &Context,
     focus: Focus,
 ) -> Report {
@@ -466,6 +499,15 @@ pub fn build_from_stages(
             )
         })
         .collect();
+    for (tag, b) in &baselines {
+        if !b.mean.is_finite() || b.mean <= 0.0 {
+            stage_errors.push(format!(
+                "{}: invalid baseline DPS ({})",
+                tag.long(),
+                b.mean
+            ));
+        }
+    }
     let scale_factors: BTreeMap<Tag, BTreeMap<String, f64>> = stages
         .iter()
         .filter(|(_, s)| !s.scale_factors.is_empty())
@@ -499,7 +541,7 @@ pub fn build_from_stages(
         .map(|m| (m.name.clone(), m))
         .collect();
     let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-    let defs = ctx.inputs.best_for(&name_refs);
+    let defs = ctx.inputs.best_for_run(&run.id, &name_refs);
 
     let mut rows: Vec<Row> = names
         .iter()
@@ -510,6 +552,9 @@ pub fn build_from_stages(
             let m = meta.get(n);
             let mut deltas = BTreeMap::new();
             for (tag, b) in &baselines {
+                if !b.mean.is_finite() || b.mean <= 0.0 {
+                    continue;
+                }
                 if let Some((mean, err)) = results.get(&(*tag, n.clone())) {
                     deltas.insert(
                         *tag,
@@ -551,7 +596,57 @@ pub fn build_from_stages(
     }
 }
 
-/// Rows that share a title and subtitle get their profileset name added to the subtitle.
+/// Human-readable differentiator when two rows still share a title and subtitle.
+fn clean_disambiguator(name: &str, slot: Option<&str>) -> String {
+    let slot_low = slot.unwrap_or("").to_lowercase();
+    let slot_grp = slot_group(&slot_low);
+    let mut parts: Vec<String> = Vec::new();
+    for raw in name.split('_').filter(|p| !p.is_empty()) {
+        let low = raw.to_lowercase();
+        // Drop internal prefixes, slot tokens, and trailing 5+ digit bonus IDs.
+        if matches!(low.as_str(), "c" | "bag" | "owned" | "drop" | "set") {
+            continue;
+        }
+        if low == slot_low
+            || low == slot_grp
+            || crate::simc_input::is_slot(&low)
+            || matches!(
+                low.as_str(),
+                "finger" | "trinket" | "f1" | "f2" | "t1" | "t2" | "mh" | "oh"
+            )
+        {
+            continue;
+        }
+        if raw.len() >= 5 && raw.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if raw.len() == 3 && raw.chars().all(|c| c.is_ascii_digit()) {
+            parts.push(format!("ilvl {raw}"));
+            continue;
+        }
+        // Normalize ALL-CAPS or all-lower tokens to Title Case while keeping mixed case.
+        let is_all_upper = raw.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+        let is_all_lower = raw.chars().all(|c| !c.is_alphabetic() || c.is_lowercase());
+        if is_all_upper || is_all_lower {
+            let mut chs = low.chars();
+            let tc = chs
+                .next()
+                .map(|f| f.to_uppercase().collect::<String>() + chs.as_str())
+                .unwrap_or_default();
+            parts.push(tc);
+        } else {
+            parts.push(raw.to_string());
+        }
+    }
+    if parts.is_empty() {
+        pretty_name(name)
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// Rows that share a title and subtitle get a human-readable differentiator (ilvl first,
+/// then cleaned profileset label) rather than raw snake_case IDs.
 fn disambiguate(rows: &mut [Row]) {
     let mut count: HashMap<(String, String), usize> = HashMap::new();
     for r in rows.iter() {
@@ -559,13 +654,49 @@ fn disambiguate(rows: &mut [Row]) {
             .entry((r.title.clone(), r.subtitle.clone()))
             .or_default() += 1;
     }
+    // Pass 1: append `ilvl N` for colliding rows that have an explicit item level.
     for r in rows.iter_mut() {
-        if count[&(r.title.clone(), r.subtitle.clone())] > 1 {
-            r.subtitle = if r.subtitle.is_empty() {
-                r.name.clone()
-            } else {
-                format!("{} · {}", r.subtitle, r.name)
-            };
+        if count[&(r.title.clone(), r.subtitle.clone())] > 1
+            && let Some(ilvl) = r.items.first().and_then(|i| i.ilevel)
+        {
+            let tag = format!("ilvl {ilvl}");
+            if !r.subtitle.contains(&tag) {
+                r.subtitle = if r.subtitle.is_empty() {
+                    tag
+                } else {
+                    format!("{} · {tag}", r.subtitle)
+                };
+            }
+        }
+    }
+    // Pass 2: if any group still collides (e.g., multiple catalyst bases at the same ilvl),
+    // append a human-readable cleaned differentiator.
+    let mut count2: HashMap<(String, String), usize> = HashMap::new();
+    for r in rows.iter() {
+        *count2
+            .entry((r.title.clone(), r.subtitle.clone()))
+            .or_default() += 1;
+    }
+    for r in rows.iter_mut() {
+        if count2[&(r.title.clone(), r.subtitle.clone())] > 1 {
+            let mut diff = clean_disambiguator(&r.name, r.slot.as_deref());
+            if let Some(ilvl) = r.items.first().and_then(|i| i.ilevel) {
+                let tag = format!("ilvl {ilvl}");
+                if r.subtitle.contains(&tag) {
+                    diff = diff
+                        .replace(&tag, "")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                }
+            }
+            if !diff.is_empty() {
+                r.subtitle = if r.subtitle.is_empty() {
+                    diff
+                } else {
+                    format!("{} · {diff}", r.subtitle)
+                };
+            }
         }
     }
 }
@@ -650,7 +781,26 @@ fn make_row(
         };
         info = i;
     } else if items.len() > 1 {
-        title = label.clone().unwrap_or_else(|| pretty_name(name));
+        let lname_combo = name.to_lowercase();
+        let all_trinkets = items
+            .iter()
+            .all(|i| slot_group(&i.slot) == "trinket");
+        let all_rings = items
+            .iter()
+            .all(|i| slot_group(&i.slot) == "finger");
+        title = label.clone().unwrap_or_else(|| {
+            if lname_combo.starts_with("owned_pair_") || lname_combo.starts_with("bag_pair_") {
+                if all_trinkets {
+                    "Owned Trinket Pair".into()
+                } else if all_rings {
+                    "Owned Ring Pair".into()
+                } else {
+                    "Owned Gear Pair".into()
+                }
+            } else {
+                pretty_name(name)
+            }
+        });
         subtitle = items
             .iter()
             .map(|i| item_name(i).unwrap_or_else(|| format!("item {}", i.id)))
@@ -766,6 +916,11 @@ pub fn top_action(report: &Report) -> Option<&Row> {
         .rows
         .iter()
         .find(|r| r.real_gain() && r.origin != Origin::Talent)
+}
+
+/// The single best real-gain row of any origin (gear, combo, or talent) in this report.
+pub fn best_row(report: &Report) -> Option<&Row> {
+    report.rows.iter().find(|r| r.real_gain())
 }
 
 /// Best real gain among items already owned.
@@ -899,6 +1054,110 @@ mod tests {
         assert_eq!(pretty_name("bag_head_Miststalker334"), "Miststalker334");
         assert_eq!(pretty_name("T2d_Omn_CritOverload"), "T2d Omn CritOverload");
         assert_eq!(pretty_name("tal_Saved_Delve"), "Saved Delve");
+    }
+
+    #[test]
+    fn disambiguate_uses_ilvl_and_human_labels_instead_of_raw_profileset_ids() {
+        use crate::simc_json::parse_stage;
+        use std::time::SystemTime;
+
+        let json = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{
+                    "name": "Nemreaper",
+                    "specialization": "Subtlety Rogue",
+                    "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } }
+                }],
+                "profilesets": {
+                    "results": [
+                        {
+                            "name": "C_trinket1_Flask_341",
+                            "mean": 103000.0,
+                            "mean_std_dev": 50.0,
+                            "overrides": { "gear": { "trinket1": { "item_id": 220001, "item_level": 341 } } }
+                        },
+                        {
+                            "name": "C_trinket1_Flask_334",
+                            "mean": 102000.0,
+                            "mean_std_dev": 50.0,
+                            "overrides": { "gear": { "trinket1": { "item_id": 220001, "item_level": 334 } } }
+                        },
+                        {
+                            "name": "OWNED_PAIR_Flask340_Tendril340",
+                            "mean": 104000.0,
+                            "mean_std_dev": 50.0,
+                            "overrides": {
+                                "gear": {
+                                    "trinket1": { "item_id": 220001, "item_level": 340 },
+                                    "trinket2": { "item_id": 220002, "item_level": 340 }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let mut stages = BTreeMap::new();
+        stages.insert(Tag::T1, parse_stage(json).unwrap());
+        let run = Run {
+            id: "test_disambig".into(),
+            dir: PathBuf::new(),
+            stages: BTreeMap::new(),
+            meta: None,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let mut db = ItemDb::default();
+        db.insert(
+            220001,
+            ItemInfo {
+                name: "Freightrunner's Flask".into(),
+                kind: SourceKind::Dungeon,
+                instance: Some("Murder Row".into()),
+                boss: Some("Zaen Bladesorrow".into()),
+            },
+        );
+        db.insert(
+            220002,
+            ItemInfo {
+                name: "Twisted Horror's Tendril".into(),
+                kind: SourceKind::Raid,
+                instance: Some("Raid".into()),
+                boss: Some("Boss".into()),
+            },
+        );
+        let inputs = Inputs::default();
+        let rep = build_from_stages(
+            &run,
+            stages,
+            Vec::new(),
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::Raid,
+        );
+        let pair = rep
+            .rows
+            .iter()
+            .find(|r| r.name == "OWNED_PAIR_Flask340_Tendril340")
+            .unwrap();
+        assert_eq!(pair.title, "Owned Trinket Pair");
+
+        let f341 = rep
+            .rows
+            .iter()
+            .find(|r| r.name == "C_trinket1_Flask_341")
+            .unwrap();
+        assert!(
+            f341.subtitle.contains("ilvl 341") && !f341.subtitle.contains("C_trinket1"),
+            "unexpected subtitle: {}",
+            f341.subtitle
+        );
+
+        let cleaned = clean_disambiguator("KITHIX_Hands_Aberrant_334_tier_14049", Some("hands"));
+        assert!(!cleaned.contains("14049") && !cleaned.contains('_') && cleaned.contains("Kithix"));
     }
 
     #[test]
@@ -1056,5 +1315,133 @@ mod tests {
             Some("CUQA5HmDzx68KWyrW_AOE")
         );
         assert!(t_rep.rows[0].score.unwrap().err > 0.0);
+    }
+
+    #[test]
+    fn s1_matches_simc_definitions_by_run_id_before_best_match_fallback() {
+        use crate::simc_json::parse_stage;
+        use std::time::SystemTime;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nem_sim_coach_s1_run_id_match_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Two runs in the same sims/ folder share the exact same profileset name
+        // (`combo_1_head_chest`) but define different items.
+        std::fs::write(
+            dir.join("run_a.simc"),
+            "profileset.\"combo_1_head_chest\"+=head=,id=111111,ilevel=334\n\
+             profileset.\"combo_1_head_chest\"+=chest=,id=222222,ilevel=334\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("run_b.simc"),
+            "profileset.\"combo_1_head_chest\"+=head=,id=333333,ilevel=341\n\
+             profileset.\"combo_1_head_chest\"+=chest=,id=444444,ilevel=341\n",
+        )
+        .unwrap();
+
+        let stage_json = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{
+                    "name": "Nemreaper",
+                    "specialization": "Subtlety Rogue",
+                    "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } }
+                }],
+                "profilesets": {
+                    "results": [
+                        { "name": "combo_1_head_chest", "mean": 104000.0, "mean_std_dev": 60.0 }
+                    ]
+                }
+            }
+        }"#;
+        let inputs = Inputs::load(&dir);
+        let db = ItemDb::default();
+        let make_report = |run_id: &str| {
+            let mut stages = BTreeMap::new();
+            stages.insert(Tag::T1, parse_stage(stage_json).unwrap());
+            let run = Run {
+                id: run_id.into(),
+                dir: dir.clone(),
+                stages: BTreeMap::new(),
+                meta: None,
+                modified: SystemTime::UNIX_EPOCH,
+            };
+            build_from_stages(&run, stages, Vec::new(), &Context { db: &db, inputs: &inputs }, Focus::Raid)
+        };
+
+        let rep_a = make_report("run_a");
+        let rep_b = make_report("run_b");
+        let ids_a: Vec<u32> = rep_a.rows[0].items.iter().map(|i| i.id).collect();
+        let ids_b: Vec<u32> = rep_b.rows[0].items.iter().map(|i| i.id).collect();
+        assert_eq!(ids_a, vec![111111, 222222]);
+        assert_eq!(ids_b, vec![333333, 444444]);
+        assert_eq!(rep_a.rows[0].origin, Origin::Combo);
+        assert_eq!(rep_b.rows[0].origin, Origin::Combo);
+
+        // Legacy run without a matching `<run_id>.simc` still falls back to best_for.
+        let rep_legacy = make_report("legacy_unmatched");
+        assert_eq!(rep_legacy.rows[0].items.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s18_zero_or_non_positive_baseline_reports_stage_error_without_nan_or_inf() {
+        use crate::simc_json::parse_stage;
+        use std::time::SystemTime;
+
+        let zero_json = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{
+                    "name": "Zero",
+                    "specialization": "Subtlety Rogue",
+                    "collected_data": { "dps": { "mean": 0.0, "mean_std_dev": 0.0 } }
+                }],
+                "profilesets": {
+                    "results": [
+                        { "name": "bag_head_Test", "mean": 1000.0, "mean_std_dev": 10.0 }
+                    ]
+                }
+            }
+        }"#;
+        let mut stages = BTreeMap::new();
+        stages.insert(Tag::T1, parse_stage(zero_json).unwrap());
+        let run = Run {
+            id: "zero_base".into(),
+            dir: PathBuf::new(),
+            stages: BTreeMap::new(),
+            meta: None,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let db = ItemDb::default();
+        let inputs = Inputs::default();
+        let rep = build_from_stages(
+            &run,
+            stages,
+            Vec::new(),
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::Raid,
+        );
+        assert!(
+            rep.stage_errors
+                .iter()
+                .any(|e| e.contains("invalid baseline DPS")),
+            "expected invalid baseline stage error, got: {:?}",
+            rep.stage_errors
+        );
+        assert_eq!(rep.rows.len(), 1);
+        assert!(rep.rows[0].deltas.is_empty());
+        assert!(rep.rows[0].score.is_none());
     }
 }

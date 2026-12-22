@@ -3,7 +3,7 @@
 use engine::items::ItemDb;
 use engine::rank::{self, Context, Focus, Inputs, Report, RunKind};
 use engine::runs::{self, Run};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -34,7 +34,7 @@ impl RunData {
 pub struct CharData {
     pub key: String,
     pub dir: PathBuf,
-    pub runs: Vec<RunData>,
+    pub runs: Vec<Arc<RunData>>,
 }
 
 impl CharData {
@@ -43,7 +43,7 @@ impl CharData {
             .iter()
             .map(|r| r.report.player.clone())
             .find(|p| !p.is_empty())
-            .unwrap_or_else(|| self.key.clone())
+            .unwrap_or_else(|| self.key.rsplit('/').next().unwrap_or(&self.key).to_string())
     }
     pub fn spec(&self) -> String {
         self.runs
@@ -54,20 +54,20 @@ impl CharData {
     }
     /// The run the overview opens on: a run with a meta file first, then one with drops,
     /// then the newest gear run, falling back to the newest run of any kind.
-    pub fn default_gear(&self) -> Option<&RunData> {
+    pub fn default_gear(&self) -> Option<&Arc<RunData>> {
         self.runs
             .iter()
             .filter(|r| r.report.kind == RunKind::Gear)
             .max_by_key(|r| (r.run.meta.is_some(), r.has_drops(), r.run.modified))
             .or_else(|| self.runs.iter().max_by_key(|r| r.run.modified))
     }
-    pub fn latest_talents(&self) -> Option<&RunData> {
+    pub fn latest_talents(&self) -> Option<&Arc<RunData>> {
         self.runs
             .iter()
             .filter(|r| r.report.kind == RunKind::Talents)
             .max_by_key(|r| r.run.modified)
     }
-    pub fn find(&self, id: &str) -> Option<&RunData> {
+    pub fn find(&self, id: &str) -> Option<&Arc<RunData>> {
         self.runs.iter().find(|r| r.run.id == id)
     }
 }
@@ -126,56 +126,81 @@ fn stamp(run: &Run) -> Vec<SystemTime> {
     v
 }
 
-fn run_loop(
-    root: PathBuf,
-    tx: Sender<Msg>,
-    ctx: eframe::egui::Context,
-    wake: Arc<(Mutex<(bool, bool)>, Condvar)>,
-) {
-    let mut db_by_char: HashMap<String, ItemDb> = HashMap::new();
-    let mut raidbots: Option<ItemDb> = None;
-    let mut raidbots_tried = false;
-    // (char key, run id) -> (stamp, report)
-    let mut cache: HashMap<(String, String), (Vec<SystemTime>, Report)> = HashMap::new();
-    let mut inputs_cache: HashMap<PathBuf, (SystemTime, Inputs)> = HashMap::new();
-    let mut first = true;
-    let mut force_emit = false;
-    loop {
-        let chars = runs::discover(&root);
-        let mut out = Vec::new();
-        let mut changed = first || force_emit;
-        force_emit = false;
+#[derive(Default)]
+struct LoaderState {
+    db_by_char: HashMap<String, ItemDb>,
+    raidbots: Option<ItemDb>,
+    // (<class>/<char>, run_id) -> (stamp, report)
+    cache: HashMap<(String, String), (Vec<SystemTime>, Report)>,
+    inputs_cache: HashMap<PathBuf, (SystemTime, Inputs)>,
+    last_keys: BTreeMap<(String, String), Vec<SystemTime>>,
+    has_emitted: bool,
+}
+
+impl LoaderState {
+    fn poll_once(&mut self, root: &Path, force_emit: bool) -> Option<Snapshot> {
+        let chars = runs::discover(root);
+        let mut current_keys: BTreeMap<(String, String), Vec<SystemTime>> = BTreeMap::new();
         for ch in &chars {
-            let db = db_by_char.entry(ch.key.clone()).or_insert_with(|| {
+            for run in &ch.runs {
+                current_keys.insert((ch.key.clone(), run.id.clone()), stamp(run));
+            }
+        }
+        let changed = !self.has_emitted || force_emit || current_keys != self.last_keys;
+        if !changed {
+            return None;
+        }
+
+        // Prune stale cache entries for deleted runs, characters, or directories.
+        self.cache.retain(|k, _| current_keys.contains_key(k));
+        let active_chars: HashSet<&str> = chars.iter().map(|c| c.key.as_str()).collect();
+        self.db_by_char
+            .retain(|k, _| active_chars.contains(k.as_str()));
+        let active_dirs: HashSet<&Path> = chars
+            .iter()
+            .flat_map(|c| c.runs.iter().map(|r| r.dir.as_path()))
+            .collect();
+        self.inputs_cache
+            .retain(|p, _| active_dirs.contains(p.as_path()));
+
+        let mut out = Vec::with_capacity(chars.len());
+        for ch in &chars {
+            let db = self.db_by_char.entry(ch.key.clone()).or_insert_with(|| {
                 let mut db = ItemDb::from_candidates(&ch.sims_dir().join("candidates.json"))
                     .unwrap_or_default();
-                if let Some(rb) = &raidbots {
+                if let Some(rb) = &self.raidbots {
                     db.merge(rb.clone());
                 }
                 db
             });
-            let mut runs_out = Vec::new();
+            let mut runs_out = Vec::with_capacity(ch.runs.len());
             for run in &ch.runs {
                 let key = (ch.key.clone(), run.id.clone());
-                let st = stamp(run);
-                let fresh = cache.get(&key).is_some_and(|(s, _)| *s == st);
+                let st = current_keys
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| stamp(run));
+                let fresh = self.cache.get(&key).is_some_and(|(s, _)| *s == st);
                 if !fresh {
                     let dir_m = std::fs::metadata(&run.dir)
                         .and_then(|m| m.modified())
                         .unwrap_or(SystemTime::UNIX_EPOCH);
-                    let ok = inputs_cache.get(&run.dir).is_some_and(|(m, _)| *m == dir_m);
+                    let ok = self
+                        .inputs_cache
+                        .get(&run.dir)
+                        .is_some_and(|(m, _)| *m == dir_m);
                     if !ok {
-                        inputs_cache.insert(run.dir.clone(), (dir_m, Inputs::load(&run.dir)));
+                        self.inputs_cache
+                            .insert(run.dir.clone(), (dir_m, Inputs::load(&run.dir)));
                     }
-                    let inputs = &inputs_cache[&run.dir].1;
+                    let inputs = &self.inputs_cache[&run.dir].1;
                     let report = rank::build(run, &Context { db, inputs }, Focus::MPlus);
-                    cache.insert(key.clone(), (st, report));
-                    changed = true;
+                    self.cache.insert(key.clone(), (st, report));
                 }
-                runs_out.push(RunData {
+                runs_out.push(Arc::new(RunData {
                     run: run.clone(),
-                    report: cache[&key].1.clone(),
-                });
+                    report: self.cache[&key].1.clone(),
+                }));
             }
             out.push(CharData {
                 key: ch.key.clone(),
@@ -183,14 +208,30 @@ fn run_loop(
                 runs: runs_out,
             });
         }
-        if changed {
-            let _ = tx.send(Msg::Snapshot(Snapshot {
-                chars: out,
-                raidbots: raidbots.is_some(),
-            }));
+        self.last_keys = current_keys;
+        self.has_emitted = true;
+        Some(Snapshot {
+            chars: out,
+            raidbots: self.raidbots.is_some(),
+        })
+    }
+}
+
+fn run_loop(
+    root: PathBuf,
+    tx: Sender<Msg>,
+    ctx: eframe::egui::Context,
+    wake: Arc<(Mutex<(bool, bool)>, Condvar)>,
+) {
+    let mut loader = LoaderState::default();
+    let mut raidbots_tried = false;
+    let mut force_emit = false;
+    loop {
+        if let Some(snap) = loader.poll_once(&root, force_emit) {
+            let _ = tx.send(Msg::Snapshot(snap));
             ctx.request_repaint();
         }
-        first = false;
+        force_emit = false;
         if !raidbots_tried {
             raidbots_tried = true;
             let dir = root.join("shared").join("raidbots");
@@ -201,9 +242,9 @@ fn run_loop(
                 ctx.request_repaint();
                 match ItemDb::from_raidbots(&dir) {
                     Ok(rb) => {
-                        db_by_char.clear();
-                        raidbots = Some(rb);
-                        cache.clear();
+                        loader.db_by_char.clear();
+                        loader.raidbots = Some(rb);
+                        loader.cache.clear();
                         force_emit = true;
                         let _ = tx.send(Msg::Status(String::new()));
                         continue;
@@ -232,12 +273,12 @@ fn run_loop(
             g.0 = false;
             g.1 = false;
             if woke {
-                inputs_cache.clear();
+                loader.inputs_cache.clear();
                 force_emit = true;
             }
             if reload_rb {
                 raidbots_tried = false;
-                cache.clear();
+                loader.cache.clear();
             }
         }
     }
@@ -482,16 +523,123 @@ mod tests {
 
         let explicit = PathBuf::from("/explicit/root");
         assert_eq!(
-            find_root_in(Some(explicit.clone()), &[], &[fallback_root.clone()]),
+            find_root_in(Some(explicit.clone()), &[], std::slice::from_ref(&fallback_root)),
             Some(explicit)
         );
 
         let unrelated = base.join("Applications").join("Nem Sim Coach.app").join("Contents").join("MacOS");
         assert_eq!(
-            find_root_in(None, &[unrelated], &[fallback_root.clone()]),
+            find_root_in(None, &[unrelated], std::slice::from_ref(&fallback_root)),
             Some(fallback_root.clone())
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn write_sample_stage(path: &Path, player: &str, spec: &str, dps: f64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let json = format!(
+            r#"{{
+                "version": "1210-01",
+                "sim": {{
+                    "options": {{ "fight_style": "Patchwerk", "desired_targets": 1 }},
+                    "players": [{{
+                        "name": "{player}",
+                        "specialization": "{spec}",
+                        "collected_data": {{ "dps": {{ "mean": {dps}, "mean_std_dev": 50.0 }} }}
+                    }}],
+                    "profilesets": {{ "results": [] }}
+                }}
+            }}"#
+        );
+        std::fs::write(path, json).unwrap();
+    }
+
+    #[test]
+    fn s9_loader_skips_unchanged_emits_on_delete_and_prunes_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "nem_sim_coach_s9_loader_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let out_dir = root.join("rogue").join("subtlety_nem").join("sims").join("out");
+        let run_a = out_dir.join("runa_1t.json");
+        let run_b = out_dir.join("runb_1t.json");
+        write_sample_stage(&run_a, "Nem", "Subtlety Rogue", 100_000.0);
+        write_sample_stage(&run_b, "Nem", "Subtlety Rogue", 110_000.0);
+
+        let mut loader = LoaderState::default();
+        // Initial scan emits snapshot with both runs.
+        let snap1 = loader.poll_once(&root, false).expect("initial snapshot");
+        assert_eq!(snap1.chars.len(), 1);
+        assert_eq!(snap1.chars[0].runs.len(), 2);
+        assert_eq!(loader.cache.len(), 2);
+
+        // Unchanged folder emits nothing.
+        assert!(loader.poll_once(&root, false).is_none());
+
+        // Deleting a run emits one snapshot and prunes its cache entry.
+        std::fs::remove_file(&run_b).unwrap();
+        let snap2 = loader
+            .poll_once(&root, false)
+            .expect("snapshot expected after run deletion");
+        assert_eq!(snap2.chars[0].runs.len(), 1);
+        assert_eq!(snap2.chars[0].runs[0].run.id, "runa");
+        assert_eq!(loader.cache.len(), 1);
+
+        // Subsequent unchanged scan emits nothing again.
+        assert!(loader.poll_once(&root, false).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn s22_loader_separates_same_char_folder_across_classes() {
+        let root = std::env::temp_dir().join(format!(
+            "nem_sim_coach_s22_class_key_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        write_sample_stage(
+            &root.join("mage").join("frost_alice").join("sims").join("out").join("scan_1t.json"),
+            "Alice",
+            "Frost Mage",
+            120_000.0,
+        );
+        write_sample_stage(
+            &root.join("deathknight").join("frost_alice").join("sims").join("out").join("scan_1t.json"),
+            "Alice",
+            "Frost Death Knight",
+            220_000.0,
+        );
+
+        let mut loader = LoaderState::default();
+        let snap = loader.poll_once(&root, false).expect("snapshot");
+        assert_eq!(snap.chars.len(), 2);
+        assert_eq!(loader.cache.len(), 2);
+        assert_eq!(loader.db_by_char.len(), 2);
+
+        let dk = snap
+            .chars
+            .iter()
+            .find(|c| c.key == "deathknight/frost_alice")
+            .expect("Frost DK entry");
+        let mage = snap
+            .chars
+            .iter()
+            .find(|c| c.key == "mage/frost_alice")
+            .expect("Frost Mage entry");
+        assert_eq!(dk.spec(), "Frost Death Knight");
+        assert_eq!(mage.spec(), "Frost Mage");
+        assert_eq!(
+            dk.runs[0].report.baselines[&engine::simc_json::Tag::T1].mean,
+            220_000.0
+        );
+        assert_eq!(
+            mage.runs[0].report.baselines[&engine::simc_json::Tag::T1].mean,
+            120_000.0
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

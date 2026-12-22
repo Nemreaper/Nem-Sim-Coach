@@ -235,15 +235,14 @@ pub fn parse_validated_item_line(line: &str) -> Option<ValidatedItem> {
                     enchant = Some(v.to_string());
                 }
             }
-            "gems" => {
+            "gems"
                 if (1..=128).contains(&v.len())
                     && v.bytes().all(|b| {
                         b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'/' | b':')
                     })
-                    && !v.contains("..")
-                {
-                    gems = Some(v.to_string());
-                }
+                    && !v.contains("..") =>
+            {
+                gems = Some(v.to_string());
             }
             _ => {}
         }
@@ -383,8 +382,19 @@ fn title_case_spec(spec: &str) -> String {
         .join(" ")
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// Strict filesystem-safe slug (`[a-z0-9_-]`), rejecting traversal, slashes, empty names,
 /// and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`).
+/// Pure ASCII inputs keep the exact historical slug; inputs with dropped non-ASCII characters
+/// receive a short deterministic hash suffix so non-Latin and accented names never fail or collide.
 pub fn safe_slug(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -398,7 +408,14 @@ pub fn safe_slug(raw: &str) -> Result<String, String> {
     }
     let mut out = String::with_capacity(trimmed.len());
     let mut prev_sep = false;
+    let mut dropped_non_ascii = false;
     for ch in trimmed.chars() {
+        if !ch.is_ascii() {
+            if !ch.is_control() {
+                dropped_non_ascii = true;
+            }
+            continue;
+        }
         let c = ch.to_ascii_lowercase();
         if c.is_ascii_alphanumeric() {
             out.push(c);
@@ -410,6 +427,26 @@ pub fn safe_slug(raw: &str) -> Result<String, String> {
     }
     while out.ends_with('_') || out.ends_with('-') {
         out.pop();
+    }
+    if dropped_non_ascii {
+        let h = fnv1a_64(trimmed.as_bytes());
+        let tag = format!("{:08x}", (h ^ (h >> 32)) as u32);
+        if out.is_empty() {
+            out = format!("u_{tag}");
+        } else {
+            if out.len() > 55 {
+                out.truncate(55);
+                while out.ends_with('_') || out.ends_with('-') {
+                    out.pop();
+                }
+            }
+            if out.is_empty() {
+                out = format!("u_{tag}");
+            } else {
+                out.push('_');
+                out.push_str(&tag);
+            }
+        }
     }
     if out.is_empty() {
         return Err(format!("empty safe slug for '{raw}'"));
@@ -855,6 +892,16 @@ pub struct GeneratedSimInput {
     pub profileset_count: usize,
 }
 
+fn paired_slot(slot: &str) -> Option<&'static str> {
+    match slot {
+        "finger1" => Some("finger2"),
+        "finger2" => Some("finger1"),
+        "trinket1" => Some("trinket2"),
+        "trinket2" => Some("trinket1"),
+        _ => None,
+    }
+}
+
 /// Builds the `.simc` input (regenerated strictly from validated `ParsedSimc` structs +
 /// profilesets/scale factors) and optional `meta.json` entries.
 pub fn generate_simc_input(
@@ -867,6 +914,11 @@ pub fn generate_simc_input(
     body.push('\n');
     let mut meta = Vec::new();
     let mut profileset_count = 0usize;
+    let equipped_by_slot: HashMap<&str, &ValidatedItem> = parsed
+        .equipped_items
+        .iter()
+        .map(|it| (it.slot.as_str(), it))
+        .collect();
 
     match sim_type {
         SimType::QuickSim => {}
@@ -889,6 +941,13 @@ pub fn generate_simc_input(
                     s => vec![s],
                 };
                 for slot in slots_to_try {
+                    if let Some(other) = paired_slot(slot)
+                        && equipped_by_slot
+                            .get(other)
+                            .is_some_and(|eq| eq.id == bag.item.id)
+                    {
+                        continue;
+                    }
                     if !seen_raw.insert((slot.to_string(), clean_val.clone())) {
                         continue;
                     }
@@ -937,31 +996,72 @@ pub fn generate_simc_input(
                         .max(200)
                 })
                 .clamp(1, 999);
-            let candidates = build_droptimizer_candidates(parsed, rb_dir)?;
+            let scan = build_droptimizer_candidates(parsed, rb_dir)?;
+            let dual_wield = spec_dual_wields(&parsed.class_token, &parsed.spec);
+            let is_fury = parsed.class_token == "warrior" && parsed.spec == "fury";
+            let allow_off_hand = allow_droptimizer_off_hand(
+                &parsed.class_token,
+                &parsed.spec,
+                equipped_by_slot.contains_key("main_hand"),
+                equipped_by_slot.contains_key("off_hand"),
+                scan.equipped_main_hand,
+            );
             body.push_str(&format!(
                 "# Nem Sim Coach — Droptimizer (ilvl {target_ilvl})\n"
             ));
             let mut seen_key: HashSet<(String, u32)> = HashSet::new();
-            for cand in candidates {
-                let slots_to_try: Vec<&str> = match cand.slot.as_str() {
-                    "finger" => vec!["finger1", "finger2"],
-                    "trinket" => vec!["trinket1", "trinket2"],
-                    "weapon" | "ranged" => vec!["main_hand"],
-                    s => vec![s],
+            for cand in scan.candidates {
+                let (slots_to_try, clear_off_hand): (Vec<&str>, bool) = match cand.slot.as_str() {
+                    "finger" => (vec!["finger1", "finger2"], false),
+                    "trinket" => (vec!["trinket1", "trinket2"], false),
+                    "weapon" => match cand.inventory_type {
+                        13 if dual_wield => (vec!["main_hand", "off_hand"], false),
+                        17 if is_fury => (vec!["main_hand", "off_hand"], false),
+                        17 => (vec!["main_hand"], true),
+                        _ => (vec!["main_hand"], false),
+                    },
+                    "ranged" => (vec!["main_hand"], false),
+                    s => (vec![s], false),
                 };
                 for slot in slots_to_try {
-                    if !simc_input::is_slot(slot) || !seen_key.insert((slot.to_string(), cand.id)) {
+                    if !simc_input::is_slot(slot) {
+                        continue;
+                    }
+                    if slot == "off_hand" && !allow_off_hand {
+                        continue;
+                    }
+                    if let Some(other) = paired_slot(slot)
+                        && equipped_by_slot
+                            .get(other)
+                            .is_some_and(|eq| eq.id == cand.id)
+                    {
+                        continue;
+                    }
+                    if !seen_key.insert((slot.to_string(), cand.id)) {
                         continue;
                     }
                     let token = sanitize_profileset_token(&cand.name);
                     let ps_name = format!("drop_{slot}_{}_{token}", cand.id);
                     let safe_name = sanitize_simc_comment(&cand.name);
                     let safe_source = sanitize_simc_comment(&cand.source);
+                    let mut item_val = format!(",id={},ilevel={target_ilvl}", cand.id);
+                    if let Some(eq) = equipped_by_slot.get(slot) {
+                        if let Some(eid) = eq.enchant_id {
+                            item_val.push_str(&format!(",enchant_id={eid}"));
+                        } else if let Some(ref enc) = eq.enchant {
+                            item_val.push_str(&format!(",enchant={enc}"));
+                        }
+                        if cand.socket_count > 0 && !eq.gem_ids.is_empty() {
+                            let n = eq.gem_ids.len().min(cand.socket_count);
+                            item_val.push_str(",gem_id=");
+                            item_val.push_str(&join_u32(&eq.gem_ids[..n]));
+                        }
+                    }
                     body.push_str(&format!("# {safe_name} ({safe_source})\n"));
-                    body.push_str(&format!(
-                        "profileset.\"{ps_name}\"+={slot}=,id={},ilevel={target_ilvl}\n",
-                        cand.id
-                    ));
+                    body.push_str(&format!("profileset.\"{ps_name}\"+={slot}={item_val}\n"));
+                    if clear_off_hand && slot == "main_hand" {
+                        body.push_str(&format!("profileset.\"{ps_name}\"+=off_hand=empty\n"));
+                    }
                     meta.push(GeneratedMetaEntry {
                         name: ps_name,
                         slot: slot.to_string(),
@@ -1000,11 +1100,12 @@ pub fn build_top_gear_combo_pass(
         return None;
     }
 
-    // Parse bag index from `bag_<slot>_<idx>_...` to ensure one physical bag item isn't
-    // duplicated across finger1+finger2 or trinket1+trinket2 in the same combo.
+    // Parse bag index from `bag_<slot>_<idx>_...` to ensure one physical bag item (or item id)
+    // isn't duplicated across finger1+finger2 or trinket1+trinket2 in the same combo.
     struct Winner {
         slot: String,
         bag_idx: usize,
+        item_id: u32,
         label: String,
         simc_val: String,
         avg_pct: f64,
@@ -1056,6 +1157,7 @@ pub fn build_top_gear_combo_pass(
         candidates.push(Winner {
             slot: m.slot.clone(),
             bag_idx,
+            item_id: bag.item.id,
             label: m.item.clone(),
             simc_val: bag.item.to_simc_value(),
             avg_pct,
@@ -1063,7 +1165,7 @@ pub fn build_top_gear_combo_pass(
     }
 
     // Best single-slot swaps first; pick at most one winning item per distinct slot and never
-    // reuse the same bag_idx in two different slots.
+    // reuse the same bag_idx or duplicate an item_id across paired ring/trinket slots.
     candidates.sort_by(|a, b| {
         b.avg_pct
             .total_cmp(&a.avg_pct)
@@ -1078,6 +1180,13 @@ pub fn build_top_gear_combo_pass(
         if chosen_slots.contains(&cand.slot) || chosen_bags.contains(&cand.bag_idx) {
             continue;
         }
+        if let Some(other) = paired_slot(&cand.slot)
+            && winners
+                .iter()
+                .any(|w| w.slot == other && w.item_id == cand.item_id)
+        {
+            continue;
+        }
         chosen_slots.insert(cand.slot.clone());
         chosen_bags.insert(cand.bag_idx);
         winners.push(cand);
@@ -1090,12 +1199,36 @@ pub fn build_top_gear_combo_pass(
         return None;
     }
 
+    let equipped_ids: HashMap<&str, u32> = parsed
+        .equipped_items
+        .iter()
+        .map(|it| (it.slot.as_str(), it.id))
+        .collect();
+    let combo_has_paired_duplicate = |combo: &[usize]| -> bool {
+        let mut final_ids = equipped_ids.clone();
+        for &i in combo {
+            final_ids.insert(winners[i].slot.as_str(), winners[i].item_id);
+        }
+        let ring_dup = final_ids
+            .get("finger1")
+            .zip(final_ids.get("finger2"))
+            .is_some_and(|(a, b)| a == b);
+        let trinket_dup = final_ids
+            .get("trinket1")
+            .zip(final_ids.get("trinket2"))
+            .is_some_and(|(a, b)| a == b);
+        ring_dup || trinket_dup
+    };
+
     // Build combinations of sizes 2..=winners.len(), prioritizing the full combination of all
     // winners first, then pairs/triples, bounded by `max_combos`.
     let n = winners.len();
     let mut combos: Vec<Vec<usize>> = Vec::new();
     if n >= 2 {
-        combos.push((0..n).collect());
+        let full: Vec<usize> = (0..n).collect();
+        if !combo_has_paired_duplicate(&full) {
+            combos.push(full);
+        }
     }
     let mut subset_indices = Vec::new();
     fn gen_subsets(
@@ -1123,11 +1256,14 @@ pub fn build_top_gear_combo_pass(
         if combos.len() >= max_combos {
             break;
         }
-        if !combos.contains(&s) {
+        if !combo_has_paired_duplicate(&s) && !combos.contains(&s) {
             combos.push(s);
         }
     }
     combos.truncate(max_combos);
+    if combos.is_empty() {
+        return None;
+    }
 
     let mut body = parsed.render_simc();
     body.push_str("\n# Nem Sim Coach — Top Gear (Pass 2: winning slot combinations)\n");
@@ -1222,6 +1358,8 @@ struct DropCandidate {
     id: u32,
     name: String,
     slot: String,
+    inventory_type: u32,
+    socket_count: usize,
     source: String,
     boss: String,
 }
@@ -1232,6 +1370,7 @@ fn spec_primary_stats(class_token: &str, spec: &str) -> &'static [u32] {
         ("deathknight", _) | ("warrior", _) => &[4, 71, 72, 74],
         ("paladin", "holy") => &[5, 71, 73, 74],
         ("paladin", _) => &[4, 71, 72, 74],
+        ("demonhunter", "devourer") => &[5, 71, 73, 74],
         ("hunter", _) | ("rogue", _) | ("demonhunter", _) => &[3, 71, 72, 73],
         ("monk", "mistweaver") => &[5, 71, 73, 74],
         ("monk", _) => &[3, 71, 72, 73],
@@ -1241,6 +1380,41 @@ fn spec_primary_stats(class_token: &str, spec: &str) -> &'static [u32] {
         ("shaman", _) => &[5, 71, 73, 74],
         _ => &[5, 71, 73, 74], // mage, priest, warlock, evoker
     }
+}
+
+fn spec_dual_wields(class_token: &str, spec: &str) -> bool {
+    matches!(
+        (class_token, spec),
+        ("rogue", _)
+            | ("demonhunter", _)
+            | ("deathknight", "frost")
+            | ("monk", "windwalker" | "brewmaster")
+            | ("shaman", "enhancement")
+            | ("warrior", "fury")
+    )
+}
+
+fn spec_uses_shield(class_token: &str, spec: &str) -> bool {
+    matches!(
+        (class_token, spec),
+        ("warrior", "protection")
+            | ("paladin", "protection" | "holy")
+            | ("shaman", "elemental" | "restoration")
+    )
+}
+
+fn spec_uses_caster_offhand(class_token: &str, spec: &str) -> bool {
+    matches!(
+        (class_token, spec),
+        ("mage", _)
+            | ("priest", _)
+            | ("warlock", _)
+            | ("evoker", _)
+            | ("druid", "balance" | "restoration")
+            | ("monk", "mistweaver")
+            | ("paladin", "holy")
+            | ("shaman", "elemental" | "restoration")
+    )
 }
 
 fn spec_weapon_subclasses(class_token: &str, spec: &str) -> &'static [u32] {
@@ -1287,17 +1461,60 @@ fn inv_type_to_slot(inv: u32) -> Option<&'static str> {
         11 => Some("finger"),
         12 => Some("trinket"),
         13 | 17 | 21 => Some("weapon"),
+        14 | 22 | 23 => Some("off_hand"),
         15 | 26 => Some("ranged"),
         16 => Some("back"),
         _ => None,
     }
 }
 
+struct DroptimizerScan {
+    candidates: Vec<DropCandidate>,
+    /// `(inventory_type, item_subclass)` for the character's equipped `main_hand`, if present in
+    /// Raidbots equippable-items data.
+    equipped_main_hand: Option<(u32, u32)>,
+}
+
+/// Returns `true` when Droptimizer may safely generate `off_hand` candidates against the
+/// character's currently equipped weapons.
+///
+/// - Fury Warriors (Titan's Grip) can always dual-wield into `off_hand`.
+/// - For all other specs:
+///   - A confirmed 2H (`inventoryType == 17`) or 2H ranged (`15`, or `26` non-Wand) `main_hand`
+///     always blocks `off_hand` candidates so SimC never crashes (exit 40/80) or sims 2H+OH.
+///   - A confirmed 1H (`13`, `21`, or Wand `26`/`19`) `main_hand` allows `off_hand` candidates.
+///   - Otherwise, an already-equipped `off_hand` allows `off_hand` candidates.
+///   - If `off_hand` is absent and `main_hand` is an unknown/crafted ID not in Raidbots data,
+///     `off_hand` candidates are skipped conservatively so crafted 2H weapons never break sims.
+fn allow_droptimizer_off_hand(
+    class_token: &str,
+    spec: &str,
+    has_equipped_main_hand: bool,
+    has_equipped_off_hand: bool,
+    equipped_mh_meta: Option<(u32, u32)>,
+) -> bool {
+    if class_token == "warrior" && spec == "fury" {
+        return true;
+    }
+    if let Some((inv, sub)) = equipped_mh_meta {
+        if inv == 17 || inv == 15 || (inv == 26 && sub != 19) {
+            return false;
+        }
+        if matches!(inv, 13 | 21) || (inv == 26 && sub == 19) {
+            return true;
+        }
+    }
+    if has_equipped_off_hand {
+        return true;
+    }
+    !has_equipped_main_hand
+}
+
 /// Builds current-season M+ / Raid / Delve Droptimizer candidates for any class/spec from Raidbots JSONs.
 fn build_droptimizer_candidates(
     parsed: &ParsedSimc,
     rb_dir: &Path,
-) -> Result<Vec<DropCandidate>, String> {
+) -> Result<DroptimizerScan, String> {
     #[derive(Deserialize)]
     struct Inst {
         id: i64,
@@ -1324,6 +1541,11 @@ fn build_droptimizer_candidates(
         encounter: i64,
     }
     #[derive(Deserialize)]
+    struct SocketInfo {
+        #[serde(default)]
+        sockets: Vec<serde_json::Value>,
+    }
+    #[derive(Deserialize)]
     struct Item {
         id: u32,
         name: String,
@@ -1333,6 +1555,10 @@ fn build_droptimizer_candidates(
         item_subclass: u32,
         #[serde(rename = "inventoryType", default)]
         inventory_type: u32,
+        #[serde(rename = "hasSockets", default)]
+        has_sockets: bool,
+        #[serde(rename = "socketInfo", default)]
+        socket_info: Option<SocketInfo>,
         #[serde(default)]
         stats: Vec<Stat>,
         #[serde(default)]
@@ -1373,9 +1599,18 @@ fn build_droptimizer_candidates(
     let weapons_ok = spec_weapon_subclasses(&parsed.class_token, &parsed.spec);
     let any_primary: [u32; 7] = [3, 4, 5, 71, 72, 73, 74];
     let spec_id = engine::ksl::spec_id(&parsed.full_spec_display());
+    let equipped_mh_id = parsed
+        .equipped_items
+        .iter()
+        .find(|it| it.slot == "main_hand")
+        .map(|it| it.id);
+    let mut equipped_main_hand = None;
 
     let mut out = Vec::new();
     for it in items {
+        if equipped_mh_id == Some(it.id) {
+            equipped_main_hand = Some((it.inventory_type, it.item_subclass));
+        }
         let Some(slot) = inv_type_to_slot(it.inventory_type) else {
             continue;
         };
@@ -1384,7 +1619,18 @@ fn build_droptimizer_candidates(
         }
         let has_my_primary = it.stats.iter().any(|s| primary_ok.contains(&s.id));
         let has_any_primary = it.stats.iter().any(|s| any_primary.contains(&s.id));
-        let usable = if it.item_class == 2 {
+        let usable = if it.inventory_type == 14 {
+            spec_uses_shield(&parsed.class_token, &parsed.spec)
+                && (has_my_primary || !has_any_primary)
+        } else if it.inventory_type == 23 {
+            spec_uses_caster_offhand(&parsed.class_token, &parsed.spec)
+                && (has_my_primary || !has_any_primary)
+        } else if it.inventory_type == 22 {
+            it.item_class == 2
+                && spec_dual_wields(&parsed.class_token, &parsed.spec)
+                && weapons_ok.contains(&it.item_subclass)
+                && (has_my_primary || !has_any_primary)
+        } else if it.item_class == 2 {
             weapons_ok.contains(&it.item_subclass) && (has_my_primary || !has_any_primary)
         } else if slot == "trinket" {
             if let (Some(sid), false) = (spec_id, it.specs.is_empty()) {
@@ -1402,6 +1648,13 @@ fn build_droptimizer_candidates(
         if !usable {
             continue;
         }
+
+        let socket_count = it
+            .socket_info
+            .as_ref()
+            .map(|si| si.sockets.len())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| usize::from(it.has_sockets));
 
         // Find current-season M+ (-1), active raid, or delve source.
         let mut chosen_src: Option<(String, String)> = None;
@@ -1443,12 +1696,17 @@ fn build_droptimizer_candidates(
                 id: it.id,
                 name: it.name,
                 slot: slot.to_string(),
+                inventory_type: it.inventory_type,
+                socket_count,
                 source,
                 boss,
             });
         }
     }
-    Ok(out)
+    Ok(DroptimizerScan {
+        candidates: out,
+        equipped_main_hand,
+    })
 }
 
 /// Built-in default M+ DungeonRoute template when a character folder has no custom `route.simc`.
@@ -1608,12 +1866,14 @@ pub(crate) struct RunnerChildState {
     pub(crate) child: Option<Child>,
 }
 
+pub(crate) type ChildPipes = (Option<ChildStdout>, Option<ChildStderr>);
+
 /// Checks cancellation, spawns `cmd`, and registers the `Child` all under the same lock.
 /// Returns `Ok(None)` if already cancelled before spawn.
 pub(crate) fn spawn_guarded(
     state: &Mutex<RunnerChildState>,
     cmd: &mut Command,
-) -> Result<Option<(Option<ChildStdout>, Option<ChildStderr>)>, String> {
+) -> Result<Option<ChildPipes>, String> {
     let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
     if g.cancelled {
         return Ok(None);
@@ -1650,6 +1910,15 @@ pub struct SimJobHandle {
 impl SimJobHandle {
     pub fn cancel(&self) {
         cancel_and_reap(&self.state);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_rx_for_test(rx: Receiver<SimMsg>) -> Self {
+        Self {
+            rx,
+            state: Arc::new(Mutex::new(RunnerChildState::default())),
+            staging_dir: Arc::new(Mutex::new(None)),
+        }
     }
 }
 
@@ -1703,6 +1972,29 @@ pub fn generate_run_id(sim_type: SimType) -> String {
     format!("local_{}_{millis}_{pid:x}_{seq:x}", sim_type.slug())
 }
 
+/// Reads lines from `reader` using `read_until(b'\n')` + `String::from_utf8_lossy` so invalid
+/// UTF-8 bytes never prematurely stop output reading or close the pipe early.
+fn drain_lossy_lines<R: std::io::Read, F: FnMut(String)>(reader: R, mut on_line: F) {
+    let mut buf_reader = BufReader::new(reader);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match buf_reader.read_until(b'\n', &mut raw) {
+            Ok(0) => break,
+            Ok(_) => {
+                if raw.last() == Some(&b'\n') {
+                    raw.pop();
+                }
+                if raw.last() == Some(&b'\r') {
+                    raw.pop();
+                }
+                on_line(String::from_utf8_lossy(&raw).into_owned());
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 enum StageRunOutcome {
     Done(std::process::ExitStatus),
     Cancelled,
@@ -1748,23 +2040,21 @@ fn run_single_stage(
     let t_out = stdout.map(|out| {
         let sl = shared_log.clone();
         std::thread::spawn(move || {
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
+            drain_lossy_lines(out, |line| {
                 if let Ok(mut g) = sl.lock() {
                     g.push(line);
                 }
-            }
+            });
         })
     });
     let t_err = stderr.map(|err| {
         let sl = shared_log.clone();
         std::thread::spawn(move || {
-            let reader = BufReader::new(err);
-            for line in reader.lines().map_while(Result::ok) {
+            drain_lossy_lines(err, |line| {
                 if let Ok(mut g) = sl.lock() {
                     g.push(line);
                 }
-            }
+            });
         })
     });
 
@@ -2158,7 +2448,7 @@ fn run_local_sim(
     }
 
     let _ = tx.send(SimMsg::Completed {
-        char_key: char_slug,
+        char_key: format!("{class_slug}/{char_slug}"),
         run_id,
         player: req.parsed.character_name,
     });
@@ -2549,5 +2839,522 @@ chest=,id=111111,unknown_directive=bad,bonus_id=6652\n";
         assert_ne!(a, b);
         assert!(a.starts_with("local_topgear_"));
         assert!(safe_slug(&a).is_ok());
+    }
+
+    #[test]
+    fn s2_droptimizer_carries_equipped_enchants_and_socketed_gems_only() {
+        let profile = r#"
+rogue="Nemreaper"
+level=90
+spec=subtlety
+head=,id=200001,ilevel=330
+chest=,id=200002,enchant_id=7364,ilevel=330
+finger1=,id=200003,enchant_id=7340,gem_id=240983/240984,ilevel=330
+finger2=,id=200004,ilevel=330
+main_hand=,id=200005,enchant_id=7451,ilevel=330
+off_hand=,id=200006,ilevel=330
+"#;
+        let parsed = parse_simc_text(profile).unwrap();
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_s2_enchants_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("rb_instances.json"),
+            r#"[{"id":2001,"name":"Test Raid","type":"raid","encounters":[{"id":3001,"name":"Boss"}]}]"#,
+        )
+        .unwrap();
+        fs::write(
+            base.join("rb_equippable-items.json"),
+            r#"[
+                {"id":300001,"name":"Plain Helm","itemClass":4,"itemSubClass":2,"inventoryType":1,"stats":[{"id":3}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":300002,"name":"Drop Chest","itemClass":4,"itemSubClass":2,"inventoryType":5,"stats":[{"id":3}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":300003,"name":"Unsocketed Ring","itemClass":4,"itemSubClass":0,"inventoryType":11,"stats":[{"id":32}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":300004,"name":"Socketed Ring","itemClass":4,"itemSubClass":0,"inventoryType":11,"hasSockets":true,"socketInfo":{"sockets":[{"type":"PRISMATIC"}]},"stats":[{"id":32}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":300005,"name":"Drop Dagger","itemClass":2,"itemSubClass":15,"inventoryType":13,"stats":[{"id":3}],"sources":[{"instanceId":2001,"encounterId":3001}]}
+            ]"#,
+        )
+        .unwrap();
+
+        let dr = generate_simc_input(&parsed, SimType::Droptimizer, Some(&base), Some(334))
+            .expect("droptimizer generation should succeed");
+
+        // Unenchanted head stays bare.
+        assert!(
+            dr.simc_body
+                .contains("profileset.\"drop_head_300001_Plain_Helm\"+=head=,id=300001,ilevel=334\n"),
+            "unenchanted head should remain bare:\n{}",
+            dr.simc_body
+        );
+        // Chest carries enchant_id=7364.
+        assert!(
+            dr.simc_body.contains(
+                "profileset.\"drop_chest_300002_Drop_Chest\"+=chest=,id=300002,ilevel=334,enchant_id=7364\n"
+            ),
+            "chest should carry enchant_id:\n{}",
+            dr.simc_body
+        );
+        // Unsocketed ring in finger1 carries enchant_id=7340, NO gem_id; finger2 stays bare.
+        assert!(
+            dr.simc_body.contains(
+                "profileset.\"drop_finger1_300003_Unsocketed_Ring\"+=finger1=,id=300003,ilevel=334,enchant_id=7340\n"
+            ),
+            "unsocketed ring in finger1 must carry enchant_id without gem_id:\n{}",
+            dr.simc_body
+        );
+        assert!(
+            dr.simc_body.contains(
+                "profileset.\"drop_finger2_300003_Unsocketed_Ring\"+=finger2=,id=300003,ilevel=334\n"
+            ),
+            "unenchanted finger2 should stay bare:\n{}",
+            dr.simc_body
+        );
+        // Socketed ring (1 socket) in finger1 carries enchant_id=7340 AND only 1 gem_id=240983.
+        assert!(
+            dr.simc_body.contains(
+                "profileset.\"drop_finger1_300004_Socketed_Ring\"+=finger1=,id=300004,ilevel=334,enchant_id=7340,gem_id=240983\n"
+            ),
+            "socketed ring in finger1 should carry enchant_id and 1 gem_id:\n{}",
+            dr.simc_body
+        );
+        // Main hand carries enchant_id=7451; unenchanted off_hand stays bare.
+        assert!(
+            dr.simc_body.contains(
+                "profileset.\"drop_main_hand_300005_Drop_Dagger\"+=main_hand=,id=300005,ilevel=334,enchant_id=7451\n"
+            ),
+            "main_hand should carry enchant_id:\n{}",
+            dr.simc_body
+        );
+        assert!(
+            dr.simc_body.contains(
+                "profileset.\"drop_off_hand_300005_Drop_Dagger\"+=off_hand=,id=300005,ilevel=334\n"
+            ),
+            "unenchanted off_hand should stay bare:\n{}",
+            dr.simc_body
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s3_blocks_duplicate_rings_and_trinkets_across_paired_slots_while_allowing_own_slot_upgrade() {
+        let profile = r#"
+rogue="Nemreaper"
+level=90
+spec=subtlety
+finger1=,id=1001,ilevel=320
+finger2=,id=1002,ilevel=320
+trinket1=,id=2001,ilevel=320
+trinket2=,id=2002,ilevel=320
+# Upgrade Trinket X (334)
+# trinket1=,id=2002,ilevel=334
+# Duplicate Ring A Copy 1 (334)
+# finger1=,id=1003,ilevel=334
+# Duplicate Ring A Copy 2 (328)
+# finger1=,id=1003,ilevel=328
+# Back Upgrade (334)
+# back=,id=3001,ilevel=334
+"#;
+        let parsed = parse_simc_text(profile).unwrap();
+
+        // 1. Top Gear Pass 1: trinket 2002 is equipped in trinket2 -> must NOT be placed in trinket1,
+        //    MUST still be placed in trinket2 (higher ilvl replacement in its own slot).
+        let tg = generate_simc_input(&parsed, SimType::TopGear, None, None).unwrap();
+        assert!(
+            !tg.simc_body.contains("+=trinket1=,id=2002"),
+            "Top Gear must not duplicate equipped trinket2 in trinket1:\n{}",
+            tg.simc_body
+        );
+        assert!(
+            tg.simc_body.contains("+=trinket2=,id=2002,ilevel=334"),
+            "Top Gear must allow upgrading trinket2 in its own slot:\n{}",
+            tg.simc_body
+        );
+
+        // 2. Top Gear Pass 2 combo: two different bag indices holding the same item_id (1003)
+        //    must NEVER be combined into finger1 + finger2 simultaneously.
+        let stage = engine::simc_json::parse_stage(
+            r#"{
+                "version": "1210-01",
+                "sim": {
+                    "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                    "players": [{
+                        "name": "Nemreaper",
+                        "specialization": "Subtlety Rogue",
+                        "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } }
+                    }],
+                    "profilesets": {
+                        "results": [
+                            { "name": "bag_finger1_1_Duplicate_Ring_A_Copy_1", "mean": 103000.0, "mean_stddev": 50.0 },
+                            { "name": "bag_finger2_2_Duplicate_Ring_A_Copy_2", "mean": 102000.0, "mean_stddev": 50.0 },
+                            { "name": "bag_back_3_Back_Upgrade", "mean": 101500.0, "mean_stddev": 50.0 }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let pass2 = build_top_gear_combo_pass(&parsed, &tg.meta, &[(Tag::T1, stage)], 4, 12)
+            .expect("expected combo with back + finger1");
+        assert!(pass2.simc_body.contains("+=finger1=,id=1003"));
+        assert!(
+            !pass2.simc_body.contains("+=finger2=,id=1003"),
+            "Pass 2 combo must not put same item_id 1003 in both rings:\n{}",
+            pass2.simc_body
+        );
+        assert!(pass2.simc_body.contains("+=back=,id=3001"));
+
+        // 3. Droptimizer: equipped trinket2=2002 must not generate trinket1=2002,
+        //    but MUST generate trinket2=2002 at higher target ilvl.
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_s3_drop_dedupe_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("rb_instances.json"),
+            r#"[{"id":2001,"name":"Test Raid","type":"raid","encounters":[{"id":3001,"name":"Boss"}]}]"#,
+        )
+        .unwrap();
+        fs::write(
+            base.join("rb_equippable-items.json"),
+            r#"[{"id":2002,"name":"Equipped Trinket X","itemClass":4,"itemSubClass":0,"inventoryType":12,"specs":[261],"stats":[{"id":3}],"sources":[{"instanceId":2001,"encounterId":3001}]}]"#,
+        )
+        .unwrap();
+        let dr = generate_simc_input(&parsed, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert_eq!(dr.profileset_count, 1);
+        assert!(!dr.simc_body.contains("+=trinket1=,id=2002"));
+        assert!(dr.simc_body.contains("+=trinket2=,id=2002,ilevel=334"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s4_non_latin_and_accented_names_parse_and_do_not_collide_while_ascii_is_unchanged() {
+        // Pure ASCII slugs stay 100% identical.
+        assert_eq!(safe_slug("Nemreaper").unwrap(), "nemreaper");
+        assert_eq!(safe_slug("Sub_Trickster-1").unwrap(), "sub_trickster_1");
+        assert_eq!(safe_slug("frost_Nemreaper").unwrap(), "frost_nemreaper");
+
+        // Cyrillic, Hangul, Chinese, and accented names produce valid distinct slugs.
+        let cyr_a = safe_slug("Артас").unwrap();
+        let cyr_b = safe_slug("Сильвана").unwrap();
+        let kor_a = safe_slug("아서스").unwrap();
+        let kor_b = safe_slug("실바나스").unwrap();
+        let zh = safe_slug("暗影猎手").unwrap();
+        let acc_a = safe_slug("José").unwrap();
+        let acc_b = safe_slug("Jösé").unwrap();
+        let plain = safe_slug("Jose").unwrap();
+        assert_ne!(cyr_a, cyr_b);
+        assert_ne!(kor_a, kor_b);
+        assert_ne!(cyr_a, kor_a);
+        assert_ne!(cyr_a, zh);
+        assert_ne!(acc_a, acc_b);
+        assert_ne!(acc_a, plain);
+        assert_eq!(plain, "jose");
+
+        // Prefix + non-Latin names do not collapse to just the spec prefix.
+        let frost_a = safe_slug("frost_Артас").unwrap();
+        let frost_b = safe_slug("frost_Сильвана").unwrap();
+        assert!(frost_a.starts_with("frost_"));
+        assert!(frost_b.starts_with("frost_"));
+        assert_ne!(frost_a, frost_b);
+        assert_ne!(frost_a, "frost");
+
+        // Full /simc profiles with Cyrillic and Hangul names parse cleanly.
+        let p_cyr = parse_simc_text(
+            "deathknight=\"Артас\"\nlevel=90\nspec=frost\nhead=,id=12345,ilevel=334\n",
+        )
+        .unwrap();
+        assert_eq!(p_cyr.character_name, "Артас");
+        let p_kor = parse_simc_text(
+            "deathknight=\"아서스\"\nlevel=90\nspec=frost\nhead=,id=12345,ilevel=334\n",
+        )
+        .unwrap();
+        assert_eq!(p_kor.character_name, "아서스");
+        assert_ne!(p_cyr.char_slug().unwrap(), p_kor.char_slug().unwrap());
+    }
+
+    #[test]
+    fn s6_devourer_demon_hunter_uses_intellect_not_agility() {
+        let dev_stats = spec_primary_stats("demonhunter", "devourer");
+        assert!(dev_stats.contains(&5), "Devourer DH must accept Intellect (5)");
+        assert!(!dev_stats.contains(&3), "Devourer DH must not accept Agility (3)");
+
+        let havoc_stats = spec_primary_stats("demonhunter", "havoc");
+        assert!(havoc_stats.contains(&3));
+        assert!(!havoc_stats.contains(&5));
+
+        let parsed = parse_simc_text(
+            "demonhunter=\"Voidblade\"\nlevel=90\nspec=devourer\nhead=,id=100,ilevel=330\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.full_spec_display(), "Devourer Demon Hunter");
+        assert_eq!(engine::ksl::spec_id(&parsed.full_spec_display()), Some(1480));
+
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_s6_devourer_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("rb_instances.json"),
+            r#"[{"id":2001,"name":"Test Raid","type":"raid","encounters":[{"id":3001,"name":"Boss"}]}]"#,
+        )
+        .unwrap();
+        fs::write(
+            base.join("rb_equippable-items.json"),
+            r#"[
+                {"id":400001,"name":"Void Int Trinket","itemClass":4,"itemSubClass":0,"inventoryType":12,"specs":[1480],"stats":[{"id":5}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":400002,"name":"Agi Only Trinket","itemClass":4,"itemSubClass":0,"inventoryType":12,"specs":[577],"stats":[{"id":3}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":400003,"name":"Int Leather Helm","itemClass":4,"itemSubClass":2,"inventoryType":1,"stats":[{"id":5}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":400004,"name":"Agi Only Leather Helm","itemClass":4,"itemSubClass":2,"inventoryType":1,"stats":[{"id":3}],"sources":[{"instanceId":2001,"encounterId":3001}]}
+            ]"#,
+        )
+        .unwrap();
+        let dr = generate_simc_input(&parsed, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(dr.simc_body.contains("id=400001"), "Devourer should get spec 1480 trinket");
+        assert!(!dr.simc_body.contains("id=400002"), "Devourer should skip Havoc-only trinket");
+        assert!(dr.simc_body.contains("id=400003"), "Devourer should get Intellect leather");
+        assert!(!dr.simc_body.contains("id=400004"), "Devourer should skip Agility-only leather");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s7_droptimizer_handles_shields_caster_offhands_dual_wield_and_2h_offhand_clear() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_s7_weapons_offhands_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("rb_instances.json"),
+            r#"[{"id":2001,"name":"Test Raid","type":"raid","encounters":[{"id":3001,"name":"Boss"}]}]"#,
+        )
+        .unwrap();
+        fs::write(
+            base.join("rb_equippable-items.json"),
+            r#"[
+                {"id":500001,"name":"Aegis Shield","itemClass":4,"itemSubClass":6,"inventoryType":14,"stats":[{"id":4},{"id":5}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":500002,"name":"Arcane Tome","itemClass":4,"itemSubClass":0,"inventoryType":23,"stats":[{"id":5}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":500003,"name":"Shadow Dagger","itemClass":2,"itemSubClass":15,"inventoryType":13,"stats":[{"id":3}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":500004,"name":"Offhand Fang","itemClass":2,"itemSubClass":15,"inventoryType":22,"stats":[{"id":3}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":500005,"name":"Great Staff","itemClass":2,"itemSubClass":10,"inventoryType":17,"stats":[{"id":5}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":500006,"name":"Titan Greatsword","itemClass":2,"itemSubClass":8,"inventoryType":17,"stats":[{"id":4}],"sources":[{"instanceId":2001,"encounterId":3001}]}
+            ]"#,
+        )
+        .unwrap();
+
+        // 1. Protection Warrior gets Shield in off_hand, not caster Tome.
+        let prot = parse_simc_text(
+            "warrior=\"Tank\"\nlevel=90\nspec=protection\nmain_hand=,id=10,ilevel=330\noff_hand=,id=11,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_prot = generate_simc_input(&prot, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(dr_prot.simc_body.contains("+=off_hand=,id=500001,ilevel=334"));
+        assert!(!dr_prot.simc_body.contains("id=500002"));
+
+        // 2. Caster (Arcane Mage) gets Arcane Tome in off_hand AND Great Staff clears off_hand=empty.
+        let mage = parse_simc_text(
+            "mage=\"Wiz\"\nlevel=90\nspec=arcane\nmain_hand=,id=20,ilevel=330\noff_hand=,id=21,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_mage = generate_simc_input(&mage, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(dr_mage.simc_body.contains("+=off_hand=,id=500002,ilevel=334"));
+        assert!(!dr_mage.simc_body.contains("id=500001"));
+        assert!(dr_mage.simc_body.contains("+=main_hand=,id=500005,ilevel=334\n"));
+        assert!(dr_mage.simc_body.contains("profileset.\"drop_main_hand_500005_Great_Staff\"+=off_hand=empty\n"));
+
+        // 3. Rogue gets 1H dagger in BOTH main_hand and off_hand, plus inv 22 off-hand dagger in off_hand.
+        let rogue = parse_simc_text(
+            "rogue=\"Stab\"\nlevel=90\nspec=subtlety\nmain_hand=,id=30,ilevel=330\noff_hand=,id=31,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_rogue = generate_simc_input(&rogue, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(dr_rogue.simc_body.contains("+=main_hand=,id=500003,ilevel=334"));
+        assert!(dr_rogue.simc_body.contains("+=off_hand=,id=500003,ilevel=334"));
+        assert!(dr_rogue.simc_body.contains("+=off_hand=,id=500004,ilevel=334"));
+        assert!(!dr_rogue.simc_body.contains("+=main_hand=,id=500004"));
+
+        // 4. 2H spec (Arms Warrior) clears off_hand=empty, whereas Fury Warrior keeps off_hand and tries both hands.
+        let arms = parse_simc_text(
+            "warrior=\"ArmsGuy\"\nlevel=90\nspec=arms\nmain_hand=,id=40,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_arms = generate_simc_input(&arms, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(dr_arms.simc_body.contains("+=main_hand=,id=500006,ilevel=334\n"));
+        assert!(dr_arms.simc_body.contains("profileset.\"drop_main_hand_500006_Titan_Greatsword\"+=off_hand=empty\n"));
+        assert!(!dr_arms.simc_body.contains("+=off_hand=,id=500006"));
+
+        let fury = parse_simc_text(
+            "warrior=\"FuryGuy\"\nlevel=90\nspec=fury\nmain_hand=,id=40,ilevel=330\noff_hand=,id=41,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_fury = generate_simc_input(&fury, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(dr_fury.simc_body.contains("+=main_hand=,id=500006,ilevel=334\n"));
+        assert!(dr_fury.simc_body.contains("+=off_hand=,id=500006,ilevel=334\n"));
+        assert!(!dr_fury.simc_body.contains("off_hand=empty"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s7_f1_skips_offhand_candidates_when_2h_equipped_and_keeps_1h_oh_and_fury() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_s7_f1_2h_guard_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("rb_instances.json"),
+            r#"[{"id":2001,"name":"Test Raid","type":"raid","encounters":[{"id":3001,"name":"Boss"}]}]"#,
+        )
+        .unwrap();
+        // Includes both current-season drops AND older/crafted weapons (empty sources) so
+        // main_hand lookup verifies inventoryType across the full Raidbots item table.
+        fs::write(
+            base.join("rb_equippable-items.json"),
+            r#"[
+                {"id":251191,"name":"Luminescent Sprout","itemClass":4,"itemSubClass":0,"inventoryType":23,"stats":[{"id":5}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":600001,"name":"Aegis Shield","itemClass":4,"itemSubClass":6,"inventoryType":14,"stats":[{"id":4},{"id":5}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":600002,"name":"Frost Staff","itemClass":2,"itemSubClass":10,"inventoryType":17,"stats":[{"id":5}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":600003,"name":"Old Crafted Staff","itemClass":2,"itemSubClass":10,"inventoryType":17,"stats":[{"id":5}],"sources":[]},
+                {"id":600004,"name":"Agi Polearm","itemClass":2,"itemSubClass":6,"inventoryType":17,"stats":[{"id":3}],"sources":[]},
+                {"id":600005,"name":"Agi 1H Sword","itemClass":2,"itemSubClass":7,"inventoryType":13,"stats":[{"id":3}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":600006,"name":"Str 2H Greatsword","itemClass":2,"itemSubClass":8,"inventoryType":17,"stats":[{"id":4}],"sources":[{"instanceId":2001,"encounterId":3001}]},
+                {"id":600007,"name":"Str 1H Sword","itemClass":2,"itemSubClass":7,"inventoryType":13,"stats":[{"id":4}],"sources":[{"instanceId":2001,"encounterId":3001}]}
+            ]"#,
+        )
+        .unwrap();
+
+        // 1. Staff Frost Mage (known 2H staff equipped, no off-hand): must NOT generate Luminescent Sprout off-hand.
+        let staff_mage = parse_simc_text(
+            "mage=\"Frosty\"\nlevel=90\nspec=frost\nmain_hand=,id=600003,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_mage = generate_simc_input(&staff_mage, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(
+            !dr_mage.simc_body.contains("+=off_hand=,id=251191"),
+            "Staff Frost Mage must not combine 2H staff with off-hand:\n{}",
+            dr_mage.simc_body
+        );
+        assert!(
+            dr_mage.simc_body.contains("+=main_hand=,id=600002,ilevel=334\n"),
+            "Staff Frost Mage must still get 2H staff upgrades:\n{}",
+            dr_mage.simc_body
+        );
+
+        // 2. 2H Windwalker Monk (2H polearm equipped, no off-hand): must NOT generate 1H off_hand candidates.
+        let ww_2h = parse_simc_text(
+            "monk=\"Punchy\"\nlevel=90\nspec=windwalker\nmain_hand=,id=600004,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_ww = generate_simc_input(&ww_2h, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(
+            !dr_ww.simc_body.contains("+=off_hand=,id=")
+                && !dr_ww.meta.iter().any(|m| m.slot == "off_hand"),
+            "2H Windwalker must not generate 1H off_hand candidates:\n{}",
+            dr_ww.simc_body
+        );
+        assert!(dr_ww.simc_body.contains("+=main_hand=,id=600005,ilevel=334"));
+
+        // 3. 2H Frost Death Knight (2H greatsword equipped, no off-hand): must NOT generate 1H off_hand candidates.
+        let dk_2h = parse_simc_text(
+            "deathknight=\"Arthas\"\nlevel=90\nspec=frost\nmain_hand=,id=600006,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_dk = generate_simc_input(&dk_2h, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(
+            !dr_dk.simc_body.contains("+=off_hand=,id=")
+                && !dr_dk.meta.iter().any(|m| m.slot == "off_hand"),
+            "2H Frost DK must not generate 1H off_hand candidates:\n{}",
+            dr_dk.simc_body
+        );
+        assert!(dr_dk.simc_body.contains("+=main_hand=,id=600007,ilevel=334"));
+        assert!(dr_dk.simc_body.contains("+=main_hand=,id=600006,ilevel=334"));
+
+        // 4. Unknown/crafted 2H weapon ID (not in Raidbots data) with empty off_hand: safely skips off_hand candidates.
+        let unknown_mh_mage = parse_simc_text(
+            "mage=\"Crafted\"\nlevel=90\nspec=frost\nmain_hand=,id=999999,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_unk = generate_simc_input(&unknown_mh_mage, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(
+            !dr_unk.simc_body.contains("+=off_hand=,id=")
+                && !dr_unk.meta.iter().any(|m| m.slot == "off_hand"),
+            "Unknown main_hand with empty off_hand must conservatively skip off_hand drops:\n{}",
+            dr_unk.simc_body
+        );
+
+        let unknown_mh_dk = parse_simc_text(
+            "deathknight=\"CraftedDK\"\nlevel=90\nspec=frost\nmain_hand=,id=999998,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_unk_dk = generate_simc_input(&unknown_mh_dk, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(
+            !dr_unk_dk.simc_body.contains("+=off_hand=,id=")
+                && !dr_unk_dk.meta.iter().any(|m| m.slot == "off_hand")
+        );
+
+        // 5. Dual-wield Frost DK (1H + 1H equipped) and confirmed-1H Frost DK still generate off_hand candidates.
+        let dk_dw = parse_simc_text(
+            "deathknight=\"DualDK\"\nlevel=90\nspec=frost\nmain_hand=,id=999997,ilevel=330\noff_hand=,id=999996,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_dk_dw = generate_simc_input(&dk_dw, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(dr_dk_dw.simc_body.contains("+=main_hand=,id=600007,ilevel=334"));
+        assert!(dr_dk_dw.simc_body.contains("+=off_hand=,id=600007,ilevel=334"));
+
+        let dk_confirmed_1h = parse_simc_text(
+            "deathknight=\"OneHandDK\"\nlevel=90\nspec=frost\nmain_hand=,id=600007,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_dk_1h = generate_simc_input(&dk_confirmed_1h, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(dr_dk_1h.simc_body.contains("+=off_hand=,id=600007,ilevel=334"));
+
+        // 6. 1H + Off-hand caster, Prot Warrior with 1H + Shield, and Fury Warrior (even without off_hand) still get off_hand candidates.
+        let caster_1h_oh = parse_simc_text(
+            "mage=\"WandMage\"\nlevel=90\nspec=frost\nmain_hand=,id=999995,ilevel=330\noff_hand=,id=999994,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_caster_oh = generate_simc_input(&caster_1h_oh, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(dr_caster_oh.simc_body.contains("+=off_hand=,id=251191,ilevel=334"));
+
+        let prot = parse_simc_text(
+            "warrior=\"Tank\"\nlevel=90\nspec=protection\nmain_hand=,id=999993,ilevel=330\noff_hand=,id=999992,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_prot = generate_simc_input(&prot, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(dr_prot.simc_body.contains("+=off_hand=,id=600001,ilevel=334"));
+
+        let fury_2h_no_oh = parse_simc_text(
+            "warrior=\"Fury\"\nlevel=90\nspec=fury\nmain_hand=,id=600006,ilevel=330\n",
+        )
+        .unwrap();
+        let dr_fury = generate_simc_input(&fury_2h_no_oh, SimType::Droptimizer, Some(&base), Some(334)).unwrap();
+        assert!(dr_fury.simc_body.contains("+=main_hand=,id=600006,ilevel=334"));
+        assert!(dr_fury.simc_body.contains("+=off_hand=,id=600006,ilevel=334"));
+        assert!(!dr_fury.simc_body.contains("off_hand=empty"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s12_lossy_line_reader_keeps_lines_after_invalid_utf8_bytes() {
+        let data: &[u8] = b"first valid line\nbad \xff\xfe bytes\r\nthird valid line\nfourth without newline";
+        let mut lines = Vec::new();
+        drain_lossy_lines(data, |l| lines.push(l));
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "first valid line");
+        assert!(lines[1].starts_with("bad "));
+        assert!(lines[1].contains('\u{FFFD}'));
+        assert!(lines[1].ends_with(" bytes"));
+        assert_eq!(lines[2], "third valid line");
+        assert_eq!(lines[3], "fourth without newline");
     }
 }
