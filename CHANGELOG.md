@@ -2,6 +2,25 @@
 
 All notable changes to **Nem Sim Coach** are documented in this file.
 
+## [0.7.2] - 2026-12-24
+
+### Accuracy & Engine
+- Scoped ranking to each report's own stage set so items missing the active ranking stage display as unsimmed and sort last on load and focus switches.
+- Fixed `Focus::Both` error propagation so reports with only a 2T or 3T encounter do not understate combined error.
+- Enforced strict `.simc` input-definition resolution (`best_for` precedence) so imports without a matching `.simc` prefer their own overrides and never borrow partial or tied profiles from other runs.
+- Consolidated multi-word spec slug and alias handling so Beast Mastery Hunter resolves consistently across Raidbots imports and the local sim runner.
+
+### Reliability & Hardening
+- Closed cancel-versus-commit races with atomic rollback protection so cancelled runs and Raidbots imports write nothing and failed commits restore prior files.
+- Attached local SimulationCraft child processes to a Windows Job Object (`KILL_ON_JOB_CLOSE`) and added automatic cleanup of stale staging directories.
+- Switched unsuffixed local Raidbots imports to content-hashed identifiers and merged metadata and `.simc` inputs across suffixed sibling stages.
+- Hardened run-cache invalidation for `candidates.json` and `.simc` edits and prevented parse errors from being cached as empty results.
+- Preserved the active character selection across background snapshot inserts and removals, falling back cleanly if the selected character is deleted.
+- Surfaced explicit warning toasts with log tails when Top Gear Pass 2 falls back to Pass 1 results, and hardened live progress bar streaming with bounded line caps.
+
+### Performance
+- Added selective Simbot scanning, lazy `ItemDb` loading, preserved Raidbots stage caches with shared `Arc` reuse, visible-run refocusing, farm-target caching, and throttled `simc` readiness checks.
+
 ## [0.7.1] - 2026-12-23
 
 ### Performance

@@ -84,10 +84,12 @@ pub enum Msg {
 }
 
 /// Immediate reload wake handle so completed sims, Raidbots imports, and newly downloaded
-/// Raidbots item data refresh without polling lag.
+/// Raidbots item data refresh without polling lag, plus read access to the loader's shared
+/// Raidbots `ItemDb` so importers avoid re-parsing the 53 MB JSON.
 #[derive(Clone)]
 pub struct ReloadHandle {
     state: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    shared_raidbots: Arc<Mutex<Option<Arc<ItemDb>>>>,
 }
 
 impl ReloadHandle {
@@ -101,16 +103,26 @@ impl ReloadHandle {
             cvar.notify_all();
         }
     }
+
+    /// Returns a cheap `Arc` clone of the background loader's Raidbots `ItemDb`, if loaded.
+    pub fn raidbots_db(&self) -> Option<Arc<ItemDb>> {
+        self.shared_raidbots
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone))
+    }
 }
 
 /// Starts the loader thread and returns the message receiver plus an immediate reload trigger.
 pub fn start(root: PathBuf, ctx: eframe::egui::Context) -> (Receiver<Msg>, ReloadHandle) {
     let (tx, rx) = channel();
     let state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let shared_raidbots = Arc::new(Mutex::new(None));
     let handle = ReloadHandle {
         state: state.clone(),
+        shared_raidbots: shared_raidbots.clone(),
     };
-    std::thread::spawn(move || run_loop(root, tx, ctx, state));
+    std::thread::spawn(move || run_loop(root, tx, ctx, state, shared_raidbots));
     (rx, handle)
 }
 
@@ -122,12 +134,17 @@ fn file_stamp(p: &Path) -> FileStamp {
         .unwrap_or((SystemTime::UNIX_EPOCH, 0))
 }
 
-fn stamp(run: &Run) -> Vec<FileStamp> {
-    let mut v: Vec<FileStamp> = run.stages.values().map(|p| file_stamp(p)).collect();
-    if let Some(m) = &run.meta {
-        v.push(file_stamp(m));
-    }
-    v
+fn optional_file_stamp(p: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(p).ok()?;
+    meta.is_file()
+        .then(|| (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len()))
+}
+
+fn stages_stamp(run: &Run) -> Vec<(Tag, FileStamp)> {
+    run.stages
+        .iter()
+        .map(|(tag, p)| (*tag, file_stamp(p)))
+        .collect()
 }
 
 fn inputs_dir_stamp(dir: &Path) -> Vec<(String, FileStamp)> {
@@ -144,29 +161,101 @@ fn inputs_dir_stamp(dir: &Path) -> Vec<(String, FileStamp)> {
     out
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReportStamp {
+    stages: Vec<(Tag, FileStamp)>,
+    meta: Option<FileStamp>,
+    inputs: Vec<(String, FileStamp)>,
+    candidates: Option<FileStamp>,
+}
+
 #[derive(Default)]
 struct LoaderState {
-    db_by_char: HashMap<String, ItemDb>,
-    raidbots: Option<ItemDb>,
-    // (<class>/<char>, run_id) -> (stamp, report)
-    cache: HashMap<(String, String), (Vec<FileStamp>, Report)>,
-    // (<class>/<char>, run_id) -> (stamp, parsed stages, stage errors)
-    stages_cache: HashMap<(String, String), (Vec<FileStamp>, BTreeMap<Tag, Stage>, Vec<String>)>,
+    // <class>/<char> -> (candidates.json stamp, merged ItemDb)
+    db_by_char: HashMap<String, (Option<FileStamp>, ItemDb)>,
+    // Characters whose last `candidates.json` parse failed (never cached as empty; retried next poll).
+    failed_candidates: HashSet<String>,
+    // Input directories whose last `.simc` load had an I/O read error (retried next poll).
+    failed_inputs_dirs: HashSet<PathBuf>,
+    raidbots: Option<Arc<ItemDb>>,
+    // (<class>/<char>, run_id) -> (full stamp, shared Arc<RunData>)
+    cache: HashMap<(String, String), (ReportStamp, Arc<RunData>)>,
+    // (<class>/<char>, run_id) -> (stages-only stamp, parsed stages, stage errors)
+    stages_cache: HashMap<(String, String), (Vec<(Tag, FileStamp)>, BTreeMap<Tag, Stage>, Vec<String>)>,
     inputs_cache: HashMap<PathBuf, (Vec<(String, FileStamp)>, Inputs)>,
-    last_keys: BTreeMap<(String, String), Vec<FileStamp>>,
+    last_keys: BTreeMap<(String, String), ReportStamp>,
     has_emitted: bool,
+    #[cfg(test)]
+    stage_parse_count: usize,
+    #[cfg(test)]
+    report_build_count: usize,
 }
 
 impl LoaderState {
+    fn apply_raidbots_db(&mut self, rb: Arc<ItemDb>) {
+        self.db_by_char.clear();
+        self.raidbots = Some(rb);
+        self.cache.clear();
+    }
+
     fn poll_once(&mut self, root: &Path, force_emit: bool) -> Option<Snapshot> {
         let chars = runs::discover(root);
-        let mut current_keys: BTreeMap<(String, String), Vec<FileStamp>> = BTreeMap::new();
+
+        // Compute per-directory `.simc` stamps and per-character `candidates.json` stamps once per poll.
+        let mut dir_stamps: HashMap<PathBuf, Vec<(String, FileStamp)>> = HashMap::new();
+        let mut cand_stamps: HashMap<String, Option<FileStamp>> = HashMap::new();
+        let mut current_keys: BTreeMap<(String, String), ReportStamp> = BTreeMap::new();
         for ch in &chars {
+            let cand_st = optional_file_stamp(&ch.sims_dir().join("candidates.json"));
+            cand_stamps.insert(ch.key.clone(), cand_st);
             for run in &ch.runs {
-                current_keys.insert((ch.key.clone(), run.id.clone()), stamp(run));
+                let in_st = dir_stamps
+                    .entry(run.dir.clone())
+                    .or_insert_with(|| inputs_dir_stamp(&run.dir))
+                    .clone();
+                let rep_st = ReportStamp {
+                    stages: stages_stamp(run),
+                    meta: run.meta.as_deref().map(file_stamp),
+                    inputs: in_st,
+                    candidates: cand_st,
+                };
+                current_keys.insert((ch.key.clone(), run.id.clone()), rep_st);
             }
         }
-        let changed = !self.has_emitted || force_emit || current_keys != self.last_keys;
+
+        // Retry any previously failed candidates.json or .simc reads even if mtime+size matched.
+        let mut retry_recovered = false;
+        let mut prefetched_cands: HashMap<String, ItemDb> = HashMap::new();
+        if !self.failed_candidates.is_empty() {
+            for ch in &chars {
+                if !self.failed_candidates.contains(&ch.key) {
+                    continue;
+                }
+                let cand_path = ch.sims_dir().join("candidates.json");
+                if !cand_path.is_file() {
+                    retry_recovered = true;
+                } else if let Ok(db) = ItemDb::from_candidates(&cand_path) {
+                    prefetched_cands.insert(ch.key.clone(), db);
+                    retry_recovered = true;
+                }
+            }
+        }
+        let mut prefetched_inputs: HashMap<PathBuf, Inputs> = HashMap::new();
+        if !self.failed_inputs_dirs.is_empty() {
+            for dir in dir_stamps.keys() {
+                if !self.failed_inputs_dirs.contains(dir) {
+                    continue;
+                }
+                let (inputs, had_err) = Inputs::load_checked(dir);
+                if !had_err {
+                    prefetched_inputs.insert(dir.clone(), inputs);
+                    retry_recovered = true;
+                }
+            }
+        }
+
+        let changed =
+            !self.has_emitted || force_emit || retry_recovered || current_keys != self.last_keys;
         if !changed {
             return None;
         }
@@ -177,71 +266,160 @@ impl LoaderState {
         let active_chars: HashSet<&str> = chars.iter().map(|c| c.key.as_str()).collect();
         self.db_by_char
             .retain(|k, _| active_chars.contains(k.as_str()));
+        self.failed_candidates
+            .retain(|k| active_chars.contains(k.as_str()));
         let active_dirs: HashSet<&Path> = chars
             .iter()
             .flat_map(|c| c.runs.iter().map(|r| r.dir.as_path()))
             .collect();
         self.inputs_cache
             .retain(|p, _| active_dirs.contains(p.as_path()));
+        self.failed_inputs_dirs
+            .retain(|p| active_dirs.contains(p.as_path()));
 
         let mut out = Vec::with_capacity(chars.len());
         for ch in &chars {
-            let db = self.db_by_char.entry(ch.key.clone()).or_insert_with(|| {
-                let mut db = ItemDb::from_candidates(&ch.sims_dir().join("candidates.json"))
-                    .unwrap_or_default();
-                if let Some(rb) = &self.raidbots {
-                    db.merge(rb.clone());
+            let cand_st = cand_stamps.get(&ch.key).copied().flatten();
+            let db_cached_ok = self
+                .db_by_char
+                .get(&ch.key)
+                .is_some_and(|(st, _)| *st == cand_st)
+                && !self.failed_candidates.contains(&ch.key);
+
+            let mut fallback_db: Option<ItemDb> = None;
+            let mut char_cand_failed = false;
+            if !db_cached_ok {
+                match cand_st {
+                    None => {
+                        let mut db = ItemDb::default();
+                        if let Some(rb) = &self.raidbots {
+                            db.merge((**rb).clone());
+                        }
+                        self.failed_candidates.remove(&ch.key);
+                        self.db_by_char.insert(ch.key.clone(), (None, db));
+                    }
+                    Some(_) => {
+                        let res = if let Some(prefetched) = prefetched_cands.remove(&ch.key) {
+                            Ok(prefetched)
+                        } else {
+                            ItemDb::from_candidates(&ch.sims_dir().join("candidates.json"))
+                        };
+                        match res {
+                            Ok(mut db) => {
+                                if let Some(rb) = &self.raidbots {
+                                    db.merge((**rb).clone());
+                                }
+                                self.failed_candidates.remove(&ch.key);
+                                self.db_by_char.insert(ch.key.clone(), (cand_st, db));
+                            }
+                            Err(_) => {
+                                // Never cache a candidates.json parse error as empty!
+                                char_cand_failed = true;
+                                self.db_by_char.remove(&ch.key);
+                                self.failed_candidates.insert(ch.key.clone());
+                                let mut tmp = ItemDb::default();
+                                if let Some(rb) = &self.raidbots {
+                                    tmp.merge((**rb).clone());
+                                }
+                                fallback_db = Some(tmp);
+                            }
+                        }
+                    }
                 }
-                db
-            });
+            }
+            let db: &ItemDb = match &fallback_db {
+                Some(tmp) => tmp,
+                None => &self.db_by_char[&ch.key].1,
+            };
+
             let mut runs_out = Vec::with_capacity(ch.runs.len());
             for run in &ch.runs {
                 let key = (ch.key.clone(), run.id.clone());
-                let st = current_keys
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_else(|| stamp(run));
-                let fresh = self.cache.get(&key).is_some_and(|(s, _)| *s == st);
-                if !fresh {
-                    let dir_st = inputs_dir_stamp(&run.dir);
-                    let ok = self
+                let rep_st = current_keys[&key].clone();
+                let fresh = !char_cand_failed
+                    && !self.failed_inputs_dirs.contains(&run.dir)
+                    && self.cache.get(&key).is_some_and(|(s, _)| *s == rep_st);
+                if fresh {
+                    runs_out.push(Arc::clone(&self.cache[&key].1));
+                    continue;
+                }
+
+                let dir_st = &rep_st.inputs;
+                let inputs_ok = !self.failed_inputs_dirs.contains(&run.dir)
+                    && self
                         .inputs_cache
                         .get(&run.dir)
-                        .is_some_and(|(m, _)| *m == dir_st);
-                    if !ok {
+                        .is_some_and(|(m, _)| m == dir_st);
+                let mut temp_inputs: Option<Inputs> = None;
+                let mut dir_had_err = false;
+                if !inputs_ok {
+                    let (loaded, had_err) =
+                        if let Some(prefetched) = prefetched_inputs.remove(&run.dir) {
+                            (prefetched, false)
+                        } else {
+                            Inputs::load_checked(&run.dir)
+                        };
+                    if had_err {
+                        dir_had_err = true;
+                        self.inputs_cache.remove(&run.dir);
+                        self.failed_inputs_dirs.insert(run.dir.clone());
+                        temp_inputs = Some(loaded);
+                    } else {
+                        self.failed_inputs_dirs.remove(&run.dir);
                         self.inputs_cache
-                            .insert(run.dir.clone(), (dir_st, Inputs::load(&run.dir)));
+                            .insert(run.dir.clone(), (dir_st.clone(), loaded));
                     }
-                    let inputs = &self.inputs_cache[&run.dir].1;
-                    let stages_fresh = self.stages_cache.get(&key).is_some_and(|(s, _, _)| *s == st);
-                    if !stages_fresh {
-                        let mut stages = BTreeMap::new();
-                        let mut stage_errors = Vec::new();
-                        for (tag, path) in &run.stages {
-                            match read_stage(path) {
-                                Ok(s) => {
-                                    stages.insert(*tag, s);
-                                }
-                                Err(e) => stage_errors.push(format!("{}: {e}", tag.long())),
-                            }
-                        }
-                        self.stages_cache
-                            .insert(key.clone(), (st.clone(), stages, stage_errors));
-                    }
-                    let (_, cached_stages, cached_errors) = &self.stages_cache[&key];
-                    let report = rank::build_from_stages(
-                        run,
-                        cached_stages.clone(),
-                        cached_errors.clone(),
-                        &Context { db, inputs },
-                        Focus::MPlus,
-                    );
-                    self.cache.insert(key.clone(), (st, report));
                 }
-                runs_out.push(Arc::new(RunData {
+                let inputs: &Inputs = match &temp_inputs {
+                    Some(tmp) => tmp,
+                    None => &self.inputs_cache[&run.dir].1,
+                };
+
+                let stages_fresh = self
+                    .stages_cache
+                    .get(&key)
+                    .is_some_and(|(s, _, _)| *s == rep_st.stages);
+                if !stages_fresh {
+                    #[cfg(test)]
+                    {
+                        self.stage_parse_count += 1;
+                    }
+                    let mut stages = BTreeMap::new();
+                    let mut stage_errors = Vec::new();
+                    for (tag, path) in &run.stages {
+                        match read_stage(path) {
+                            Ok(s) => {
+                                stages.insert(*tag, s);
+                            }
+                            Err(e) => stage_errors.push(format!("{}: {e}", tag.long())),
+                        }
+                    }
+                    self.stages_cache
+                        .insert(key.clone(), (rep_st.stages.clone(), stages, stage_errors));
+                }
+                let (_, cached_stages, cached_errors) = &self.stages_cache[&key];
+                #[cfg(test)]
+                {
+                    self.report_build_count += 1;
+                }
+                let report = rank::build_from_stages(
+                    run,
+                    cached_stages,
+                    cached_errors,
+                    &Context { db, inputs },
+                    Focus::MPlus,
+                );
+                let run_arc = Arc::new(RunData {
                     run: run.clone(),
-                    report: self.cache[&key].1.clone(),
-                }));
+                    report,
+                });
+                if !char_cand_failed && !dir_had_err {
+                    self.cache
+                        .insert(key.clone(), (rep_st, Arc::clone(&run_arc)));
+                } else {
+                    self.cache.remove(&key);
+                }
+                runs_out.push(run_arc);
             }
             out.push(CharData {
                 key: ch.key.clone(),
@@ -258,16 +436,62 @@ impl LoaderState {
     }
 }
 
+fn load_raidbots_into(
+    loader: &mut LoaderState,
+    root: &Path,
+    tx: &Sender<Msg>,
+    ctx: &eframe::egui::Context,
+    shared_raidbots: &Arc<Mutex<Option<Arc<ItemDb>>>>,
+) -> bool {
+    let dir = root.join("shared").join("raidbots");
+    if !(dir.join("rb_equippable-items.json").is_file() && dir.join("rb_instances.json").is_file())
+    {
+        return false;
+    }
+    let _ = tx.send(Msg::Status("Reading Raidbots item data…".into()));
+    ctx.request_repaint();
+    match ItemDb::from_raidbots(&dir) {
+        Ok(rb) => {
+            let rb_arc = Arc::new(rb);
+            if let Ok(mut g) = shared_raidbots.lock() {
+                *g = Some(Arc::clone(&rb_arc));
+            }
+            loader.apply_raidbots_db(rb_arc);
+            let _ = tx.send(Msg::Status(String::new()));
+            true
+        }
+        Err(e) => {
+            let _ = tx.send(Msg::Status(format!(
+                "Raidbots data not read ({e}); item names come from candidates.json"
+            )));
+            ctx.request_repaint();
+            false
+        }
+    }
+}
+
 fn run_loop(
     root: PathBuf,
     tx: Sender<Msg>,
     ctx: eframe::egui::Context,
     wake: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    shared_raidbots: Arc<Mutex<Option<Arc<ItemDb>>>>,
 ) {
+    // Sweep orphaned `.run-stage-<dead-pid>-*` directories from previous crashes off the UI thread.
+    let _ = crate::sim_runner::sweep_stale_staging_dirs(&root);
+
     let mut loader = LoaderState::default();
     let mut raidbots_tried = false;
     let mut force_emit = false;
     loop {
+        // After the initial fast startup snapshot, load refreshed Raidbots data BEFORE polling so
+        // reports are rebuilt once instead of twice (and `stages_cache`/`inputs_cache` stay warm).
+        if !raidbots_tried && loader.has_emitted {
+            raidbots_tried = true;
+            if load_raidbots_into(&mut loader, &root, &tx, &ctx, &shared_raidbots) {
+                force_emit = true;
+            }
+        }
         if let Some(snap) = loader.poll_once(&root, force_emit) {
             let _ = tx.send(Msg::Snapshot(snap));
             ctx.request_repaint();
@@ -275,28 +499,9 @@ fn run_loop(
         force_emit = false;
         if !raidbots_tried {
             raidbots_tried = true;
-            let dir = root.join("shared").join("raidbots");
-            if dir.join("rb_equippable-items.json").is_file()
-                && dir.join("rb_instances.json").is_file()
-            {
-                let _ = tx.send(Msg::Status("Reading Raidbots item data…".into()));
-                ctx.request_repaint();
-                match ItemDb::from_raidbots(&dir) {
-                    Ok(rb) => {
-                        loader.db_by_char.clear();
-                        loader.raidbots = Some(rb);
-                        loader.cache.clear();
-                        force_emit = true;
-                        let _ = tx.send(Msg::Status(String::new()));
-                        continue;
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Msg::Status(format!(
-                            "Raidbots data not read ({e}); item names come from candidates.json"
-                        )));
-                    }
-                }
-                ctx.request_repaint();
+            if load_raidbots_into(&mut loader, &root, &tx, &ctx, &shared_raidbots) {
+                force_emit = true;
+                continue;
             }
         }
         let (lock, cvar) = &*wake;
@@ -314,13 +519,11 @@ fn run_loop(
             g.0 = false;
             g.1 = false;
             if woke {
-                loader.inputs_cache.clear();
-                loader.stages_cache.clear();
+                // Keep `stages_cache` and `inputs_cache` warm — file stamps detect actual changes.
                 force_emit = true;
             }
             if reload_rb {
                 raidbots_tried = false;
-                loader.cache.clear();
             }
         }
     }
@@ -762,9 +965,7 @@ mod tests {
                 boss: None,
             },
         );
-        loader.db_by_char.clear();
-        loader.raidbots = Some(rb);
-        loader.cache.clear();
+        loader.apply_raidbots_db(Arc::new(rb));
 
         let snap2 = loader.poll_once(&root, true).expect("pass 2 with raidbots");
         assert!(snap2.raidbots);
@@ -779,6 +980,142 @@ mod tests {
         let snap3 = loader.poll_once(&root, false).expect("delete snapshot");
         assert!(snap3.chars.is_empty());
         assert!(loader.stages_cache.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p1_6_candidates_and_simc_edits_invalidate_cache_and_parse_error_never_cached_empty() {
+        let root = std::env::temp_dir().join(format!(
+            "nem_sim_coach_p1_6_cand_simc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let sims_dir = root.join("rogue").join("subtlety_nem").join("sims");
+        let stage_path = sims_dir.join("out").join("scan_1t.json");
+        std::fs::create_dir_all(stage_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &stage_path,
+            r#"{
+                "version": "1210-01",
+                "sim": {
+                    "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                    "players": [{
+                        "name": "Nem",
+                        "specialization": "Subtlety Rogue",
+                        "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } }
+                    }],
+                    "profilesets": {
+                        "results": [
+                            { "name": "ring_candidate", "mean": 104000.0, "mean_std_dev": 50.0 }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let simc_path = sims_dir.join("scan.simc");
+        let cand_path = sims_dir.join("candidates.json");
+        std::fs::write(&simc_path, "profileset.\"ring_candidate\"+=finger1=,id=158366,ilevel=334\n").unwrap();
+        std::fs::write(
+            &cand_path,
+            r#"[{"id":158366,"name":"Ring V1","source":"M+","boss":"Temple / Galvazzt"}]"#,
+        )
+        .unwrap();
+
+        let mut loader = LoaderState::default();
+        let snap1 = loader.poll_once(&root, false).expect("initial snapshot");
+        assert_eq!(snap1.chars[0].runs[0].report.rows[0].title, "Ring V1");
+
+        // 1. Editing candidates.json alone triggers reload without touching the stage JSON.
+        std::fs::write(
+            &cand_path,
+            r#"[{"id":158366,"name":"Ring Version Two","source":"M+","boss":"Temple / Galvazzt"}]"#,
+        )
+        .unwrap();
+        let snap2 = loader
+            .poll_once(&root, false)
+            .expect("candidates.json edit must trigger snapshot");
+        assert_eq!(snap2.chars[0].runs[0].report.rows[0].title, "Ring Version Two");
+
+        // 2. Editing .simc alone triggers reload without touching the stage JSON.
+        std::fs::write(
+            &simc_path,
+            "profileset.\"ring_candidate\"+=finger1=,id=158367,ilevel=341\n",
+        )
+        .unwrap();
+        let snap3 = loader
+            .poll_once(&root, false)
+            .expect(".simc edit must trigger snapshot");
+        assert_eq!(snap3.chars[0].runs[0].report.rows[0].item_id, Some(158367));
+
+        // 3. Parse error in candidates.json is NEVER cached as empty and recovers automatically.
+        std::fs::write(&cand_path, "{ broken json").unwrap();
+        let broken_mtime = std::fs::metadata(&cand_path).unwrap().modified().unwrap();
+        let _snap4 = loader.poll_once(&root, false).expect("corrupt candidates snapshot");
+        assert!(loader.failed_candidates.contains("rogue/subtlety_nem"));
+        assert!(!loader.db_by_char.contains_key("rogue/subtlety_nem"));
+        // Still broken -> no redundant snapshot churn.
+        assert!(loader.poll_once(&root, false).is_none());
+
+        // Fix candidates.json (even restoring the exact same mtime!) -> recovers cleanly.
+        std::fs::write(
+            &cand_path,
+            r#"[{"id":158367,"name":"Ring Recovered","source":"M+","boss":"Temple / Boss"}]"#,
+        )
+        .unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&cand_path).unwrap();
+        f.set_modified(broken_mtime).unwrap();
+        drop(f);
+
+        let snap5 = loader
+            .poll_once(&root, false)
+            .expect("fixing candidates.json must recover from parse failure");
+        assert_eq!(snap5.chars[0].runs[0].report.rows[0].title, "Ring Recovered");
+        assert!(!loader.failed_candidates.contains("rogue/subtlety_nem"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p2_1_and_p2_4_raidbots_refresh_preserves_stages_cache_and_reuses_unchanged_run_arcs() {
+        let root = std::env::temp_dir().join(format!(
+            "nem_sim_coach_p2_1_p2_4_arcs_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let out_dir = root.join("rogue").join("subtlety_nem").join("sims").join("out");
+        let run_a = out_dir.join("runa_1t.json");
+        let run_b = out_dir.join("runb_1t.json");
+        write_sample_stage(&run_a, "Nem", "Subtlety Rogue", 100_000.0);
+        write_sample_stage(&run_b, "Nem", "Subtlety Rogue", 110_000.0);
+
+        let mut loader = LoaderState::default();
+        let snap1 = loader.poll_once(&root, false).expect("snap1");
+        assert_eq!(loader.stage_parse_count, 2);
+        assert_eq!(loader.report_build_count, 2);
+        let run_a_arc1 = Arc::clone(snap1.chars[0].find("runa").unwrap());
+
+        // Modifying only run_b reuses run_a's Arc<RunData> without cloning or rebuilding it.
+        write_sample_stage(&run_b, "Nem", "Subtlety Rogue", 125_000.0);
+        let snap2 = loader.poll_once(&root, false).expect("snap2");
+        let run_a_arc2 = Arc::clone(snap2.chars[0].find("runa").unwrap());
+        assert!(
+            Arc::ptr_eq(&run_a_arc1, &run_a_arc2),
+            "unchanged run must reuse the exact same Arc<RunData>"
+        );
+        assert_eq!(loader.stage_parse_count, 3);
+        assert_eq!(loader.report_build_count, 3);
+
+        // Raidbots refresh rebuilds reports once each while keeping stages_cache warm (0 re-parses).
+        loader.apply_raidbots_db(Arc::new(ItemDb::default()));
+        let snap3 = loader.poll_once(&root, true).expect("snap3");
+        assert!(snap3.raidbots);
+        assert_eq!(
+            loader.stage_parse_count, 3,
+            "Raidbots refresh must NOT re-parse cached stages"
+        );
+        assert_eq!(loader.report_build_count, 5);
 
         let _ = std::fs::remove_dir_all(&root);
     }

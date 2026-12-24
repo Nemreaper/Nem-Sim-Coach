@@ -1288,70 +1288,83 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
 }
 
 fn draw_sim_progress_strip(app: &mut App, ui: &mut Ui) {
-    let prog = app.sim_ui.sim_progress.clone();
-    let (status_line, frac, log_tail) = match prog {
-        Some(p) => {
-            let mins = p.elapsed_secs / 60;
-            let secs = p.elapsed_secs % 60;
-            let line = format!(
-                "Stage {} of {} · {} · {:02}:{:02}",
-                p.stage_idx, p.stage_total, p.stage_label, mins, secs
-            );
-            let frac = if p.stage_total > 0 {
-                Some(((p.stage_idx.saturating_sub(1)) as f32 + 0.35) / p.stage_total as f32)
-            } else {
-                None
-            };
-            (line, frac, p.log_tail)
-        }
-        None => ("Starting SimulationCraft…".to_string(), None, Vec::new()),
-    };
+    let mut clicked_cancel = false;
+    let mut toggled_log = false;
+    let show_log_details = app.sim_ui.show_log_details;
 
-    Frame::new()
-        .fill(WELL)
-        .stroke(Stroke::new(1.0, BORDER_HI))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                let bar_w = (ui.available_width() - 96.0).max(160.0);
-                ui.vertical(|ui| {
-                    ui.set_width(bar_w);
-                    ui.label(RichText::new(status_line).font(mono(12.5)).color(INK));
-                    ui.add_space(5.0);
-                    draw_progress_bar(ui, bar_w, 8.0, frac);
+    {
+        let prog = app.sim_ui.sim_progress.as_ref();
+        let (status_line, frac, log_tail): (String, Option<f32>, &[String]) = match prog {
+            Some(p) => {
+                let mins = p.elapsed_secs / 60;
+                let secs = p.elapsed_secs % 60;
+                let line = format!(
+                    "Stage {} of {} · {} · {:02}:{:02}",
+                    p.stage_idx, p.stage_total, p.stage_label, mins, secs
+                );
+                let frac = if p.stage_total > 0 {
+                    Some(((p.stage_idx.saturating_sub(1)) as f32 + 0.35) / p.stage_total as f32)
+                } else {
+                    None
+                };
+                (line, frac, p.log_tail.as_slice())
+            }
+            None => ("Starting SimulationCraft…".to_string(), None, &[]),
+        };
+
+        Frame::new()
+            .fill(WELL)
+            .stroke(Stroke::new(1.0, BORDER_HI))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let bar_w = (ui.available_width() - 96.0).max(160.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(bar_w);
+                        ui.label(RichText::new(status_line).font(mono(12.5)).color(INK));
+                        ui.add_space(5.0);
+                        draw_progress_bar(ui, bar_w, 8.0, frac);
+                    });
+                    if cancel_btn(ui, copy::BTN_CANCEL).clicked() {
+                        clicked_cancel = true;
+                    }
                 });
-                if cancel_btn(ui, copy::BTN_CANCEL).clicked() {
-                    app.cancel_local_sim();
+                if !log_tail.is_empty() {
+                    ui.add_space(6.0);
+                    let toggle_lbl = if show_log_details {
+                        "Hide live log"
+                    } else {
+                        "Show live log"
+                    };
+                    if subtle_link_btn(ui, toggle_lbl).clicked() {
+                        toggled_log = true;
+                    }
+                    if show_log_details {
+                        egui::ScrollArea::vertical()
+                            .id_salt("sim_log_tail")
+                            .max_height(110.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(log_tail.join("\n"))
+                                        .font(mono(11.0))
+                                        .color(INK2),
+                                );
+                            });
+                    }
                 }
             });
-            if !log_tail.is_empty() {
-                ui.add_space(6.0);
-                let toggle_lbl = if app.sim_ui.show_log_details {
-                    "Hide live log"
-                } else {
-                    "Show live log"
-                };
-                if subtle_link_btn(ui, toggle_lbl).clicked() {
-                    app.sim_ui.show_log_details = !app.sim_ui.show_log_details;
-                }
-                if app.sim_ui.show_log_details {
-                    egui::ScrollArea::vertical()
-                        .id_salt("sim_log_tail")
-                        .max_height(110.0)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(log_tail.join("\n"))
-                                    .font(mono(11.0))
-                                    .color(INK2),
-                            );
-                        });
-                }
-            }
-        });
+    }
+
+    if toggled_log {
+        app.sim_ui.show_log_details = !app.sim_ui.show_log_details;
+    }
+    if clicked_cancel {
+        app.cancel_local_sim();
+    }
 }
 
 fn draw_import_raidbots_tab(app: &mut App, ui: &mut Ui) {

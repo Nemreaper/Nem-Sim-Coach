@@ -89,6 +89,7 @@ pub fn overview(app: &mut App, ui: &mut Ui, body: Rect) {
             .max_by(|a, b| a.2.total_cmp(&b.2))
     });
 
+    let farms = app.farm_sources_for_gear();
     let hero = Rect::from_min_size(body.min, vec2(body.width(), 148.0));
     let mut copied_tal: Option<(String, String)> = None;
     let mut open_newer: Option<(String, RunKind)> = None;
@@ -98,6 +99,7 @@ pub fn overview(app: &mut App, ui: &mut Ui, body: Rect) {
         &g,
         tal.as_deref(),
         newer_better.as_ref(),
+        &farms,
         app.focus,
         &mut copied_tal,
         &mut open_newer,
@@ -109,16 +111,7 @@ pub fn overview(app: &mut App, ui: &mut Ui, body: Rect) {
     if let Some((run_id, kind)) = open_newer
         && let Some(ch_key) = app.cur().map(|c| c.key.clone())
     {
-        match kind {
-            RunKind::Talents => {
-                app.talent_sel.insert(ch_key, run_id);
-                app.tab = Tab::Talents;
-            }
-            _ => {
-                app.gear_sel.insert(ch_key, run_id);
-                app.expanded = None;
-            }
-        }
+        app.select_run(ch_key, run_id, kind);
         return;
     }
     let mut lower_top = hero.bottom() + 16.0;
@@ -165,7 +158,7 @@ pub fn overview(app: &mut App, ui: &mut Ui, body: Rect) {
         &table_note,
         false,
     );
-    if let Some(target) = farm_next(ui, farm_r, rep) {
+    if let Some(target) = farm_next(ui, farm_r, &farms) {
         if let Some(name) = target {
             app.expanded = Some(name);
         }
@@ -259,6 +252,7 @@ fn hero_card(
     gear_run: &crate::model::RunData,
     tal_run: Option<&crate::model::RunData>,
     newer_better: Option<&(String, String, f64, RunKind)>,
+    farms: &[rank::FarmSource],
     focus: Focus,
     copied_tal: &mut Option<(String, String)>,
     open_newer: &mut Option<(String, RunKind)>,
@@ -585,7 +579,6 @@ fn hero_card(
             parts.push((format!("Switch to {}", trow.title), semi(13.5), INK));
             parts.push((format!(" ({}).", gain_text(ts.pct)), monob(13.0), WIN));
         } else {
-            let farms = rank::farm_sources(gear_rep);
             let next = farms.iter().find(|f| {
                 f.upgrades > 0
                     && Some(&f.name) != row.info.as_ref().and_then(|i| i.instance.as_ref())
@@ -980,7 +973,7 @@ fn row_tooltip(ui: &mut Ui, row: &Row) {
 
 /// Farm Next list on the overview. Returns `Some(Some(source_name))` when a source is clicked,
 /// or `Some(None)` when the "+N more on Farm Targets" footer is clicked.
-fn farm_next(ui: &mut Ui, r: Rect, rep: &Report) -> Option<Option<String>> {
+fn farm_next(ui: &mut Ui, r: Rect, farms: &[rank::FarmSource]) -> Option<Option<String>> {
     let p = ui.painter().clone();
     card(&p, r);
     heading(
@@ -999,7 +992,6 @@ fn farm_next(ui: &mut Ui, r: Rect, rep: &Report) -> Option<Option<String>> {
         140.0,
     );
     hline(&p, r.left(), r.right(), r.top() + HEAD_H);
-    let farms = rank::farm_sources(rep);
     let mut y = r.top() + HEAD_H;
     let max_best = farms.iter().map(|f| f.best).fold(0.01, f64::max);
     let mut clicked: Option<Option<String>> = None;
@@ -1306,7 +1298,7 @@ pub fn farm(app: &mut App, ui: &mut Ui, body: Rect) {
         return;
     };
     let rep = &g.report;
-    let farms = rank::farm_sources(rep);
+    let farms = app.farm_sources_for_gear();
     if farms.is_empty() {
         let p = ui.painter();
         card(p, body);
@@ -1754,7 +1746,9 @@ fn talent_table(
                             d.noise(),
                         );
                     }
-                    let (txt, col, dashed) = if noise {
+                    let (txt, col, dashed) = if row.score.is_none() {
+                        ("NOT SIMMED", MUTED, true)
+                    } else if noise {
                         ("WITHIN NOISE", MUTED, true)
                     } else if row.score.is_some_and(|s| s.pct > 0.0) {
                         ("BETTER", WIN, false)
@@ -1971,17 +1965,7 @@ pub fn runs(app: &mut App, ui: &mut Ui, body: Rect) {
     });
     if let Some((id, kind)) = pick {
         let key = ch.key.clone();
-        match kind {
-            RunKind::Talents => {
-                app.talent_sel.insert(key, id);
-                app.tab = Tab::Talents;
-            }
-            _ => {
-                app.gear_sel.insert(key, id);
-                app.expanded = None;
-                app.tab = Tab::Overview;
-            }
-        }
+        app.select_run(key, id, kind);
     }
 }
 

@@ -7,15 +7,16 @@ use crate::sim_runner::{
     GeneratedMetaEntry, is_valid_talent_string, parse_validated_item_line, safe_slug,
 };
 use engine::items::ItemDb;
+use engine::json_scan::Scanner;
 use engine::simc_json::{self, Tag};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
@@ -86,12 +87,28 @@ pub fn raidbots_run_id(report_id: &str) -> String {
 }
 
 /// Deterministic, case-, punctuation-, and folder-collision-safe run ID derived from a local
-/// file's base stem and canonical parent directory.
-/// - Sibling multi-stage files in the SAME directory (`scan_1t.json` and `scan_5t.json`) share
-///   the exact same run ID so multi-stage local imports group together cleanly.
-/// - Same-basename files from DIFFERENT directories (`dir_a/report.json` vs `dir_b/report.json`)
-///   produce distinct run IDs so unrelated imports never overwrite each other.
+/// file's base stem and canonical parent directory (used when the filename carries a stage suffix
+/// like `_1t` or `_5t` so multi-stage siblings group into one run).
 pub fn local_import_run_id(base_stem: &str, parent_dir: Option<&Path>) -> Option<String> {
+    local_import_run_id_inner(base_stem, parent_dir, None)
+}
+
+/// Deterministic run ID that also folds in the file's content hash so unrelated local imports
+/// sharing a directory and unsuffixed basename (e.g. repeated `Downloads/data.json`) never
+/// overwrite or merge into each other, while re-importing the exact same file remains idempotent.
+pub fn local_import_run_id_with_content(
+    base_stem: &str,
+    parent_dir: Option<&Path>,
+    content: &[u8],
+) -> Option<String> {
+    local_import_run_id_inner(base_stem, parent_dir, Some(content))
+}
+
+fn local_import_run_id_inner(
+    base_stem: &str,
+    parent_dir: Option<&Path>,
+    content: Option<&[u8]>,
+) -> Option<String> {
     let slug = safe_slug(base_stem).ok()?;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     if let Some(dir) = parent_dir.filter(|p| !p.as_os_str().is_empty()) {
@@ -108,9 +125,95 @@ pub fn local_import_run_id(base_stem: &str, parent_dir: Option<&Path>) -> Option
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    if let Some(bytes) = content {
+        h ^= 0xfe;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        let content_h = fnv1a_64(bytes);
+        for b in content_h.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
     let hash48 = h & 0x0000_ffff_ffff_ffff;
     let prefix = &slug[..slug.len().min(48)];
     Some(format!("{prefix}_{hash48:012x}"))
+}
+
+/// Extracts the full normalized spec slug from a SimC specialization string by stripping the
+/// trailing class name (e.g. `"Beast Mastery Hunter"` -> `"beast_mastery"`,
+/// `"Unholy Death Knight"` -> `"unholy"`).
+pub fn spec_slug_from_full_spec(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let mut remainder = low.as_str();
+    for suffix in [
+        "death knight",
+        "deathknight",
+        "demon hunter",
+        "demonhunter",
+        "hunter",
+        "rogue",
+        "shaman",
+        "druid",
+        "warlock",
+        "mage",
+        "priest",
+        "monk",
+        "paladin",
+        "warrior",
+        "evoker",
+    ] {
+        if let Some(prefix) = remainder.strip_suffix(suffix)
+            && (prefix.is_empty()
+                || prefix.ends_with(|c: char| c.is_whitespace() || c == '_' || c == '-'))
+        {
+            remainder = prefix.trim_end_matches(|c: char| c.is_whitespace() || c == '_' || c == '-');
+            break;
+        }
+    }
+    let trimmed_rem = remainder.trim();
+    if trimmed_rem.is_empty() {
+        return String::new();
+    }
+    safe_slug(trimmed_rem).unwrap_or_default()
+}
+
+/// Captures ONLY the top-level `"simbot"` JSON value using the selective byte scanner,
+/// skipping `"sim"` and all other large subtrees at raw byte speed without building a full DOM.
+pub(crate) fn extract_simbot_value(bytes: &[u8]) -> Result<Option<Value>, String> {
+    let mut sc = Scanner::new(bytes);
+    let mut simbot_slice: Option<&[u8]> = None;
+    sc.read_object(|key, s| {
+        if key == b"simbot" {
+            simbot_slice = Some(s.capture_value()?);
+            Ok(())
+        } else {
+            s.skip_value()
+        }
+    })?;
+    sc.expect_eof()?;
+    match simbot_slice {
+        Some(sl) => {
+            let v: Value =
+                serde_json::from_slice(sl).map_err(|e| format!("parse simbot metadata: {e}"))?;
+            Ok(Some(v))
+        }
+        None => Ok(None),
+    }
+}
+
+fn is_droptimizer_profileset_name(name: &str) -> bool {
+    let mut parts = name.split('/');
+    let Some(p0) = parts.next() else { return false };
+    let Some(_p1) = parts.next() else { return false };
+    let Some(p2) = parts.next() else { return false };
+    let Some(p3) = parts.next() else { return false };
+    p0.parse::<i64>().is_ok()
+        && p2.parse::<i64>().is_ok()
+        && p3.parse::<u32>().is_ok_and(|id| id != 0)
 }
 
 static IMPORT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -134,14 +237,72 @@ pub enum ImportMsg {
     Cancelled,
 }
 
+#[derive(Default)]
+struct ImportCommitState {
+    cancelled: bool,
+    committing: bool,
+}
+
+struct ImportCommitGuard<'a> {
+    state: &'a Mutex<ImportCommitState>,
+}
+
+impl Drop for ImportCommitGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.committing = false;
+    }
+}
+
+fn try_begin_import_commit<'a>(
+    state: Option<&'a Mutex<ImportCommitState>>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<ImportCommitGuard<'a>>, ImportError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(ImportError::Cancelled);
+    }
+    if let Some(st) = state {
+        let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
+        if g.cancelled || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ImportError::Cancelled);
+        }
+        g.committing = true;
+        return Ok(Some(ImportCommitGuard { state: st }));
+    }
+    Ok(None)
+}
+
+#[derive(Debug)]
+pub enum ImportError {
+    Cancelled,
+    Failed(String),
+}
+
 pub struct ImportJobHandle {
     pub rx: Receiver<ImportMsg>,
     cancel: Arc<AtomicBool>,
+    commit_state: Arc<Mutex<ImportCommitState>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ImportJobHandle {
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Release);
+        let mut g = self.commit_state.lock().unwrap_or_else(|e| e.into_inner());
+        g.cancelled = true;
+    }
+
+    pub fn join_if_committing(&mut self) {
+        let is_committing = self
+            .commit_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .committing;
+        if is_committing
+            && let Some(h) = self.worker.take()
+        {
+            let _ = h.join();
+        }
     }
 
     #[cfg(test)]
@@ -151,6 +312,8 @@ impl ImportJobHandle {
             Self {
                 rx,
                 cancel: cancel.clone(),
+                commit_state: Arc::new(Mutex::new(ImportCommitState::default())),
+                worker: None,
             },
             cancel,
         )
@@ -189,12 +352,15 @@ impl Drop for ImportJobHandle {
 pub fn start_raidbots_url_import(
     raw_url: String,
     root: PathBuf,
+    shared_db: Option<Arc<ItemDb>>,
     ctx: eframe::egui::Context,
 ) -> ImportJobHandle {
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
+    let commit_state = Arc::new(Mutex::new(ImportCommitState::default()));
     let c = cancel.clone();
-    std::thread::spawn(move || {
+    let cs = commit_state.clone();
+    let worker = std::thread::spawn(move || {
         let (report_id, data_url) = match parse_raidbots_report_url(&raw_url) {
             Ok(v) => v,
             Err(e) => {
@@ -235,11 +401,22 @@ pub fn start_raidbots_url_import(
             }
         }
         let run_id = raidbots_run_id(&report_id);
-        match import_json_bytes(&bytes, &root, Some(&run_id)) {
+        match import_json_bytes_inner(
+            &bytes,
+            &root,
+            Some(&run_id),
+            false,
+            Some(&c),
+            Some(&cs),
+            shared_db.as_deref(),
+        ) {
             Ok(res) => {
                 let _ = tx.send(ImportMsg::Done(res));
             }
-            Err(e) => {
+            Err(ImportError::Cancelled) => {
+                let _ = tx.send(ImportMsg::Cancelled);
+            }
+            Err(ImportError::Failed(e)) => {
                 let _ = tx.send(ImportMsg::Failed {
                     message: copy::ERR_INVALID_RAIDBOTS_URL.into(),
                     details: e,
@@ -249,7 +426,12 @@ pub fn start_raidbots_url_import(
         }
         ctx.request_repaint();
     });
-    ImportJobHandle { rx, cancel }
+    ImportJobHandle {
+        rx,
+        cancel,
+        commit_state,
+        worker: Some(worker),
+    }
 }
 
 /// Starts a background local JSON file import so file reading, JSON parsing, and disk writes
@@ -257,73 +439,187 @@ pub fn start_raidbots_url_import(
 pub fn start_local_json_import(
     path: PathBuf,
     root: PathBuf,
+    shared_db: Option<Arc<ItemDb>>,
     ctx: eframe::egui::Context,
 ) -> ImportJobHandle {
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
+    let commit_state = Arc::new(Mutex::new(ImportCommitState::default()));
     let c = cancel.clone();
-    std::thread::spawn(move || {
-        if c.load(Ordering::Relaxed) {
-            let _ = tx.send(ImportMsg::Cancelled);
-            ctx.request_repaint();
-            return;
-        }
-        match import_local_json(&path, &root) {
+    let cs = commit_state.clone();
+    let worker = std::thread::spawn(move || {
+        match import_local_json_inner(&path, &root, Some(&c), Some(&cs), shared_db.as_deref()) {
             Ok(res) => {
-                if c.load(Ordering::Relaxed) {
-                    let _ = tx.send(ImportMsg::Cancelled);
-                } else {
-                    let _ = tx.send(ImportMsg::Done(res));
-                }
+                let _ = tx.send(ImportMsg::Done(res));
             }
-            Err((message, details)) => {
-                if c.load(Ordering::Relaxed) {
-                    let _ = tx.send(ImportMsg::Cancelled);
-                } else {
-                    let _ = tx.send(ImportMsg::Failed {
-                        message,
-                        details,
-                        is_local: true,
-                    });
-                }
+            Err(LocalImportErr::Cancelled) => {
+                let _ = tx.send(ImportMsg::Cancelled);
+            }
+            Err(LocalImportErr::Failed(message, details)) => {
+                let _ = tx.send(ImportMsg::Failed {
+                    message,
+                    details,
+                    is_local: true,
+                });
             }
         }
         ctx.request_repaint();
     });
-    ImportJobHandle { rx, cancel }
+    ImportJobHandle {
+        rx,
+        cancel,
+        commit_state,
+        worker: Some(worker),
+    }
 }
 
 /// Reads at most `max_bytes` from `path` using a bounded streaming reader (`take(max_bytes + 1)`),
 /// preventing TOCTOU races or unbounded reads on special files.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    read_bounded_file_cancellable(path, max_bytes, None).map_err(|e| match e {
+        ImportError::Cancelled => "cancelled".into(),
+        ImportError::Failed(m) => m,
+    })
+}
+
+fn read_bounded_file_cancellable(
+    path: &Path,
+    max_bytes: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, ImportError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(ImportError::Cancelled);
+    }
+    let file =
+        fs::File::open(path).map_err(|e| ImportError::Failed(format!("open {}: {e}", path.display())))?;
     let mut limited = file.take(max_bytes.saturating_add(1));
     let mut bytes = Vec::new();
-    limited
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
-    if (bytes.len() as u64) > max_bytes {
-        return Err(format!("file exceeded size limit ({max_bytes} bytes)"));
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ImportError::Cancelled);
+        }
+        match limited.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes.extend_from_slice(&buf[..n]);
+                if (bytes.len() as u64) > max_bytes {
+                    return Err(ImportError::Failed(format!(
+                        "file exceeded size limit ({max_bytes} bytes)"
+                    )));
+                }
+            }
+            Err(e) => {
+                return Err(ImportError::Failed(format!(
+                    "read {}: {e}",
+                    path.display()
+                )));
+            }
+        }
     }
     Ok(bytes)
 }
 
+enum LocalImportErr {
+    Cancelled,
+    Failed(String, String),
+}
+
+fn import_local_json_inner(
+    path: &Path,
+    root: &Path,
+    cancel: Option<&AtomicBool>,
+    commit_state: Option<&Mutex<ImportCommitState>>,
+    shared_db: Option<&ItemDb>,
+) -> Result<ImportSuccess, LocalImportErr> {
+    let bytes = read_bounded_file_cancellable(path, MAX_RAIDBOTS_REPORT_BYTES, cancel).map_err(
+        |e| match e {
+            ImportError::Cancelled => LocalImportErr::Cancelled,
+            ImportError::Failed(d) => LocalImportErr::Failed(copy::ERR_INVALID_LOCAL_JSON.into(), d),
+        },
+    )?;
+    let (stem_hint, is_suffixed_sibling) = match path.file_stem().and_then(|s| s.to_str()) {
+        Some(stem) => {
+            if let Some((base, _)) = engine::runs::split_stage_name(stem) {
+                (local_import_run_id(base, path.parent()), true)
+            } else {
+                (
+                    local_import_run_id_with_content(stem, path.parent(), &bytes),
+                    false,
+                )
+            }
+        }
+        None => (None, false),
+    };
+    import_json_bytes_inner(
+        &bytes,
+        root,
+        stem_hint.as_deref(),
+        is_suffixed_sibling,
+        cancel,
+        commit_state,
+        shared_db,
+    )
+    .map_err(|e| match e {
+        ImportError::Cancelled => LocalImportErr::Cancelled,
+        ImportError::Failed(d) => LocalImportErr::Failed(copy::ERR_INVALID_LOCAL_JSON.into(), d),
+    })
+}
+
 /// Imports a local SimC `json2` or Raidbots `data.json` file into `<root>/<class>/<char>/sims/out/`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn import_local_json(path: &Path, root: &Path) -> Result<ImportSuccess, (String, String)> {
-    let bytes = read_bounded_file(path, MAX_RAIDBOTS_REPORT_BYTES)
-        .map_err(|e| (copy::ERR_INVALID_LOCAL_JSON.into(), e))?;
-    let stem_hint = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .and_then(|s| {
-            // Strip trailing `_1t`, `_5t`, etc. if present so multi-stage runs group cleanly.
-            let base = engine::runs::split_stage_name(s)
-                .map(|(k, _)| k)
-                .unwrap_or(s);
-            local_import_run_id(base, path.parent())
-        });
-    import_json_bytes(&bytes, root, stem_hint.as_deref())
-        .map_err(|e| (copy::ERR_INVALID_LOCAL_JSON.into(), e))
+    import_local_json_inner(path, root, None, None, None).map_err(|e| match e {
+        LocalImportErr::Cancelled => ("Import cancelled.".into(), "cancelled".into()),
+        LocalImportErr::Failed(m, d) => (m, d),
+    })
+}
+
+/// Renders one sanitized profileset block from a parsed `ProfilesetDef`.
+fn render_sanitized_profileset_block(def: &engine::simc_input::ProfilesetDef) -> Option<(String, String)> {
+    let safe_name: String = def
+        .name
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\\' && *c != '$')
+        .take(128)
+        .collect();
+    if safe_name.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for item in &def.items {
+        let line = format!("{}={}", item.slot, item.raw);
+        if let Some(validated) = parse_validated_item_line(&line) {
+            lines.push(format!(
+                "profileset.\"{safe_name}\"+={}\n",
+                validated.to_simc_line()
+            ));
+        }
+    }
+    if let Some(tal) = &def.talents
+        && is_valid_talent_string(tal)
+    {
+        lines.push(format!("profileset.\"{safe_name}\"+=talents={tal}\n"));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let mut block = String::new();
+    if let Some(lbl) = &def.label {
+        let safe_lbl: String = lbl
+            .chars()
+            .filter(|c| !c.is_control() && *c != '\n' && *c != '\r')
+            .take(80)
+            .collect();
+        if !safe_lbl.is_empty() {
+            block.push_str(&format!("# {safe_lbl}\n"));
+        }
+    }
+    for l in lines {
+        block.push_str(&l);
+    }
+    Some((safe_name, block))
 }
 
 /// Regenerates ONLY safe `profileset."<name>"+=...` definitions (validated gear items and talent
@@ -332,61 +628,155 @@ pub fn sanitize_imported_profilesets(raw_input: &str) -> Option<String> {
     let defs = engine::simc_input::parse_profilesets(raw_input);
     let mut out = String::new();
     for def in defs {
-        let safe_name: String = def
-            .name
-            .chars()
-            .filter(|c| !c.is_control() && *c != '"' && *c != '\\' && *c != '$')
-            .take(128)
-            .collect();
-        if safe_name.is_empty() {
-            continue;
-        }
-        let mut lines = Vec::new();
-        for item in &def.items {
-            let line = format!("{}={}", item.slot, item.raw);
-            if let Some(validated) = parse_validated_item_line(&line) {
-                lines.push(format!(
-                    "profileset.\"{safe_name}\"+={}\n",
-                    validated.to_simc_line()
-                ));
-            }
-        }
-        if let Some(tal) = &def.talents
-            && is_valid_talent_string(tal)
-        {
-            lines.push(format!("profileset.\"{safe_name}\"+=talents={tal}\n"));
-        }
-        if !lines.is_empty() {
-            if let Some(lbl) = &def.label {
-                let safe_lbl: String = lbl
-                    .chars()
-                    .filter(|c| !c.is_control() && *c != '\n' && *c != '\r')
-                    .take(80)
-                    .collect();
-                if !safe_lbl.is_empty() {
-                    out.push_str(&format!("# {safe_lbl}\n"));
-                }
-            }
-            for l in lines {
-                out.push_str(&l);
-            }
+        if let Some((_, block)) = render_sanitized_profileset_block(&def) {
+            out.push_str(&block);
         }
     }
     (!out.is_empty()).then_some(out)
 }
 
+/// Merges two sanitized `.simc` profileset bodies by profileset name (preserving order,
+/// updating colliding names from `incoming`, and appending new profilesets from `incoming`).
+fn merge_sanitized_profilesets(existing: &str, incoming: &str) -> String {
+    let mut order: Vec<String> = Vec::new();
+    let mut blocks: HashMap<String, String> = HashMap::new();
+    for def in engine::simc_input::parse_profilesets(existing) {
+        if let Some((name, block)) = render_sanitized_profileset_block(&def) {
+            if !blocks.contains_key(&name) {
+                order.push(name.clone());
+            }
+            blocks.insert(name, block);
+        }
+    }
+    for def in engine::simc_input::parse_profilesets(incoming) {
+        if let Some((name, block)) = render_sanitized_profileset_block(&def) {
+            if !blocks.contains_key(&name) {
+                order.push(name.clone());
+            }
+            blocks.insert(name, block);
+        }
+    }
+    let mut out = String::new();
+    for name in order {
+        if let Some(b) = blocks.get(&name) {
+            out.push_str(b);
+        }
+    }
+    out
+}
+
+/// Merges `_meta.json` entries by profileset name for multi-stage sibling imports,
+/// preserving non-empty `slot` values when an incoming entry lacks one.
+fn merge_meta_entries(
+    mut existing: Vec<GeneratedMetaEntry>,
+    incoming: Vec<GeneratedMetaEntry>,
+) -> Vec<GeneratedMetaEntry> {
+    let mut idx_by_name: HashMap<String, usize> = existing
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.name.clone(), i))
+        .collect();
+    for mut entry in incoming {
+        if let Some(&idx) = idx_by_name.get(&entry.name) {
+            if entry.slot.is_empty() && !existing[idx].slot.is_empty() {
+                entry.slot = existing[idx].slot.clone();
+            }
+            existing[idx] = entry;
+        } else {
+            idx_by_name.insert(entry.name.clone(), existing.len());
+            existing.push(entry);
+        }
+    }
+    existing
+}
+
+/// Atomically writes a batch of `(destination, bytes)` pairs, rolling back every already-written
+/// file (restoring prior bytes or removing newly created files) if any write fails.
+pub(crate) fn commit_import_files(files: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
+    let mut snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(files.len());
+    for (dst, _) in files {
+        let prev = if dst.exists() {
+            Some(fs::read(dst).map_err(|e| format!("snapshot {}: {e}", dst.display()))?)
+        } else {
+            None
+        };
+        snapshots.push((dst.clone(), prev));
+    }
+    let mut written_count = 0usize;
+    for (dst, bytes) in files {
+        if let Err(e) = write_atomic_bytes(dst, bytes) {
+            // Roll back all previously written files in reverse order.
+            for (prev_dst, prev_bytes) in snapshots[..written_count].iter().rev() {
+                match prev_bytes {
+                    Some(orig) => {
+                        let _ = write_atomic_bytes(prev_dst, orig);
+                    }
+                    None => {
+                        let _ = fs::remove_file(prev_dst);
+                    }
+                }
+            }
+            return Err(format!("write {}: {e}", dst.display()));
+        }
+        written_count += 1;
+    }
+    Ok(())
+}
+
 /// Validates and writes SimC `json2` or Raidbots `data.json` bytes into canonical storage.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn import_json_bytes(
     bytes: &[u8],
     root: &Path,
     run_id_hint: Option<&str>,
 ) -> Result<ImportSuccess, String> {
-    let text = std::str::from_utf8(bytes).map_err(|e| format!("JSON is not UTF-8: {e}"))?;
-    let stage = simc_json::parse_stage(text)?;
-    let raw_val: Value = serde_json::from_str(text).map_err(|e| format!("parse JSON value: {e}"))?;
+    import_json_bytes_inner(bytes, root, run_id_hint, false, None, None, None).map_err(|e| match e {
+        ImportError::Cancelled => "Import cancelled.".into(),
+        ImportError::Failed(m) => m,
+    })
+}
 
-    // Extract optional Raidbots `simbot` metadata if present.
-    let simbot = raw_val.get("simbot");
+/// Cancellable variant of `import_json_bytes` that checks `cancel` after parsing and right
+/// before the first write, and optionally reuses the loader's shared `ItemDb`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn import_json_bytes_cancellable(
+    bytes: &[u8],
+    root: &Path,
+    run_id_hint: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    shared_db: Option<&ItemDb>,
+) -> Result<ImportSuccess, ImportError> {
+    import_json_bytes_inner(bytes, root, run_id_hint, false, cancel, None, shared_db)
+}
+
+fn import_json_bytes_inner(
+    bytes: &[u8],
+    root: &Path,
+    run_id_hint: Option<&str>,
+    merge_siblings: bool,
+    cancel: Option<&AtomicBool>,
+    commit_state: Option<&Mutex<ImportCommitState>>,
+    shared_db: Option<&ItemDb>,
+) -> Result<ImportSuccess, ImportError> {
+    let check_cancel = || -> Result<(), ImportError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            Err(ImportError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
+
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| ImportError::Failed(format!("JSON is not UTF-8: {e}")))?;
+    let stage = simc_json::parse_stage(text).map_err(ImportError::Failed)?;
+    check_cancel()?;
+
+    // Selectively capture ONLY `simbot` via the zero-DOM byte scanner (never parses `sim`).
+    let simbot_val = extract_simbot_value(bytes).map_err(ImportError::Failed)?;
+    let simbot = simbot_val.as_ref();
+    check_cancel()?;
+
     let simbot_fight_style = simbot
         .and_then(|s| s.pointer("/meta/rawFormData/fightStyle"))
         .and_then(Value::as_str)
@@ -416,12 +806,7 @@ pub fn import_json_bytes(
             .unwrap_or("Character")
             .to_string()
     };
-    let spec_part = stage
-        .spec
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let spec_part = spec_slug_from_full_spec(&stage.spec);
     let char_raw = if spec_part.is_empty() {
         player.clone()
     } else {
@@ -444,7 +829,9 @@ pub fn import_json_bytes(
 
     let sims_dir = root.join(&class_slug).join(&char_slug).join("sims");
     let out_dir = sims_dir.join("out");
-    fs::create_dir_all(&out_dir).map_err(|e| format!("create output dir: {e}"))?;
+
+    // Prepare all write payloads in memory before touching the filesystem.
+    let mut pending_files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(3);
 
     // If Raidbots `simbot.input` carries profileset definitions, regenerate ONLY validated
     // gear/talent profilesets into `<run_id>.simc` so untrusted directives are never persisted.
@@ -458,28 +845,59 @@ pub fn import_json_bytes(
                 profileset_slots.insert(def.name, def.items[0].slot.clone());
             }
         }
-        write_atomic_bytes(&sims_dir.join(format!("{run_id}.simc")), clean_ps.as_bytes())
-            .map_err(|e| format!("write imported .simc: {e}"))?;
+        let simc_dst = sims_dir.join(format!("{run_id}.simc"));
+        let final_simc = if merge_siblings
+            && let Ok(existing) = fs::read_to_string(&simc_dst)
+        {
+            merge_sanitized_profilesets(&existing, &clean_ps)
+        } else {
+            clean_ps
+        };
+        pending_files.push((simc_dst, final_simc.into_bytes()));
     }
 
-    // Whenever profileset names use Raidbots Droptimizer `/` encoding
-    // (`instance/difficulty/encounter/itemId/ilvl/...`), synthesize `<run_id>_meta.json` using
-    // Raidbots static data if installed so Overview / Upgrades / Farm Targets resolve cleanly
-    // even when `simbot.input` was also present, while preserving known slot definitions.
-    if !stage.sets.is_empty() {
-        let rb_dir = root.join("shared").join("raidbots");
-        let db = ItemDb::from_raidbots(&rb_dir).ok();
-        let meta_entries = synthesize_raidbots_meta(&stage.sets, db.as_ref(), &profileset_slots);
-        if !meta_entries.is_empty()
-            && let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta_entries)
-        {
-            write_atomic_bytes(&sims_dir.join(format!("{run_id}_meta.json")), &meta_bytes)
-                .map_err(|e| format!("write imported _meta.json: {e}"))?;
+    // Load `ItemDb` ONLY if at least one profileset name uses Raidbots Droptimizer `/` format,
+    // reusing the loader's shared `ItemDb` when available instead of re-parsing 53 MB JSON.
+    let needs_droptimizer_meta = stage
+        .sets
+        .iter()
+        .any(|s| is_droptimizer_profileset_name(&s.name));
+    if needs_droptimizer_meta {
+        check_cancel()?;
+        let fallback_db = if shared_db.is_none() {
+            let rb_dir = root.join("shared").join("raidbots");
+            ItemDb::from_raidbots(&rb_dir).ok()
+        } else {
+            None
+        };
+        let db_ref = shared_db.or(fallback_db.as_ref());
+        let meta_entries = synthesize_raidbots_meta(&stage.sets, db_ref, &profileset_slots);
+        if !meta_entries.is_empty() {
+            let meta_dst = sims_dir.join(format!("{run_id}_meta.json"));
+            let final_meta = if merge_siblings
+                && let Ok(existing_bytes) = fs::read(&meta_dst)
+                && let Ok(existing_entries) =
+                    serde_json::from_slice::<Vec<GeneratedMetaEntry>>(&existing_bytes)
+            {
+                merge_meta_entries(existing_entries, meta_entries)
+            } else {
+                meta_entries
+            };
+            if let Ok(meta_bytes) = serde_json::to_vec_pretty(&final_meta) {
+                pending_files.push((meta_dst, meta_bytes));
+            }
         }
     }
 
     let json_dst = out_dir.join(format!("{run_id}_{}.json", tag.code()));
-    write_atomic_bytes(&json_dst, bytes)?;
+    pending_files.push((json_dst, bytes.to_vec()));
+
+    // Final atomic cancel check & commit lock before creating directories or writing any file.
+    let _commit_guard = try_begin_import_commit(commit_state, cancel)?;
+
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| ImportError::Failed(format!("create output dir: {e}")))?;
+    commit_import_files(&pending_files).map_err(ImportError::Failed)?;
 
     Ok(ImportSuccess {
         char_key: format!("{class_slug}/{char_slug}"),
@@ -1176,5 +1594,261 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
             copy::ERR_INVALID_RAIDBOTS_URL
         );
         assert!(raidbots_fetch_error_message(&FetchError::Transport("connection refused".into())).contains("offline"));
+    }
+
+    #[test]
+    fn p1_3_unsuffixed_local_imports_use_content_hash_and_suffixed_siblings_merge_meta_and_simc() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_p1_3_local_ids_merge_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let dl = base.join("downloads");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&dl).unwrap();
+
+        let report_path = dl.join("data.json");
+        let rep1 = r#"{
+            "version": "1210-01",
+            "simbot": { "charClass": "rogue", "player": "Nem" },
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{ "name": "Nem", "specialization": "Subtlety Rogue", "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } } }],
+                "profilesets": { "results": [] }
+            }
+        }"#;
+        let rep2 = r#"{
+            "version": "1210-01",
+            "simbot": { "charClass": "rogue", "player": "Nem" },
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 5 },
+                "players": [{ "name": "Nem", "specialization": "Subtlety Rogue", "collected_data": { "dps": { "mean": 320000.0, "mean_std_dev": 50.0 } } }],
+                "profilesets": { "results": [] }
+            }
+        }"#;
+
+        // Two unrelated unsuffixed `downloads/data.json` files must get distinct run IDs.
+        fs::write(&report_path, rep1).unwrap();
+        let a = import_local_json(&report_path, &root).unwrap();
+        let a_repeat = import_local_json(&report_path, &root).unwrap();
+        assert_eq!(a.run_id, a_repeat.run_id, "re-importing identical bytes stays idempotent");
+
+        fs::write(&report_path, rep2).unwrap();
+        let b = import_local_json(&report_path, &root).unwrap();
+        assert_ne!(
+            a.run_id, b.run_id,
+            "different unsuffixed files at the same path must not overwrite/merge"
+        );
+
+        // Suffixed siblings (`scan_1t.json` + `scan_5t.json`) share run_id AND merge .simc + _meta.json by profileset name.
+        let s1 = dl.join("scan_1t.json");
+        let s5 = dl.join("scan_5t.json");
+        let s1_json = r#"{
+            "version": "1210-01",
+            "simbot": {
+                "charClass": "rogue",
+                "player": "Nem",
+                "input": "profileset.\"1030/m/2144/158366/334\"+=finger1=,id=158366,ilevel=334\n"
+            },
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{ "name": "Nem", "specialization": "Subtlety Rogue", "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } } }],
+                "profilesets": { "results": [{ "name": "1030/m/2144/158366/334", "mean": 103000.0, "mean_std_dev": 50.0 }] }
+            }
+        }"#;
+        let s5_json = r#"{
+            "version": "1210-01",
+            "simbot": {
+                "charClass": "rogue",
+                "player": "Nem",
+                "input": "profileset.\"1030/m/2144/158367/334\"+=finger2=,id=158367,ilevel=334\n"
+            },
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 5 },
+                "players": [{ "name": "Nem", "specialization": "Subtlety Rogue", "collected_data": { "dps": { "mean": 300000.0, "mean_std_dev": 50.0 } } }],
+                "profilesets": { "results": [{ "name": "1030/m/2144/158367/334", "mean": 309000.0, "mean_std_dev": 50.0 }] }
+            }
+        }"#;
+        fs::write(&s1, s1_json).unwrap();
+        fs::write(&s5, s5_json).unwrap();
+        let r1 = import_local_json(&s1, &root).unwrap();
+        let r5 = import_local_json(&s5, &root).unwrap();
+        assert_eq!(r1.run_id, r5.run_id);
+
+        let sims_dir = root.join("rogue").join("subtlety_nem").join("sims");
+        let merged_simc = fs::read_to_string(sims_dir.join(format!("{}.simc", r1.run_id))).unwrap();
+        assert!(merged_simc.contains("1030/m/2144/158366/334"));
+        assert!(merged_simc.contains("1030/m/2144/158367/334"));
+
+        let merged_meta = runs::read_meta(&sims_dir.join(format!("{}_meta.json", r1.run_id))).unwrap();
+        assert_eq!(merged_meta.len(), 2);
+        assert!(merged_meta.iter().any(|m| m.id == 158366 && m.slot == "finger1"));
+        assert!(merged_meta.iter().any(|m| m.id == 158367 && m.slot == "finger2"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p1_5_cancelled_import_writes_nothing_and_commit_rolls_back_on_error() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_p1_5_cancel_rollback_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+
+        let sample = r#"{
+            "version": "1210-01",
+            "simbot": { "charClass": "rogue", "player": "Nem" },
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{ "name": "Nem", "specialization": "Subtlety Rogue", "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } } }],
+                "profilesets": { "results": [] }
+            }
+        }"#;
+        let cancel = AtomicBool::new(true);
+        let res = import_json_bytes_cancellable(sample.as_bytes(), &root, Some("rb_cancel"), Some(&cancel), None);
+        assert!(matches!(res, Err(ImportError::Cancelled)));
+        assert!(runs::discover(&root).is_empty(), "cancelled import must not write any run");
+        assert!(!root.join("rogue").exists(), "cancelled import must not create character folders");
+
+        // Rollback test: file1 is new, file2 already exists ("orig"), file3 destination is a non-empty dir
+        // (fails atomic replace on both Windows and macOS/POSIX!).
+        let rb_dir = base.join("rollback");
+        fs::create_dir_all(&rb_dir).unwrap();
+        let file1 = rb_dir.join("new.simc");
+        let file2 = rb_dir.join("existing_meta.json");
+        fs::write(&file2, b"original-meta").unwrap();
+        let dir_blocker = rb_dir.join("stage_dir_blocker.json");
+        fs::create_dir_all(&dir_blocker).unwrap();
+        fs::write(dir_blocker.join("child"), b"keep").unwrap();
+
+        let err = commit_import_files(&[
+            (file1.clone(), b"new-simc".to_vec()),
+            (file2.clone(), b"updated-meta".to_vec()),
+            (dir_blocker.clone(), b"stage-bytes".to_vec()),
+        ]);
+        assert!(err.is_err());
+        assert!(!file1.exists(), "newly created file1 must be removed on rollback");
+        assert_eq!(
+            fs::read(&file2).unwrap(),
+            b"original-meta",
+            "pre-existing file2 must be restored on rollback"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p1_10_multi_word_spec_slug_unifies_beast_mastery_with_sim_runner() {
+        assert_eq!(spec_slug_from_full_spec("Beast Mastery Hunter"), "beast_mastery");
+        assert_eq!(spec_slug_from_full_spec("Marksmanship Hunter"), "marksmanship");
+        assert_eq!(spec_slug_from_full_spec("Unholy Death Knight"), "unholy");
+        assert_eq!(spec_slug_from_full_spec("Havoc Demon Hunter"), "havoc");
+        assert_eq!(spec_slug_from_full_spec("Two Word Spec Mage"), "two_word_spec");
+        assert_eq!(spec_slug_from_full_spec("Hunter"), "");
+
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_p1_10_bm_import_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let bm_json = r#"{
+            "version": "1210-01",
+            "simbot": { "charClass": "hunter", "player": "Rexxar" },
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{ "name": "Rexxar", "specialization": "Beast Mastery Hunter", "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } } }],
+                "profilesets": { "results": [] }
+            }
+        }"#;
+        let imported = import_json_bytes(bm_json.as_bytes(), &base, Some("rb_bm1234567")).unwrap();
+        assert_eq!(imported.char_key, "hunter/beast_mastery_rexxar");
+
+        let parsed = crate::sim_runner::parse_simc_text(
+            "hunter=\"Rexxar\"\nlevel=90\nspec=beast_mastery\nhead=,id=100,ilevel=330\n",
+        )
+        .unwrap();
+        assert_eq!(
+            format!("{}/{}", parsed.class_slug().unwrap(), parsed.char_slug().unwrap()),
+            imported.char_key
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p2_2_selective_simbot_scanner_lazy_itemdb_and_shared_arc_reuse() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_p2_2_simbot_db_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let rb_dir = base.join("shared").join("raidbots");
+        fs::create_dir_all(&rb_dir).unwrap();
+        // Deliberately write corrupt Raidbots files on disk to prove non-Droptimizer imports NEVER load them.
+        fs::write(rb_dir.join("rb_instances.json"), "{ invalid").unwrap();
+        fs::write(rb_dir.join("rb_equippable-items.json"), "{ invalid").unwrap();
+
+        let non_dropt = r#"{
+            "version": "1210-01",
+            "simbot": { "charClass": "rogue", "player": "Nem", "meta": { "rawFormData": { "fightStyle": "DungeonSlice" } } },
+            "sim": {
+                "options": { "fight_style": "DungeonSlice", "desired_targets": 1 },
+                "players": [{ "name": "Nem", "specialization": "Subtlety Rogue", "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } } }],
+                "profilesets": { "results": [{ "name": "bag_head_Helm", "mean": 102000.0, "mean_std_dev": 50.0 }] }
+            }
+        }"#;
+        let simbot = extract_simbot_value(non_dropt.as_bytes()).unwrap().unwrap();
+        assert_eq!(simbot.get("charClass").and_then(Value::as_str), Some("rogue"));
+        assert!(extract_simbot_value(br#"{"sim":{}}"#).unwrap().is_none());
+
+        let res = import_json_bytes_cancellable(non_dropt.as_bytes(), &base, Some("rb_nodropt"), None, None).unwrap();
+        assert_eq!(res.tag, Tag::Slice);
+
+        // Droptimizer `/` format uses the caller's shared ItemDb without reading the corrupt disk files.
+        let mut shared = ItemDb::default();
+        shared.insert(
+            158366,
+            engine::items::ItemInfo {
+                name: "Shared Loader Ring".into(),
+                kind: engine::items::SourceKind::Dungeon,
+                instance: Some("Temple".into()),
+                boss: Some("Galvazzt".into()),
+            },
+        );
+        let dropt = r#"{
+            "version": "1210-01",
+            "simbot": { "charClass": "rogue", "player": "Nem" },
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{ "name": "Nem", "specialization": "Subtlety Rogue", "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } } }],
+                "profilesets": { "results": [{ "name": "1030/mythic-plus/2144/158366/334", "mean": 104000.0, "mean_std_dev": 50.0 }] }
+            }
+        }"#;
+        let res2 = import_json_bytes_cancellable(
+            dropt.as_bytes(),
+            &base,
+            Some("rb_shared_db"),
+            None,
+            Some(&shared),
+        )
+        .unwrap();
+        let meta = runs::read_meta(
+            &base
+                .join("rogue")
+                .join("subtlety_nem")
+                .join("sims")
+                .join(format!("{}_meta.json", res2.run_id)),
+        )
+        .unwrap();
+        assert_eq!(meta[0].item, "Shared Loader Ring");
+        assert_eq!(meta[0].boss, "Temple / Galvazzt");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

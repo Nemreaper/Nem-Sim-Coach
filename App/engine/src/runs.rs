@@ -146,8 +146,63 @@ pub fn discover(root: &Path) -> Vec<Character> {
             chars.push(Character { key, dir, runs });
         }
     }
+    merge_legacy_beast_aliases(&mut chars);
     chars.sort_by(|a, b| a.key.cmp(&b.key));
     chars
+}
+
+/// Backward-compatible alias consolidation for legacy `hunter/beast_<name>` folders created
+/// before multi-word spec slugging unified them under `hunter/beast_mastery_<name>`.
+/// If only `hunter/beast_<name>` exists on disk, it remains readable as-is; if both exist,
+/// runs from `hunter/beast_<name>` are merged into `hunter/beast_mastery_<name>` so the
+/// character is never split across two sidebar entries.
+fn merge_legacy_beast_aliases(chars: &mut Vec<Character>) {
+    let mut canonical_indices: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, ch) in chars.iter().enumerate() {
+        canonical_indices.insert(ch.key.clone(), idx);
+    }
+    let mut merge_into: Vec<(usize, usize)> = Vec::new();
+    for (idx, ch) in chars.iter().enumerate() {
+        if let Some((class_part, folder)) = ch.key.split_once('/')
+            && class_part.eq_ignore_ascii_case("hunter")
+            && let Some(rest) = folder.strip_prefix("beast_")
+            && !rest.is_empty()
+            && !rest.starts_with("mastery_")
+        {
+            let target_key = format!("{class_part}/beast_mastery_{rest}");
+            if let Some(&target_idx) = canonical_indices.get(&target_key) {
+                merge_into.push((idx, target_idx));
+            }
+        }
+    }
+    if merge_into.is_empty() {
+        return;
+    }
+    let mut removed: Vec<usize> = Vec::with_capacity(merge_into.len());
+    for (src_idx, dst_idx) in merge_into {
+        let legacy_runs = std::mem::take(&mut chars[src_idx].runs);
+        let dst = &mut chars[dst_idx];
+        for lrun in legacy_runs {
+            if let Some(existing) = dst.runs.iter_mut().find(|r| r.id == lrun.id) {
+                for (tag, path) in lrun.stages {
+                    existing.stages.entry(tag).or_insert(path);
+                }
+                if existing.meta.is_none() {
+                    existing.meta = lrun.meta;
+                }
+                existing.modified = existing.modified.max(lrun.modified);
+            } else {
+                dst.runs.push(lrun);
+            }
+        }
+        dst.runs
+            .sort_by(|a, b| b.modified.cmp(&a.modified).then(a.id.cmp(&b.id)));
+        removed.push(src_idx);
+    }
+    removed.sort_unstable_by(|a, b| b.cmp(a));
+    for idx in removed {
+        chars.remove(idx);
+    }
 }
 
 /// One `meta.json` entry. Fields follow `scan_meta.json`; `owned` and `ilvl` are new.
@@ -191,5 +246,46 @@ mod tests {
         );
         assert_eq!(split_stage_name("scan_5t"), Some(("scan", Tag::T5)));
         assert_eq!(split_stage_name("cons_1t_300s"), None);
+    }
+
+    #[test]
+    fn p1_10_legacy_beast_folder_readable_alone_and_merged_with_beast_mastery() {
+        let root = std::env::temp_dir().join(format!(
+            "nem_sim_coach_p1_10_beast_alias_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let legacy_out = root
+            .join("hunter")
+            .join("beast_rexxar")
+            .join("sims")
+            .join("out");
+        std::fs::create_dir_all(&legacy_out).unwrap();
+        std::fs::write(legacy_out.join("old_1t.json"), "{}").unwrap();
+
+        // 1. Standalone legacy `hunter/beast_rexxar` remains readable as-is.
+        let chars1 = discover(&root);
+        assert_eq!(chars1.len(), 1);
+        assert_eq!(chars1[0].key, "hunter/beast_rexxar");
+        assert_eq!(chars1[0].runs.len(), 1);
+        assert_eq!(chars1[0].runs[0].id, "old");
+
+        // 2. Once canonical `hunter/beast_mastery_rexxar` exists, both merge into one character.
+        let canon_out = root
+            .join("hunter")
+            .join("beast_mastery_rexxar")
+            .join("sims")
+            .join("out");
+        std::fs::create_dir_all(&canon_out).unwrap();
+        std::fs::write(canon_out.join("new_1t.json"), "{}").unwrap();
+
+        let chars2 = discover(&root);
+        assert_eq!(chars2.len(), 1);
+        assert_eq!(chars2[0].key, "hunter/beast_mastery_rexxar");
+        let run_ids: Vec<&str> = chars2[0].runs.iter().map(|r| r.id.as_str()).collect();
+        assert!(run_ids.contains(&"old"));
+        assert!(run_ids.contains(&"new"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

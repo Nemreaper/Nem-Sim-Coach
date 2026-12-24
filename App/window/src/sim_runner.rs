@@ -1,17 +1,18 @@
 //! Zero-CLI `/simc` parser, profileset generator (Top Gear, Droptimizer, Quick Sim, Stat Weights),
 //! and asynchronous local SimulationCraft runner with clean cancellation and zero-orphan Drop.
 use crate::engine_mgr::{atomic_replace_file, copy, write_atomic_bytes};
+use engine::json_scan::Scanner;
 use engine::simc_input::{self, ItemSpec};
 use engine::simc_json::Tag;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// WoW class metadata matching SimulationCraft class tokens.
@@ -904,17 +905,24 @@ impl SimType {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GeneratedMetaEntry {
     pub name: String,
+    #[serde(default)]
     pub slot: String,
+    #[serde(default)]
     pub kind: String,
+    #[serde(default)]
     pub id: u32,
+    #[serde(default)]
     pub item: String,
+    #[serde(default)]
     pub source: String,
+    #[serde(default)]
     pub boss: String,
+    #[serde(default)]
     pub owned: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ilvl: Option<u32>,
 }
 
@@ -1000,23 +1008,6 @@ pub struct ItemMeta {
     pub item_limit: Option<ItemLimit>,
 }
 
-#[derive(Deserialize)]
-struct RawItemLimit {
-    #[serde(default)]
-    category: u32,
-    #[serde(default)]
-    quantity: u32,
-}
-
-impl RawItemLimit {
-    fn into_limit(self) -> Option<ItemLimit> {
-        (self.category > 0 && self.quantity > 0).then_some(ItemLimit {
-            category: self.category,
-            quantity: self.quantity,
-        })
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WeaponHandedness {
     OneHand,
@@ -1098,38 +1089,133 @@ fn classify_bag_weapon(
     WeaponHandedness::Unknown
 }
 
-/// Loads `(inventoryType, itemSubClass, uniqueEquipped, itemLimit)` metadata keyed by item ID
-/// from `rb_equippable-items.json`.
-pub fn load_raidbots_item_meta(rb_dir: &Path) -> Result<HashMap<u32, ItemMeta>, String> {
-    #[derive(Deserialize)]
-    struct MinimalItem {
-        id: u32,
-        #[serde(rename = "inventoryType", default)]
-        inventory_type: u32,
-        #[serde(rename = "itemSubClass", default)]
-        item_subclass: u32,
-        #[serde(rename = "uniqueEquipped", default)]
-        unique_equipped: bool,
-        #[serde(rename = "itemLimit", default)]
-        item_limit: Option<RawItemLimit>,
+type RbFileStamp = (SystemTime, u64);
+
+fn rb_file_stamp(path: &Path) -> Result<RbFileStamp, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    Ok((meta.modified().unwrap_or(UNIX_EPOCH), meta.len()))
+}
+
+fn scan_u32_or_null(s: &mut Scanner<'_>) -> Result<u32, String> {
+    s.skip_ws();
+    if s.peek() == Some(b'n') {
+        s.skip_value()?;
+        Ok(0)
+    } else {
+        s.read_u32()
     }
-    let bytes = fs::read(rb_dir.join("rb_equippable-items.json"))
-        .map_err(|e| format!("read rb_equippable-items.json: {e}"))?;
-    let items: Vec<MinimalItem> = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("parse rb_equippable-items.json: {e}"))?;
-    let mut map = HashMap::with_capacity(items.len());
-    for it in items {
+}
+
+fn scan_bool_or_null(s: &mut Scanner<'_>) -> Result<bool, String> {
+    s.skip_ws();
+    if s.peek() == Some(b'n') {
+        s.skip_value()?;
+        Ok(false)
+    } else {
+        s.read_bool()
+    }
+}
+
+fn scan_item_limit(s: &mut Scanner<'_>) -> Result<Option<ItemLimit>, String> {
+    s.skip_ws();
+    if s.peek() == Some(b'n') {
+        s.skip_value()?;
+        return Ok(None);
+    }
+    let mut category = 0u32;
+    let mut quantity = 0u32;
+    s.read_object(|key, s| match key {
+        b"category" => {
+            category = scan_u32_or_null(s)?;
+            Ok(())
+        }
+        b"quantity" => {
+            quantity = scan_u32_or_null(s)?;
+            Ok(())
+        }
+        _ => s.skip_value(),
+    })?;
+    Ok((category > 0 && quantity > 0).then_some(ItemLimit { category, quantity }))
+}
+
+/// Scans ONLY `(id, inventoryType, itemSubClass, uniqueEquipped, itemLimit)` from
+/// `rb_equippable-items.json` bytes using the selective byte scanner (skipping stats, sources,
+/// bonus lists, and descriptions without serde DOM allocation).
+fn scan_raidbots_item_meta_bytes(bytes: &[u8]) -> Result<HashMap<u32, ItemMeta>, String> {
+    let mut map = HashMap::with_capacity((bytes.len() / 460).min(131_072));
+    let mut sc = Scanner::new(bytes);
+    sc.read_array(|_, s| {
+        let mut id: Option<u32> = None;
+        let mut inventory_type = 0u32;
+        let mut item_subclass = 0u32;
+        let mut unique_equipped = false;
+        let mut item_limit: Option<ItemLimit> = None;
+        s.read_object(|key, s| match key {
+            b"id" => {
+                id = Some(s.read_u32()?);
+                Ok(())
+            }
+            b"inventoryType" => {
+                inventory_type = scan_u32_or_null(s)?;
+                Ok(())
+            }
+            b"itemSubClass" => {
+                item_subclass = scan_u32_or_null(s)?;
+                Ok(())
+            }
+            b"uniqueEquipped" => {
+                unique_equipped = scan_bool_or_null(s)?;
+                Ok(())
+            }
+            b"itemLimit" => {
+                item_limit = scan_item_limit(s)?;
+                Ok(())
+            }
+            _ => s.skip_value(),
+        })?;
+        let id = id.ok_or("missing field `id`")?;
         map.insert(
-            it.id,
+            id,
             ItemMeta {
-                inventory_type: it.inventory_type,
-                item_subclass: it.item_subclass,
-                unique_equipped: it.unique_equipped,
-                item_limit: it.item_limit.and_then(RawItemLimit::into_limit),
+                inventory_type,
+                item_subclass,
+                unique_equipped,
+                item_limit,
             },
         );
-    }
+        Ok(())
+    })?;
+    sc.expect_eof()?;
     Ok(map)
+}
+
+#[allow(clippy::type_complexity)]
+static ITEM_META_CACHE: OnceLock<Mutex<Option<(PathBuf, RbFileStamp, Arc<HashMap<u32, ItemMeta>>)>>> =
+    OnceLock::new();
+
+/// Cached loader for `(inventoryType, itemSubClass, uniqueEquipped, itemLimit)` metadata keyed
+/// by `(path, mtime, len)` so repeated runs share one `Arc` without re-reading the 53 MB JSON.
+pub fn load_raidbots_item_meta_cached(rb_dir: &Path) -> Result<Arc<HashMap<u32, ItemMeta>>, String> {
+    let path = rb_dir.join("rb_equippable-items.json");
+    let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    let stamp = rb_file_stamp(&path)?;
+    let lock = ITEM_META_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock()
+        && let Some((ref p, st, ref cached)) = *g
+        && *p == canonical
+        && st == stamp
+    {
+        return Ok(Arc::clone(cached));
+    }
+    let bytes =
+        fs::read(&path).map_err(|e| format!("read rb_equippable-items.json: {e}"))?;
+    let map = scan_raidbots_item_meta_bytes(&bytes)
+        .map_err(|e| format!("parse rb_equippable-items.json: {e}"))?;
+    let arc = Arc::new(map);
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((canonical, stamp, Arc::clone(&arc)));
+    }
+    Ok(arc)
 }
 
 fn paired_slot(slot: &str) -> Option<&'static str> {
@@ -1219,14 +1305,14 @@ pub fn generate_simc_input(
     raidbots_dir: Option<&Path>,
     drop_ilvl: Option<u32>,
 ) -> Result<GeneratedSimInput, String> {
+    let empty_meta = HashMap::new();
     let loaded_meta = if sim_type == SimType::TopGear {
-        raidbots_dir
-            .and_then(|dir| load_raidbots_item_meta(dir).ok())
-            .unwrap_or_default()
+        raidbots_dir.and_then(|dir| load_raidbots_item_meta_cached(dir).ok())
     } else {
-        HashMap::new()
+        None
     };
-    generate_simc_input_with_meta(parsed, sim_type, raidbots_dir, drop_ilvl, &loaded_meta)
+    let meta_ref = loaded_meta.as_deref().unwrap_or(&empty_meta);
+    generate_simc_input_with_meta(parsed, sim_type, raidbots_dir, drop_ilvl, meta_ref)
 }
 
 fn generate_simc_input_with_meta(
@@ -1508,16 +1594,16 @@ pub fn build_top_gear_combo_pass(
     max_combos: usize,
     raidbots_dir: Option<&Path>,
 ) -> Option<GeneratedSimInput> {
-    let loaded_meta = raidbots_dir
-        .and_then(|dir| load_raidbots_item_meta(dir).ok())
-        .unwrap_or_default();
+    let empty_meta = HashMap::new();
+    let loaded_meta = raidbots_dir.and_then(|dir| load_raidbots_item_meta_cached(dir).ok());
+    let meta_ref = loaded_meta.as_deref().unwrap_or(&empty_meta);
     build_top_gear_combo_pass_with_meta(
         parsed,
         pass1_meta,
         pass1_stages,
         max_slots,
         max_combos,
-        &loaded_meta,
+        meta_ref,
     )
 }
 
@@ -1805,38 +1891,109 @@ pub fn build_top_gear_combo_pass_with_meta(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Pass2MergeResult {
+    Merged,
+    Cancelled,
+    Failed(String),
+}
+
+/// Merges Pass 2 combo stage outputs into Pass 1 `staged_outputs` using sibling files so any
+/// failure or cancellation leaves every Pass 1 stage file on disk completely unmodified.
+pub(crate) fn merge_pass2_staged_outputs_cancellable<F>(
+    staging_dir: &Path,
+    run_id: &str,
+    staged_outputs: &mut BTreeMap<Tag, PathBuf>,
+    combo_outputs: &BTreeMap<Tag, PathBuf>,
+    is_cancelled_fn: F,
+) -> Pass2MergeResult
+where
+    F: Fn() -> bool,
+{
+    if is_cancelled_fn() {
+        return Pass2MergeResult::Cancelled;
+    }
+    if combo_outputs.len() != staged_outputs.len() {
+        return Pass2MergeResult::Failed(format!(
+            "Pass 2 produced {} of {} expected stage outputs",
+            combo_outputs.len(),
+            staged_outputs.len()
+        ));
+    }
+    let mut merged_paths: BTreeMap<Tag, PathBuf> = BTreeMap::new();
+    for (&tag, combo_path) in combo_outputs {
+        if is_cancelled_fn() {
+            return Pass2MergeResult::Cancelled;
+        }
+        let merged_dst = staging_dir.join(format!("{run_id}_merged_{}.json", tag.code()));
+        let Some(base_path) = staged_outputs.get(&tag) else {
+            return Pass2MergeResult::Failed(format!("missing Pass 1 stage {}", tag.long()));
+        };
+        let b_txt = match fs::read_to_string(base_path) {
+            Ok(t) => t,
+            Err(e) => {
+                return Pass2MergeResult::Failed(format!(
+                    "read Pass 1 stage {}: {e}",
+                    tag.long()
+                ));
+            }
+        };
+        let e_txt = match fs::read_to_string(combo_path) {
+            Ok(t) => t,
+            Err(e) => {
+                return Pass2MergeResult::Failed(format!(
+                    "read Pass 2 stage {}: {e}",
+                    tag.long()
+                ));
+            }
+        };
+        let merged = match merge_stage_json_profilesets(&b_txt, &e_txt) {
+            Ok(m) => m,
+            Err(e) => {
+                return Pass2MergeResult::Failed(format!(
+                    "merge Pass 2 stage {}: {e}",
+                    tag.long()
+                ));
+            }
+        };
+        if is_cancelled_fn() {
+            return Pass2MergeResult::Cancelled;
+        }
+        if let Err(e) = write_atomic_bytes(&merged_dst, merged.as_bytes()) {
+            return Pass2MergeResult::Failed(format!(
+                "write merged stage {}: {e}",
+                tag.long()
+            ));
+        }
+        merged_paths.insert(tag, merged_dst);
+    }
+    if is_cancelled_fn() {
+        return Pass2MergeResult::Cancelled;
+    }
+    *staged_outputs = merged_paths;
+    Pass2MergeResult::Merged
+}
+
 /// Merges Pass 2 combo stage outputs into Pass 1 `staged_outputs` using sibling files so any
 /// failure on a later stage leaves every Pass 1 stage file on disk completely unmodified.
 /// Returns `true` and swaps `staged_outputs` only if every stage merges cleanly.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn merge_pass2_staged_outputs(
     staging_dir: &Path,
     run_id: &str,
     staged_outputs: &mut BTreeMap<Tag, PathBuf>,
     combo_outputs: &BTreeMap<Tag, PathBuf>,
 ) -> bool {
-    if combo_outputs.len() != staged_outputs.len() {
-        return false;
-    }
-    let mut merged_paths: BTreeMap<Tag, PathBuf> = BTreeMap::new();
-    for (&tag, combo_path) in combo_outputs {
-        let merged_dst = staging_dir.join(format!("{run_id}_merged_{}.json", tag.code()));
-        let ok = staged_outputs
-            .get(&tag)
-            .and_then(|base_path| {
-                let b_txt = fs::read_to_string(base_path).ok()?;
-                let e_txt = fs::read_to_string(combo_path).ok()?;
-                let merged = merge_stage_json_profilesets(&b_txt, &e_txt).ok()?;
-                write_atomic_bytes(&merged_dst, merged.as_bytes()).ok()?;
-                Some(())
-            })
-            .is_some();
-        if !ok {
-            return false;
-        }
-        merged_paths.insert(tag, merged_dst);
-    }
-    *staged_outputs = merged_paths;
-    true
+    matches!(
+        merge_pass2_staged_outputs_cancellable(
+            staging_dir,
+            run_id,
+            staged_outputs,
+            combo_outputs,
+            || false
+        ),
+        Pass2MergeResult::Merged
+    )
 }
 
 /// Appends profileset results from a Pass 2 JSON2 document into a Pass 1 JSON2 document.
@@ -2026,7 +2183,7 @@ struct DroptimizerScan {
     equipped_main_hand: Option<(u32, u32)>,
     /// Metadata for all items in `rb_equippable-items.json` (used for unique-equipped and
     /// `itemLimit` constraint checks against currently equipped items).
-    item_meta: HashMap<u32, ItemMeta>,
+    item_meta: Arc<HashMap<u32, ItemMeta>>,
 }
 
 fn parse_season_number(name: &str) -> Option<u32> {
@@ -2071,6 +2228,282 @@ fn allow_droptimizer_off_hand(
     !has_equipped_main_hand
 }
 
+#[derive(Clone, Debug)]
+struct ScannedDropItem {
+    id: u32,
+    name: String,
+    item_class: u32,
+    item_subclass: u32,
+    inventory_type: u32,
+    socket_count: usize,
+    cosmetic: bool,
+    non_seasonal: bool,
+    max_fixed_ilvl: Option<u32>,
+    stat_ids: Vec<u32>,
+    sources: Vec<(i64, i64)>,
+    specs: Vec<u32>,
+    allowable_classes: Vec<u32>,
+}
+
+struct ScannedEquippableItems {
+    items: Vec<ScannedDropItem>,
+    item_meta: Arc<HashMap<u32, ItemMeta>>,
+}
+
+#[allow(clippy::type_complexity)]
+static DROPTIMIZER_ITEMS_CACHE: OnceLock<
+    Mutex<Option<(PathBuf, RbFileStamp, Arc<ScannedEquippableItems>)>>,
+> = OnceLock::new();
+
+fn scan_u32_vec_or_null(s: &mut Scanner<'_>) -> Result<Vec<u32>, String> {
+    s.skip_ws();
+    if s.peek() == Some(b'n') {
+        s.skip_value()?;
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    s.read_array(|_, s| {
+        s.skip_ws();
+        if s.peek() == Some(b'n') {
+            s.skip_value()?;
+        } else {
+            out.push(s.read_u32()?);
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn scan_droptimizer_items_bytes(bytes: &[u8]) -> Result<ScannedEquippableItems, String> {
+    #[derive(Deserialize)]
+    struct Src {
+        #[serde(rename = "instanceId", default)]
+        instance: i64,
+        #[serde(rename = "encounterId", default)]
+        encounter: i64,
+    }
+    let cap = (bytes.len() / 460).min(131_072);
+    let mut items = Vec::with_capacity(cap);
+    let mut item_meta = HashMap::with_capacity(cap);
+    let mut sc = Scanner::new(bytes);
+
+    sc.read_array(|_, s| {
+        let mut id: Option<u32> = None;
+        let mut name: Option<String> = None;
+        let mut item_class = 0u32;
+        let mut item_subclass = 0u32;
+        let mut inventory_type = 0u32;
+        let mut has_sockets = false;
+        let mut socket_info_count = 0usize;
+        let mut cosmetic = false;
+        let mut non_seasonal = false;
+        let mut max_fixed_ilvl: Option<u32> = None;
+        let mut unique_equipped = false;
+        let mut item_limit: Option<ItemLimit> = None;
+        let mut stat_ids: Vec<u32> = Vec::new();
+        let mut sources: Vec<(i64, i64)> = Vec::new();
+        let mut specs: Vec<u32> = Vec::new();
+        let mut allowable_classes: Vec<u32> = Vec::new();
+
+        s.read_object(|key, s| match key {
+            b"id" => {
+                id = Some(s.read_u32()?);
+                Ok(())
+            }
+            b"name" => {
+                name = Some(s.read_string()?);
+                Ok(())
+            }
+            b"itemClass" => {
+                item_class = scan_u32_or_null(s)?;
+                Ok(())
+            }
+            b"itemSubClass" => {
+                item_subclass = scan_u32_or_null(s)?;
+                Ok(())
+            }
+            b"inventoryType" => {
+                inventory_type = scan_u32_or_null(s)?;
+                Ok(())
+            }
+            b"hasSockets" => {
+                has_sockets = scan_bool_or_null(s)?;
+                Ok(())
+            }
+            b"socketInfo" => {
+                s.skip_ws();
+                if s.peek() == Some(b'n') {
+                    s.skip_value()?;
+                } else {
+                    s.read_object(|k, s| match k {
+                        b"sockets" => {
+                            s.skip_ws();
+                            if s.peek() == Some(b'n') {
+                                s.skip_value()?;
+                            } else {
+                                s.read_array(|_, s| {
+                                    socket_info_count += 1;
+                                    s.skip_value()
+                                })?;
+                            }
+                            Ok(())
+                        }
+                        _ => s.skip_value(),
+                    })?;
+                }
+                Ok(())
+            }
+            b"cosmetic" => {
+                cosmetic = scan_bool_or_null(s)?;
+                Ok(())
+            }
+            b"nonSeasonal" => {
+                non_seasonal = scan_bool_or_null(s)?;
+                Ok(())
+            }
+            b"fixedLevels" => {
+                s.skip_ws();
+                if s.peek() == Some(b'n') {
+                    s.skip_value()?;
+                } else {
+                    s.read_array(|_, s| {
+                        let mut ilvl = 0u32;
+                        s.read_object(|k, s| match k {
+                            b"itemLevel" => {
+                                ilvl = scan_u32_or_null(s)?;
+                                Ok(())
+                            }
+                            _ => s.skip_value(),
+                        })?;
+                        if ilvl > 0 {
+                            max_fixed_ilvl = Some(max_fixed_ilvl.map_or(ilvl, |cur| cur.max(ilvl)));
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            }
+            b"uniqueEquipped" => {
+                unique_equipped = scan_bool_or_null(s)?;
+                Ok(())
+            }
+            b"itemLimit" => {
+                item_limit = scan_item_limit(s)?;
+                Ok(())
+            }
+            b"stats" => {
+                s.skip_ws();
+                if s.peek() == Some(b'n') {
+                    s.skip_value()?;
+                } else {
+                    s.read_array(|_, s| {
+                        let mut stat_id = None;
+                        s.read_object(|k, s| match k {
+                            b"id" => {
+                                stat_id = Some(scan_u32_or_null(s)?);
+                                Ok(())
+                            }
+                            _ => s.skip_value(),
+                        })?;
+                        if let Some(sid) = stat_id {
+                            stat_ids.push(sid);
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            }
+            b"sources" => {
+                s.skip_ws();
+                if s.peek() == Some(b'n') {
+                    s.skip_value()?;
+                } else {
+                    let sl = s.capture_value()?;
+                    let parsed_src: Vec<Src> =
+                        serde_json::from_slice(sl).map_err(|e| e.to_string())?;
+                    sources.extend(parsed_src.into_iter().map(|x| (x.instance, x.encounter)));
+                }
+                Ok(())
+            }
+            b"specs" => {
+                specs = scan_u32_vec_or_null(s)?;
+                Ok(())
+            }
+            b"allowableClasses" => {
+                allowable_classes = scan_u32_vec_or_null(s)?;
+                Ok(())
+            }
+            _ => s.skip_value(),
+        })?;
+
+        let id = id.ok_or("missing field `id`")?;
+        let name = name.ok_or("missing field `name`")?;
+        item_meta.insert(
+            id,
+            ItemMeta {
+                inventory_type,
+                item_subclass,
+                unique_equipped,
+                item_limit,
+            },
+        );
+        let socket_count = if socket_info_count > 0 {
+            socket_info_count
+        } else {
+            usize::from(has_sockets)
+        };
+        items.push(ScannedDropItem {
+            id,
+            name,
+            item_class,
+            item_subclass,
+            inventory_type,
+            socket_count,
+            cosmetic,
+            non_seasonal,
+            max_fixed_ilvl,
+            stat_ids,
+            sources,
+            specs,
+            allowable_classes,
+        });
+        Ok(())
+    })?;
+    sc.expect_eof()?;
+
+    Ok(ScannedEquippableItems {
+        items,
+        item_meta: Arc::new(item_meta),
+    })
+}
+
+fn load_droptimizer_items_cached(rb_dir: &Path) -> Result<Arc<ScannedEquippableItems>, String> {
+    let path = rb_dir.join("rb_equippable-items.json");
+    let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    let stamp = rb_file_stamp(&path)?;
+    let lock = DROPTIMIZER_ITEMS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock()
+        && let Some((ref p, st, ref cached)) = *g
+        && *p == canonical
+        && st == stamp
+    {
+        return Ok(Arc::clone(cached));
+    }
+    let bytes =
+        fs::read(&path).map_err(|e| format!("read rb_equippable-items.json: {e}"))?;
+    let scanned = scan_droptimizer_items_bytes(&bytes)
+        .map_err(|e| format!("parse rb_equippable-items.json: {e}"))?;
+    let arc = Arc::new(scanned);
+    // Warm ITEM_META_CACHE with the exact same Arc so Top Gear reuses it for free.
+    if let Ok(mut mg) = ITEM_META_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *mg = Some((canonical.clone(), stamp, Arc::clone(&arc.item_meta)));
+    }
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((canonical, stamp, Arc::clone(&arc)));
+    }
+    Ok(arc)
+}
+
 /// Builds current-season M+ / Raid / Delve Droptimizer candidates for any class/spec from Raidbots JSONs.
 fn build_droptimizer_candidates(
     parsed: &ParsedSimc,
@@ -2089,60 +2522,6 @@ fn build_droptimizer_candidates(
     struct Enc {
         id: i64,
         name: String,
-    }
-    #[derive(Deserialize)]
-    struct Stat {
-        id: u32,
-    }
-    #[derive(Deserialize)]
-    struct Src {
-        #[serde(rename = "instanceId", default)]
-        instance: i64,
-        #[serde(rename = "encounterId", default)]
-        encounter: i64,
-    }
-    #[derive(Deserialize)]
-    struct SocketInfo {
-        #[serde(default)]
-        sockets: Vec<serde_json::Value>,
-    }
-    #[derive(Deserialize)]
-    struct FixedLevel {
-        #[serde(rename = "itemLevel", default)]
-        item_level: u32,
-    }
-    #[derive(Deserialize)]
-    struct Item {
-        id: u32,
-        name: String,
-        #[serde(rename = "itemClass", default)]
-        item_class: u32,
-        #[serde(rename = "itemSubClass", default)]
-        item_subclass: u32,
-        #[serde(rename = "inventoryType", default)]
-        inventory_type: u32,
-        #[serde(rename = "hasSockets", default)]
-        has_sockets: bool,
-        #[serde(rename = "socketInfo", default)]
-        socket_info: Option<SocketInfo>,
-        #[serde(default)]
-        cosmetic: bool,
-        #[serde(rename = "nonSeasonal", default)]
-        non_seasonal: bool,
-        #[serde(rename = "fixedLevels", default)]
-        fixed_levels: Vec<FixedLevel>,
-        #[serde(rename = "uniqueEquipped", default)]
-        unique_equipped: bool,
-        #[serde(rename = "itemLimit", default)]
-        item_limit: Option<RawItemLimit>,
-        #[serde(default)]
-        stats: Vec<Stat>,
-        #[serde(default)]
-        sources: Vec<Src>,
-        #[serde(default)]
-        specs: Vec<u32>,
-        #[serde(rename = "allowableClasses", default)]
-        allowable_classes: Vec<u32>,
     }
 
     let inst_bytes = fs::read(rb_dir.join("rb_instances.json"))
@@ -2210,11 +2589,7 @@ fn build_droptimizer_candidates(
         }
     }
 
-    let item_bytes = fs::read(rb_dir.join("rb_equippable-items.json"))
-        .map_err(|e| format!("read rb_equippable-items.json: {e}"))?;
-    let items: Vec<Item> = serde_json::from_slice(&item_bytes)
-        .map_err(|e| format!("parse rb_equippable-items.json: {e}"))?;
-
+    let scanned = load_droptimizer_items_cached(rb_dir)?;
     let primary_ok = spec_primary_stats(&parsed.class_token, &parsed.spec);
     let weapons_ok = spec_weapon_subclasses(&parsed.class_token, &parsed.spec);
     let any_primary: [u32; 7] = [3, 4, 5, 71, 72, 73, 74];
@@ -2224,21 +2599,12 @@ fn build_droptimizer_candidates(
         .iter()
         .find(|it| it.slot == "main_hand")
         .map(|it| it.id);
-    let mut equipped_main_hand = None;
-    let mut item_meta = HashMap::with_capacity(items.len());
+    let equipped_main_hand = equipped_mh_id
+        .and_then(|id| scanned.item_meta.get(&id))
+        .map(|m| (m.inventory_type, m.item_subclass));
 
     let mut out = Vec::new();
-    for it in items {
-        let meta = ItemMeta {
-            inventory_type: it.inventory_type,
-            item_subclass: it.item_subclass,
-            unique_equipped: it.unique_equipped,
-            item_limit: it.item_limit.and_then(RawItemLimit::into_limit),
-        };
-        item_meta.insert(it.id, meta);
-        if equipped_mh_id == Some(it.id) {
-            equipped_main_hand = Some((it.inventory_type, it.item_subclass));
-        }
+    for it in &scanned.items {
         if it.cosmetic || it.non_seasonal {
             continue;
         }
@@ -2248,8 +2614,8 @@ fn build_droptimizer_candidates(
         if !it.allowable_classes.is_empty() && !it.allowable_classes.contains(&parsed.class_id) {
             continue;
         }
-        let has_my_primary = it.stats.iter().any(|s| primary_ok.contains(&s.id));
-        let has_any_primary = it.stats.iter().any(|s| any_primary.contains(&s.id));
+        let has_my_primary = it.stat_ids.iter().any(|s| primary_ok.contains(s));
+        let has_any_primary = it.stat_ids.iter().any(|s| any_primary.contains(s));
         let usable = if it.inventory_type == 14 {
             spec_uses_shield(&parsed.class_token, &parsed.spec)
                 && (has_my_primary || !has_any_primary)
@@ -2280,26 +2646,19 @@ fn build_droptimizer_candidates(
             continue;
         }
 
-        let socket_count = it
-            .socket_info
-            .as_ref()
-            .map(|si| si.sockets.len())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| usize::from(it.has_sockets));
-
         // Find current-season M+ (-1), active raid, or delve source.
         let mut chosen_src: Option<(String, String)> = None;
-        for s in &it.sources {
-            if s.instance == -1 {
+        for &(inst_id, enc_id) in &it.sources {
+            if inst_id == -1 {
                 let d_name = enc_name
-                    .get(&(-1, s.encounter))
+                    .get(&(-1, enc_id))
                     .cloned()
                     .unwrap_or_else(|| "Dungeon".into());
                 let b_name = it
                     .sources
                     .iter()
-                    .find(|x| x.instance == s.encounter)
-                    .and_then(|x| enc_name.get(&(x.instance, x.encounter)).cloned());
+                    .find(|x| x.0 == enc_id)
+                    .and_then(|x| enc_name.get(&(x.0, x.1)).cloned());
                 let boss = match b_name {
                     Some(b) => format!("{d_name} / {b}"),
                     None => d_name,
@@ -2307,36 +2666,30 @@ fn build_droptimizer_candidates(
                 chosen_src = Some(("M+".into(), boss));
                 break;
             }
-            if active_raid_ids.contains(&s.instance) {
-                let (r_name, _) = &inst_meta[&s.instance];
+            if active_raid_ids.contains(&inst_id) {
+                let (r_name, _) = &inst_meta[&inst_id];
                 let b_name = enc_name
-                    .get(&(s.instance, s.encounter))
+                    .get(&(inst_id, enc_id))
                     .cloned()
                     .unwrap_or_default();
                 chosen_src = Some((r_name.clone(), b_name));
                 break;
             }
-            if delve_ids.contains(&s.instance) {
-                let (d_name, _) = &inst_meta[&s.instance];
+            if delve_ids.contains(&inst_id) {
+                let (d_name, _) = &inst_meta[&inst_id];
                 chosen_src = Some((d_name.clone(), String::new()));
                 break;
             }
         }
-        let max_fixed_ilvl = it
-            .fixed_levels
-            .iter()
-            .map(|f| f.item_level)
-            .filter(|&l| l > 0)
-            .max();
         if let Some((source, boss)) = chosen_src {
             out.push(DropCandidate {
                 id: it.id,
-                name: it.name,
+                name: it.name.clone(),
                 slot: slot.to_string(),
                 inventory_type: it.inventory_type,
                 item_subclass: it.item_subclass,
-                socket_count,
-                max_fixed_ilvl,
+                socket_count: it.socket_count,
+                max_fixed_ilvl: it.max_fixed_ilvl,
                 source,
                 boss,
             });
@@ -2345,7 +2698,7 @@ fn build_droptimizer_candidates(
     Ok(DroptimizerScan {
         candidates: out,
         equipped_main_hand,
-        item_meta,
+        item_meta: Arc::clone(&scanned.item_meta),
     })
 }
 
@@ -2483,6 +2836,7 @@ pub fn build_stage_args(
         .unwrap_or(4);
     args.push(format!("threads={threads}"));
     args.push("process_priority=low".into());
+    args.push("progressbar_type=1".into());
     // Apply mode-specific options cleanly for every stage (including DungeonRoute).
     match sim_type {
         SimType::QuickSim => {
@@ -2518,6 +2872,12 @@ pub fn build_stage_args(
     args
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimWarning {
+    pub summary: String,
+    pub log_tail: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub enum SimMsg {
     Progress {
@@ -2531,6 +2891,7 @@ pub enum SimMsg {
         char_key: String,
         run_id: String,
         player: String,
+        warning: Option<SimWarning>,
     },
     Cancelled,
     Failed {
@@ -2548,18 +2909,241 @@ pub struct SimRequest {
     pub stages: Vec<Tag>,
 }
 
-/// Synchronized cancellation + child process ownership state.
+#[cfg(windows)]
+pub(crate) mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(crate) struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
+            -> *mut c_void;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub(crate) struct WinJobObject {
+        handle: *mut c_void,
+    }
+
+    // SAFETY: A Windows Job Object HANDLE is safe to send between threads; ownership is unique
+    // and CloseHandle is called once in Drop.
+    unsafe impl Send for WinJobObject {}
+
+    impl WinJobObject {
+        pub(crate) fn new_kill_on_close() -> Option<Self> {
+            // SAFETY: Passing null security attributes and null name creates an anonymous Job Object.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `info` is repr(C), properly sized, and valid for the call duration.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: `handle` was just created and is non-null.
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return None;
+            }
+            Some(Self { handle })
+        }
+
+        pub(crate) fn assign_child(&self, child: &Child) -> bool {
+            let proc_handle = child.as_raw_handle();
+            // SAFETY: Both handles are valid OS handles owned by `self` and `child`.
+            unsafe { AssignProcessToJobObject(self.handle, proc_handle) != 0 }
+        }
+    }
+
+    impl Drop for WinJobObject {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` is uniquely owned and closed once on Drop.
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub(crate) fn is_process_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: Standard Win32 query handle lookup by PID.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return match std::io::Error::last_os_error().raw_os_error() {
+                Some(ERROR_INVALID_PARAMETER) => false,
+                Some(ERROR_ACCESS_DENIED) => true,
+                _ => true,
+            };
+        }
+        let mut code: u32 = 0;
+        // SAFETY: `h` is a valid process handle and `code` is writable.
+        let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+        // SAFETY: `h` is non-null and owned here.
+        unsafe {
+            CloseHandle(h);
+        }
+        if ok == 0 {
+            true
+        } else {
+            code == STILL_ACTIVE
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: signal 0 performs only an existence/permission check without signaling the process.
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(3) => false, // ESRCH on macOS/Linux
+        Some(1) => true,  // EPERM
+        _ => true,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_process_alive(pid: u32) -> bool {
+    win_job::is_process_alive(pid)
+}
+
+/// Removes orphaned `.run-stage-<pid>-*` staging folders under `<root>/<class>/<char>/sims/`
+/// whose owning `<pid>` is no longer running. Active processes and the current PID are untouched.
+pub fn sweep_stale_staging_dirs(root: &Path) -> usize {
+    let mut swept = 0usize;
+    let cur_pid = std::process::id();
+    let Ok(classes) = fs::read_dir(root) else {
+        return 0;
+    };
+    for class_entry in classes.flatten() {
+        let Ok(chars) = fs::read_dir(class_entry.path()) else {
+            continue;
+        };
+        for char_entry in chars.flatten() {
+            let sims_dir = char_entry.path().join("sims");
+            let Ok(entries) = fs::read_dir(&sims_dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let path = e.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = e.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                let Some(rest) = name_str.strip_prefix(".run-stage-") else {
+                    continue;
+                };
+                let Some(pid_str) = rest.split('-').next() else {
+                    continue;
+                };
+                let Ok(pid) = pid_str.parse::<u32>() else {
+                    continue;
+                };
+                if pid == cur_pid || is_process_alive(pid) {
+                    continue;
+                }
+                if fs::remove_dir_all(&path).is_ok() {
+                    swept += 1;
+                }
+            }
+        }
+    }
+    swept
+}
+
+/// Synchronized cancellation, commit-phase, and child process ownership state.
 /// Holding this single mutex across the final cancellation check, `Command::spawn()`, and
-/// child registration makes app-close orphan-child races impossible.
+/// child registration makes app-close orphan-child races and publish-cancel races impossible.
 #[derive(Default)]
 pub(crate) struct RunnerChildState {
     pub(crate) cancelled: bool,
+    pub(crate) committing: bool,
     pub(crate) child: Option<Child>,
+    #[cfg(windows)]
+    pub(crate) job: Option<win_job::WinJobObject>,
 }
 
 pub(crate) type ChildPipes = (Option<ChildStdout>, Option<ChildStderr>);
 
-/// Checks cancellation, spawns `cmd`, and registers the `Child` all under the same lock.
+/// Checks cancellation, spawns `cmd`, assigns it to a Windows Job Object with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and registers the `Child` all under the same lock.
 /// Returns `Ok(None)` if already cancelled before spawn.
 pub(crate) fn spawn_guarded(
     state: &Mutex<RunnerChildState>,
@@ -2570,6 +3154,14 @@ pub(crate) fn spawn_guarded(
         return Ok(None);
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        if let Some(job) = win_job::WinJobObject::new_kill_on_close()
+            && job.assign_child(&child)
+        {
+            g.job = Some(job);
+        }
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     g.child = Some(child);
@@ -2580,6 +3172,8 @@ pub(crate) fn spawn_guarded(
 pub(crate) fn cancel_and_reap(state: &Mutex<RunnerChildState>) {
     let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
     g.cancelled = true;
+    #[cfg(windows)]
+    let _job = g.job.take();
     if let Some(mut c) = g.child.take() {
         let _ = c.kill();
         let _ = c.wait();
@@ -2590,12 +3184,45 @@ fn is_cancelled(state: &Mutex<RunnerChildState>) -> bool {
     state.lock().unwrap_or_else(|e| e.into_inner()).cancelled
 }
 
+pub(crate) struct CommitGuard<'a> {
+    state: &'a Mutex<RunnerChildState>,
+}
+
+impl Drop for CommitGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.committing = false;
+    }
+}
+
+/// Atomically enters the commit/publish phase if not cancelled.
+/// Once entered, `App::drop` will join the worker so publish completes cleanly or rolls back.
+pub(crate) fn try_begin_commit(state: &Mutex<RunnerChildState>) -> Option<CommitGuard<'_>> {
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    if g.cancelled {
+        return None;
+    }
+    g.committing = true;
+    Some(CommitGuard { state })
+}
+
+struct StagingDirGuard {
+    path: PathBuf,
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 /// Handle for an active background SimulationCraft run.
-/// Dropping this handle kills + reaps any active `simc` child process and removes staging files.
+/// Dropping this handle kills + reaps any active `simc` child process, while leaving staging
+/// cleanup strictly to the worker thread so cancel never races with publish.
 pub struct SimJobHandle {
     pub rx: Receiver<SimMsg>,
     state: Arc<Mutex<RunnerChildState>>,
-    staging_dir: Arc<Mutex<Option<PathBuf>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SimJobHandle {
@@ -2603,49 +3230,63 @@ impl SimJobHandle {
         cancel_and_reap(&self.state);
     }
 
+    pub fn is_committing(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .committing
+    }
+
+    /// Joins the worker thread if it is currently in the short publish/commit phase (used on
+    /// app shutdown so atomic publish finishes or rolls back cleanly before process exit).
+    pub fn join_if_committing(&mut self) {
+        if self.is_committing()
+            && let Some(h) = self.worker.take()
+        {
+            let _ = h.join();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_rx_for_test(rx: Receiver<SimMsg>) -> Self {
         Self {
             rx,
             state: Arc::new(Mutex::new(RunnerChildState::default())),
-            staging_dir: Arc::new(Mutex::new(None)),
+            worker: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_test(
+        rx: Receiver<SimMsg>,
+        state: Arc<Mutex<RunnerChildState>>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    ) -> Self {
+        Self { rx, state, worker }
     }
 }
 
 impl Drop for SimJobHandle {
     fn drop(&mut self) {
         self.cancel();
-        if let Ok(mut guard) = self.staging_dir.lock()
-            && let Some(dir) = guard.take()
-        {
-            let _ = fs::remove_dir_all(dir);
-        }
     }
 }
 
 pub fn start_local_sim(req: SimRequest, ctx: eframe::egui::Context) -> SimJobHandle {
     let (tx, rx) = channel();
     let state = Arc::new(Mutex::new(RunnerChildState::default()));
-    let staging_slot: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
 
     let c_state = state.clone();
-    let c_staging = staging_slot.clone();
 
-    std::thread::spawn(move || {
-        run_local_sim(req, &c_state, &c_staging, &tx, &ctx);
-        if let Ok(mut g) = c_staging.lock()
-            && let Some(dir) = g.take()
-        {
-            let _ = fs::remove_dir_all(dir);
-        }
+    let worker = std::thread::spawn(move || {
+        run_local_sim(req, &c_state, &tx, &ctx);
         ctx.request_repaint();
     });
 
     SimJobHandle {
         rx,
         state,
-        staging_dir: staging_slot,
+        worker: Some(worker),
     }
 }
 
@@ -2663,26 +3304,54 @@ pub fn generate_run_id(sim_type: SimType) -> String {
     format!("local_{}_{millis}_{pid:x}_{seq:x}", sim_type.slug())
 }
 
-/// Reads lines from `reader` using `read_until(b'\n')` + `String::from_utf8_lossy` so invalid
-/// UTF-8 bytes never prematurely stop output reading or close the pipe early.
-fn drain_lossy_lines<R: std::io::Read, F: FnMut(String)>(reader: R, mut on_line: F) {
-    let mut buf_reader = BufReader::new(reader);
-    let mut raw = Vec::new();
-    loop {
+/// Reads output chunks incrementally, splitting on `\r` OR `\n` (collapsing `\r\n`) so SimC
+/// progress updates stream live during simulation, while enforcing `MAX_STAGE_LOG_LINE_BYTES`
+/// incrementally so unbounded single-line output can never allocate unbounded memory.
+fn drain_lossy_lines<R: Read, F: FnMut(String)>(mut reader: R, mut on_line: F) {
+    let mut buf = [0u8; 4096];
+    let mut raw: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut prev_was_cr = false;
+
+    let emit = |raw: &mut Vec<u8>, truncated: &mut bool, on_line: &mut F| {
+        let mut s = String::from_utf8_lossy(raw).into_owned();
+        if *truncated {
+            s.push('…');
+        }
         raw.clear();
-        match buf_reader.read_until(b'\n', &mut raw) {
+        *truncated = false;
+        on_line(s);
+    };
+
+    loop {
+        match reader.read(&mut buf) {
             Ok(0) => break,
-            Ok(_) => {
-                if raw.last() == Some(&b'\n') {
-                    raw.pop();
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if b == b'\n' {
+                        if prev_was_cr {
+                            prev_was_cr = false;
+                            continue;
+                        }
+                        emit(&mut raw, &mut truncated, &mut on_line);
+                    } else if b == b'\r' {
+                        emit(&mut raw, &mut truncated, &mut on_line);
+                        prev_was_cr = true;
+                    } else {
+                        prev_was_cr = false;
+                        if raw.len() < MAX_STAGE_LOG_LINE_BYTES {
+                            raw.push(b);
+                        } else {
+                            truncated = true;
+                        }
+                    }
                 }
-                if raw.last() == Some(&b'\r') {
-                    raw.pop();
-                }
-                on_line(String::from_utf8_lossy(&raw).into_owned());
             }
             Err(_) => break,
         }
+    }
+    if !raw.is_empty() || truncated {
+        emit(&mut raw, &mut truncated, &mut on_line);
     }
 }
 
@@ -2779,6 +3448,8 @@ fn run_single_stage(
         let step = {
             let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
             if g.cancelled {
+                #[cfg(windows)]
+                let _job = g.job.take();
                 if let Some(mut c) = g.child.take() {
                     let _ = c.kill();
                     let _ = c.wait();
@@ -2788,10 +3459,14 @@ fn run_single_stage(
                 match c.try_wait() {
                     Ok(Some(st)) => {
                         g.child = None;
+                        #[cfg(windows)]
+                        let _job = g.job.take();
                         PollStep::Exited(st)
                     }
                     Ok(None) => PollStep::Running,
                     Err(e) => {
+                        #[cfg(windows)]
+                        let _job = g.job.take();
                         if let Some(mut c) = g.child.take() {
                             let _ = c.kill();
                             let _ = c.wait();
@@ -2848,10 +3523,60 @@ fn run_single_stage(
     outcome
 }
 
+/// Publishes `.simc`, optional `_meta.json`, and all staged JSON outputs for a newly completed
+/// local sim run. Rolls back every file written by this call if any step fails so partial or
+/// orphaned run files are never left behind.
+pub(crate) fn publish_sim_run(
+    sims_dir: &Path,
+    out_dir: &Path,
+    run_id: &str,
+    simc_body: &str,
+    meta: &[GeneratedMetaEntry],
+    staged_outputs: &BTreeMap<Tag, PathBuf>,
+) -> Result<(), String> {
+    let mut written: Vec<PathBuf> = Vec::new();
+    let rollback = |paths: &[PathBuf]| {
+        for p in paths.iter().rev() {
+            let _ = fs::remove_file(p);
+        }
+    };
+
+    let simc_dst = sims_dir.join(format!("{run_id}.simc"));
+    if let Err(e) = write_atomic_bytes(&simc_dst, simc_body.as_bytes()) {
+        return Err(format!("save .simc input: {e}"));
+    }
+    written.push(simc_dst);
+
+    if !meta.is_empty() {
+        let bytes = match serde_json::to_vec_pretty(meta) {
+            Ok(b) => b,
+            Err(e) => {
+                rollback(&written);
+                return Err(format!("serialize meta json: {e}"));
+            }
+        };
+        let meta_dst = sims_dir.join(format!("{run_id}_meta.json"));
+        if let Err(e) = write_atomic_bytes(&meta_dst, &bytes) {
+            rollback(&written);
+            return Err(format!("save meta json: {e}"));
+        }
+        written.push(meta_dst);
+    }
+
+    for (tag, src) in staged_outputs {
+        let dst = out_dir.join(format!("{run_id}_{}.json", tag.code()));
+        if let Err(e) = atomic_replace_file(src, &dst) {
+            rollback(&written);
+            return Err(format!("publish stage {}: {e}", dst.display()));
+        }
+        written.push(dst);
+    }
+    Ok(())
+}
+
 fn run_local_sim(
     req: SimRequest,
     state: &Arc<Mutex<RunnerChildState>>,
-    staging_slot: &Arc<Mutex<Option<PathBuf>>>,
     tx: &Sender<SimMsg>,
     ctx: &eframe::egui::Context,
 ) {
@@ -2896,19 +3621,21 @@ fn run_local_sim(
         .join("rb_equippable-items.json")
         .is_file()
         .then_some(rb_dir.as_path());
-    let top_gear_item_meta = if req.sim_type == SimType::TopGear {
-        rb_opt
-            .and_then(|dir| load_raidbots_item_meta(dir).ok())
-            .unwrap_or_default()
+    let empty_item_meta = HashMap::new();
+    let top_gear_item_meta_arc = if req.sim_type == SimType::TopGear {
+        rb_opt.and_then(|dir| load_raidbots_item_meta_cached(dir).ok())
     } else {
-        HashMap::new()
+        None
     };
+    let top_gear_item_meta = top_gear_item_meta_arc
+        .as_deref()
+        .unwrap_or(&empty_item_meta);
     let mut generated = match generate_simc_input_with_meta(
         &req.parsed,
         req.sim_type,
         rb_opt,
         req.drop_ilvl,
-        &top_gear_item_meta,
+        top_gear_item_meta,
     ) {
         Ok(g) => g,
         Err(e) => {
@@ -2944,9 +3671,10 @@ fn run_local_sim(
         });
         return;
     }
-    if let Ok(mut g) = staging_slot.lock() {
-        *g = Some(staging_dir.clone());
-    }
+    // Worker-only RAII cleanup: UI cancel never deletes staging out from under the worker.
+    let _staging_guard = StagingDirGuard {
+        path: staging_dir.clone(),
+    };
 
     let input_path = staging_dir.join(format!("{run_id}.simc"));
     if let Err(e) = fs::write(&input_path, &generated.simc_body) {
@@ -3070,6 +3798,7 @@ fn run_local_sim(
     }
 
     // Top Gear Pass 2: combine top single-slot winners across distinct slots.
+    let mut pass2_warning: Option<SimWarning> = None;
     if req.sim_type == SimType::TopGear && !is_cancelled(state) {
         let mut pass1_parsed = Vec::new();
         for (&tag, path) in &staged_outputs {
@@ -3083,7 +3812,7 @@ fn run_local_sim(
             &pass1_parsed,
             4,
             12,
-            &top_gear_item_meta,
+            top_gear_item_meta,
         ) {
             log_lines.push(format!(
                 "Pass 2: evaluating {} Top Gear multi-slot combination{}",
@@ -3091,8 +3820,14 @@ fn run_local_sim(
                 if combo_gen.profileset_count == 1 { "" } else { "s" }
             ));
             let combo_input = staging_dir.join(format!("{run_id}_combos.simc"));
-            if fs::write(&combo_input, &combo_gen.simc_body).is_ok() {
-                let mut combo_ok = true;
+            if let Err(e) = fs::write(&combo_input, &combo_gen.simc_body) {
+                log_lines.push(format!("Pass 2 skipped: write combo input failed: {e}"));
+                pass2_warning = Some(SimWarning {
+                    summary: "Top Gear Pass 2 (multi-slot combos) failed; saved single-slot Pass 1 results.".into(),
+                    log_tail: tail_lines(&log_lines, 20),
+                });
+            } else {
+                let mut combo_err: Option<String> = None;
                 let mut combo_outputs: BTreeMap<Tag, PathBuf> = BTreeMap::new();
                 for (idx, &tag) in stages.iter().enumerate() {
                     if is_cancelled(state) {
@@ -3127,86 +3862,89 @@ fn run_local_sim(
                             let _ = tx.send(SimMsg::Cancelled);
                             return;
                         }
-                        StageRunOutcome::Failed(_) => {
-                            combo_ok = false;
+                        StageRunOutcome::Failed(details) => {
+                            combo_err = Some(format!("Pass 2 {} failed: {details}", tag.long()));
                             break;
                         }
                         StageRunOutcome::Done(st) if st.success() && json2_combo.is_file() => {
                             combo_outputs.insert(tag, json2_combo);
                         }
-                        StageRunOutcome::Done(_) => {
-                            combo_ok = false;
+                        StageRunOutcome::Done(st) => {
+                            combo_err = Some(format!(
+                                "Pass 2 {} exited with {st}",
+                                tag.long()
+                            ));
                             break;
                         }
                     }
                 }
-                if combo_ok
-                    && merge_pass2_staged_outputs(
+                if let Some(reason) = combo_err {
+                    log_lines.push(reason);
+                    pass2_warning = Some(SimWarning {
+                        summary: "Top Gear Pass 2 (multi-slot combos) failed; saved single-slot Pass 1 results.".into(),
+                        log_tail: tail_lines(&log_lines, 20),
+                    });
+                } else {
+                    match merge_pass2_staged_outputs_cancellable(
                         &staging_dir,
                         &run_id,
                         &mut staged_outputs,
                         &combo_outputs,
-                    )
-                {
-                    // Append Pass 2 combo profilesets into the published `.simc` input.
-                    if let Some(pos) = combo_gen.simc_body.find("# Nem Sim Coach — Top Gear (Pass 2")
-                    {
-                        generated.simc_body.push('\n');
-                        generated.simc_body.push_str(&combo_gen.simc_body[pos..]);
+                        || is_cancelled(state),
+                    ) {
+                        Pass2MergeResult::Merged => {
+                            // Append Pass 2 combo profilesets into the published `.simc` input.
+                            if let Some(pos) =
+                                combo_gen.simc_body.find("# Nem Sim Coach — Top Gear (Pass 2")
+                            {
+                                generated.simc_body.push('\n');
+                                generated.simc_body.push_str(&combo_gen.simc_body[pos..]);
+                            }
+                        }
+                        Pass2MergeResult::Cancelled => {
+                            let _ = tx.send(SimMsg::Cancelled);
+                            return;
+                        }
+                        Pass2MergeResult::Failed(reason) => {
+                            log_lines.push(format!("Pass 2 merge failed: {reason}"));
+                            pass2_warning = Some(SimWarning {
+                                summary: "Top Gear Pass 2 (multi-slot combos) failed to merge; saved single-slot Pass 1 results.".into(),
+                                log_tail: tail_lines(&log_lines, 20),
+                            });
+                        }
                     }
                 }
             }
         }
     }
 
-    // Atomically publish input .simc, optional _meta.json, and all completed stage JSONs.
-    if let Err(e) = write_atomic_bytes(
-        &sims_dir.join(format!("{run_id}.simc")),
-        generated.simc_body.as_bytes(),
+    // Lock before publish: if cancelled, abort before writing any file; otherwise mark committing
+    // so shutdown joins cleanly while publish completes or rolls back.
+    let Some(_commit_guard) = try_begin_commit(state) else {
+        let _ = tx.send(SimMsg::Cancelled);
+        return;
+    };
+
+    if let Err(details) = publish_sim_run(
+        &sims_dir,
+        &out_dir,
+        &run_id,
+        &generated.simc_body,
+        &generated.meta,
+        &staged_outputs,
     ) {
         let _ = tx.send(SimMsg::Failed {
             message: copy::ERR_SIM_PROCESS.into(),
-            details: format!("save .simc input: {e}"),
+            details,
         });
         return;
-    }
-    if !generated.meta.is_empty() {
-        match serde_json::to_vec_pretty(&generated.meta) {
-            Ok(bytes) => {
-                if let Err(e) =
-                    write_atomic_bytes(&sims_dir.join(format!("{run_id}_meta.json")), &bytes)
-                {
-                    let _ = tx.send(SimMsg::Failed {
-                        message: copy::ERR_SIM_PROCESS.into(),
-                        details: format!("save meta json: {e}"),
-                    });
-                    return;
-                }
-            }
-            Err(e) => {
-                let _ = tx.send(SimMsg::Failed {
-                    message: copy::ERR_SIM_PROCESS.into(),
-                    details: format!("serialize meta json: {e}"),
-                });
-                return;
-            }
-        }
-    }
-    for (tag, src) in staged_outputs {
-        let dst = out_dir.join(format!("{run_id}_{}.json", tag.code()));
-        if let Err(e) = atomic_replace_file(&src, &dst) {
-            let _ = tx.send(SimMsg::Failed {
-                message: copy::ERR_SIM_PROCESS.into(),
-                details: format!("publish stage {}: {e}", dst.display()),
-            });
-            return;
-        }
     }
 
     let _ = tx.send(SimMsg::Completed {
         char_key: format!("{class_slug}/{char_slug}"),
         run_id,
         player: req.parsed.character_name,
+        warning: pass2_warning,
     });
 }
 
@@ -4504,7 +5242,6 @@ trinket2=,id=2002,ilevel=320
         .unwrap();
         let (tx, rx) = channel();
         let state = Arc::new(Mutex::new(RunnerChildState::default()));
-        let staging = Arc::new(Mutex::new(None));
         let ctx = eframe::egui::Context::default();
         run_local_sim(
             SimRequest {
@@ -4516,7 +5253,6 @@ trinket2=,id=2002,ilevel=320
                 stages: vec![Tag::T1],
             },
             &state,
-            &staging,
             &tx,
             &ctx,
         );
@@ -5341,5 +6077,433 @@ neck=,id=268265,gem_id=240983/240984,ilevel=328
         assert!(merged_t1.contains("combo_1_head_chest"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p1_1_cancel_commit_guard_merge_cancel_rollback_and_join_if_committing() {
+        use std::sync::atomic::AtomicBool;
+
+        // 1. Cancelled state blocks try_begin_commit cleanly.
+        let state = Mutex::new(RunnerChildState::default());
+        cancel_and_reap(&state);
+        assert!(try_begin_commit(&state).is_none());
+
+        // 2. Active try_begin_commit sets `committing = true` and clears on Drop.
+        let state2 = Mutex::new(RunnerChildState::default());
+        {
+            let _guard = try_begin_commit(&state2).expect("commit allowed when not cancelled");
+            assert!(state2.lock().unwrap().committing);
+        }
+        assert!(!state2.lock().unwrap().committing);
+
+        // 3. Cancel between Pass 2 merge stages returns Cancelled and leaves Pass 1 untouched.
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_p1_1_cancel_rollback_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let sims_dir = base.join("sims");
+        let out_dir = sims_dir.join("out");
+        let stage_dir = sims_dir.join(".run-stage-test");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let p1_json = r#"{"version":"1210-01","sim":{"options":{"fight_style":"Patchwerk","desired_targets":1},"players":[{"name":"Nem","specialization":"Subtlety Rogue","collected_data":{"dps":{"mean":100000.0,"mean_std_dev":50.0}}}],"profilesets":{"results":[{"name":"bag_head_0","mean":101000.0,"mean_std_dev":50.0}]}}}"#;
+        let c2_json = r#"{"version":"1210-01","sim":{"profilesets":{"results":[{"name":"combo_1","mean":104000.0,"mean_std_dev":50.0}]}}}"#;
+        let p1_t1 = stage_dir.join("run_1t.json");
+        let p1_t5 = stage_dir.join("run_5t.json");
+        let c2_t1 = stage_dir.join("run_combo_1t.json");
+        let c2_t5 = stage_dir.join("run_combo_5t.json");
+        fs::write(&p1_t1, p1_json).unwrap();
+        fs::write(&p1_t5, p1_json).unwrap();
+        fs::write(&c2_t1, c2_json).unwrap();
+        fs::write(&c2_t5, c2_json).unwrap();
+
+        let mut staged = BTreeMap::new();
+        staged.insert(Tag::T1, p1_t1.clone());
+        staged.insert(Tag::T5, p1_t5.clone());
+        let mut combos = BTreeMap::new();
+        combos.insert(Tag::T1, c2_t1);
+        combos.insert(Tag::T5, c2_t5);
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let res = merge_pass2_staged_outputs_cancellable(
+            &stage_dir,
+            "run",
+            &mut staged,
+            &combos,
+            || calls.fetch_add(1, Ordering::Relaxed) >= 2,
+        );
+        assert_eq!(res, Pass2MergeResult::Cancelled);
+        assert_eq!(staged.get(&Tag::T1), Some(&p1_t1));
+
+        // 4. publish_sim_run rolls back .simc, _meta.json, and already-published stage 1 on stage 2 failure.
+        let mut pub_staged = BTreeMap::new();
+        pub_staged.insert(Tag::T1, p1_t1.clone());
+        pub_staged.insert(Tag::T5, stage_dir.join("missing_stage_5t.json"));
+        let meta = vec![GeneratedMetaEntry {
+            name: "bag_head_0".into(),
+            slot: "head".into(),
+            kind: "owned".into(),
+            id: 100,
+            item: "Helm".into(),
+            source: "Owned".into(),
+            boss: String::new(),
+            owned: true,
+            ilvl: Some(334),
+        }];
+        let err = publish_sim_run(&sims_dir, &out_dir, "rollback_run", "rogue=\"Nem\"\n", &meta, &pub_staged);
+        assert!(err.is_err());
+        assert!(!sims_dir.join("rollback_run.simc").exists());
+        assert!(!sims_dir.join("rollback_run_meta.json").exists());
+        assert!(!out_dir.join("rollback_run_1t.json").exists());
+        assert!(!out_dir.join("rollback_run_5t.json").exists());
+
+        // 5. SimJobHandle::drop does NOT delete worker staging dir, and join_if_committing waits for worker.
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_w = finished.clone();
+        let st = Arc::new(Mutex::new(RunnerChildState {
+            cancelled: false,
+            committing: true,
+            child: None,
+            #[cfg(windows)]
+            job: None,
+        }));
+        let st_w = st.clone();
+        let (_tx, rx) = channel();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            finished_w.store(true, Ordering::Release);
+            st_w.lock().unwrap().committing = false;
+        });
+        let mut handle = SimJobHandle::from_parts_for_test(rx, st, Some(worker));
+        handle.cancel();
+        handle.join_if_committing();
+        assert!(finished.load(Ordering::Acquire), "join_if_committing must wait for committing worker");
+        drop(handle);
+        assert!(stage_dir.is_dir(), "SimJobHandle::drop must never race-delete worker staging dir");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p1_8_sweep_stale_staging_dirs_cleans_dead_pids_and_keeps_live_pids() {
+        let root = std::env::temp_dir().join(format!(
+            "nem_sim_coach_p1_8_sweep_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let sims_dir = root.join("rogue").join("subtlety_nem").join("sims");
+        fs::create_dir_all(&sims_dir).unwrap();
+
+        // Spawn a short-lived process and wait for it so we have a guaranteed dead PID.
+        let mut dead_child = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "exit 0"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "exit 0"]);
+            c
+        }
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+        let dead_pid = dead_child.id();
+        let _ = dead_child.wait();
+        assert!(!is_process_alive(dead_pid));
+        assert!(is_process_alive(std::process::id()));
+
+        let stale = sims_dir.join(format!(".run-stage-{dead_pid}-12345-1"));
+        let active = sims_dir.join(format!(".run-stage-{}-12345-2", std::process::id()));
+        let normal = sims_dir.join("out");
+        fs::create_dir_all(&stale).unwrap();
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&normal).unwrap();
+
+        let swept = sweep_stale_staging_dirs(&root);
+        assert_eq!(swept, 1);
+        assert!(!stale.exists(), "dead-PID staging folder must be swept");
+        assert!(active.is_dir(), "live-PID staging folder must be preserved");
+        assert!(normal.is_dir(), "non-staging folder must be preserved");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn p1_8_windows_job_object_kills_assigned_child_on_close() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            std::mem::size_of::<win_job::JobObjectExtendedLimitInformation>(),
+            144
+        );
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(
+            std::mem::size_of::<win_job::JobObjectExtendedLimitInformation>(),
+            112
+        );
+
+        let job = win_job::WinJobObject::new_kill_on_close().expect("create Windows Job Object");
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 10 127.0.0.1 > nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeper child");
+        assert!(job.assign_child(&child), "assign child to Job Object");
+
+        // Closing the Job Object handle must immediately terminate the child without child.kill().
+        drop(job);
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(exited, "Job Object close must terminate assigned child process");
+    }
+
+    #[test]
+    fn p1_11_progressbar_arg_cr_splitting_and_incremental_raw_byte_cap() {
+        let inp = Path::new("in.simc");
+        let out = Path::new("out.json");
+        let args = build_stage_args(inp, Tag::T1, None, out, SimType::TopGear, "rogue");
+        assert!(
+            args.iter().any(|a| a == "progressbar_type=1"),
+            "build_stage_args must pass progressbar_type=1 for live log output"
+        );
+
+        // Split \r-terminated SimC progress lines cleanly and collapse \r\n without empty lines.
+        let cr_stream: &[u8] = b"Simulating 10%\rSimulating 20%\rDone\r\nNext line\n";
+        let mut lines = Vec::new();
+        drain_lossy_lines(cr_stream, |l| lines.push(l));
+        assert_eq!(lines, vec!["Simulating 10%", "Simulating 20%", "Done", "Next line"]);
+
+        // Enforce MAX_STAGE_LOG_LINE_BYTES incrementally on huge single-line output.
+        let mut huge = vec![b'X'; MAX_STAGE_LOG_LINE_BYTES + 200_000];
+        huge.extend_from_slice(b"\nafter_huge");
+        let mut capped = Vec::new();
+        drain_lossy_lines(huge.as_slice(), |l| capped.push(l));
+        assert_eq!(capped.len(), 2);
+        assert!(capped[0].ends_with('…'));
+        assert_eq!(
+            capped[0].len(),
+            MAX_STAGE_LOG_LINE_BYTES + '…'.len_utf8(),
+            "oversized line must be capped at MAX_STAGE_LOG_LINE_BYTES + ellipsis"
+        );
+        assert_eq!(capped[1], "after_huge");
+    }
+
+    #[test]
+    fn p1_12_failed_top_gear_pass2_emits_completed_with_structured_warning() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_p1_12_pass2_warn_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let simc_text = r#"
+rogue="Pass2Test"
+level=90
+spec=subtlety
+head=,id=100001,ilevel=330
+chest=,id=100002,ilevel=330
+### Gear from Bags
+# Bag Helm (341)
+# head=,id=200001,ilevel=341
+# Bag Chest (341)
+# chest=,id=200002,ilevel=341
+"#;
+        let parsed = parse_simc_text(simc_text).unwrap();
+
+        // Fake simc wrapper: Pass 1 writes valid JSON2 with both bag items beating baseline;
+        // Pass 2 (`_combos.simc`) logs an error and exits non-zero.
+        #[cfg(windows)]
+        let fake_simc = {
+            let p = base.join("fake_simc.cmd");
+            let script = r#"@echo off
+setlocal enabledelayedexpansion
+set "INPUT=%~1"
+set "JSONOUT="
+for %%A in (%*) do (
+  set "ARG=%%~A"
+  if "!ARG:~0,6!"=="json2=" set "JSONOUT=!ARG:~6!"
+)
+echo !INPUT! | findstr /I "_combos.simc" >nul
+if not errorlevel 1 (
+  echo SIMC_PASS2_BOOM_ERROR
+  exit /b 42
+)
+> "!JSONOUT!" echo {"version":"1210-01","sim":{"options":{"fight_style":"Patchwerk","desired_targets":1},"players":[{"name":"Pass2Test","specialization":"Subtlety Rogue","collected_data":{"dps":{"mean":100000.0,"mean_std_dev":50.0}}}],"profilesets":{"results":[{"name":"bag_head_0_Bag_Helm","mean":105000.0,"mean_std_dev":50.0},{"name":"bag_chest_1_Bag_Chest","mean":104000.0,"mean_std_dev":50.0}]}}}
+exit /b 0
+"#;
+            fs::write(&p, script).unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let fake_simc = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = base.join("fake_simc.sh");
+            let script = r#"#!/bin/sh
+INPUT="$1"
+JSONOUT=""
+for arg in "$@"; do
+  case "$arg" in
+    json2=*) JSONOUT="${arg#json2=}" ;;
+  esac
+done
+case "$INPUT" in
+  *_combos.simc)
+    echo "SIMC_PASS2_BOOM_ERROR"
+    exit 42
+    ;;
+esac
+cat > "$JSONOUT" <<'EOF'
+{"version":"1210-01","sim":{"options":{"fight_style":"Patchwerk","desired_targets":1},"players":[{"name":"Pass2Test","specialization":"Subtlety Rogue","collected_data":{"dps":{"mean":100000.0,"mean_std_dev":50.0}}}],"profilesets":{"results":[{"name":"bag_head_0_Bag_Helm","mean":105000.0,"mean_std_dev":50.0},{"name":"bag_chest_1_Bag_Chest","mean":104000.0,"mean_std_dev":50.0}]}}}
+EOF
+exit 0
+"#;
+            fs::write(&p, script).unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let (tx, rx) = channel();
+        let state = Arc::new(Mutex::new(RunnerChildState::default()));
+        let ctx = eframe::egui::Context::default();
+        run_local_sim(
+            SimRequest {
+                simc_bin: fake_simc,
+                root: base.clone(),
+                parsed,
+                sim_type: SimType::TopGear,
+                drop_ilvl: None,
+                stages: vec![Tag::T1],
+            },
+            &state,
+            &tx,
+            &ctx,
+        );
+
+        let mut completed = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let SimMsg::Completed {
+                char_key,
+                run_id,
+                player,
+                warning,
+            } = msg
+            {
+                completed = Some((char_key, run_id, player, warning));
+            }
+        }
+        let (_, run_id, player, warning) =
+            completed.expect("Pass 1 fallback must still emit SimMsg::Completed");
+        assert_eq!(player, "Pass2Test");
+        let warn = warning.expect("Failed Top Gear Pass 2 must attach a structured warning");
+        assert!(warn.summary.contains("Pass 2"));
+        assert!(
+            warn.log_tail
+                .iter()
+                .any(|l| l.contains("SIMC_PASS2_BOOM_ERROR") || l.contains("exited")),
+            "warning log_tail should include Pass 2 failure context: {:?}",
+            warn.log_tail
+        );
+        // Pass 1 output was published cleanly.
+        assert!(
+            base.join("rogue")
+                .join("subtlety_pass2test")
+                .join("sims")
+                .join("out")
+                .join(format!("{run_id}_1t.json"))
+                .is_file()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p2_3_item_meta_and_droptimizer_scanner_cache_arc_and_invalidate_on_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "nem_sim_coach_p2_3_scanner_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let items_path = dir.join("rb_equippable-items.json");
+        fs::write(
+            &items_path,
+            r#"[
+                {
+                    "id": 910001,
+                    "name": "Scanner Blade",
+                    "itemClass": 2,
+                    "itemSubClass": 15,
+                    "inventoryType": 13,
+                    "uniqueEquipped": true,
+                    "itemLimit": {"category": 512, "quantity": 2},
+                    "socketInfo": {"sockets": [{"type": "PRISMATIC"}]},
+                    "fixedLevels": [{"itemLevel": 334}, {"itemLevel": 341}],
+                    "stats": [{"id": 3, "alloc": 500}],
+                    "sources": [{"instanceId": -1, "encounterId": 1030}],
+                    "specs": [261],
+                    "allowableClasses": [4],
+                    "unusedHugeBlob": {"nested": [1, 2, 3, "skip me"]}
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        let meta1 = load_raidbots_item_meta_cached(&dir).unwrap();
+        let meta2 = load_raidbots_item_meta_cached(&dir).unwrap();
+        assert!(Arc::ptr_eq(&meta1, &meta2), "identical file stamp must reuse cached Arc");
+        let entry = meta1.get(&910001).unwrap();
+        assert_eq!(entry.inventory_type, 13);
+        assert_eq!(entry.item_subclass, 15);
+        assert!(entry.unique_equipped);
+        assert_eq!(
+            entry.item_limit,
+            Some(ItemLimit {
+                category: 512,
+                quantity: 2
+            })
+        );
+
+        let drop1 = load_droptimizer_items_cached(&dir).unwrap();
+        let drop2 = load_droptimizer_items_cached(&dir).unwrap();
+        assert!(Arc::ptr_eq(&drop1, &drop2), "droptimizer scanner must reuse cached Arc");
+        assert_eq!(drop1.items.len(), 1);
+        assert_eq!(drop1.items[0].socket_count, 1);
+        assert_eq!(drop1.items[0].max_fixed_ilvl, Some(341));
+        assert_eq!(drop1.items[0].stat_ids, vec![3]);
+        assert_eq!(drop1.items[0].sources, vec![(-1, 1030)]);
+
+        // Updating the file invalidates the stamp and returns a fresh Arc.
+        fs::write(
+            &items_path,
+            r#"[{"id": 910001, "name": "Scanner Blade Updated", "inventoryType": 17, "itemSubClass": 8, "uniqueEquipped": false}]"#,
+        )
+        .unwrap();
+        let meta3 = load_raidbots_item_meta_cached(&dir).unwrap();
+        assert!(!Arc::ptr_eq(&meta1, &meta3));
+        assert_eq!(meta3.get(&910001).unwrap().inventory_type, 17);
+        assert!(!meta3.get(&910001).unwrap().unique_equipped);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

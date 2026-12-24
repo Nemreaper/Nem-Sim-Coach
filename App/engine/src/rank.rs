@@ -167,7 +167,7 @@ impl Report {
         };
         let (label, weights) = match self.focus {
             Focus::Both => match (pick_tag(Focus::MPlus), pick_tag(Focus::Raid)) {
-                (Some(m_tag), Some(r_tag)) => {
+                (Some(m_tag), Some(r_tag)) if m_tag != r_tag => {
                     let m_map = &self.scale_factors[&m_tag];
                     let r_map = &self.scale_factors[&r_tag];
                     let mut avg: BTreeMap<String, f64> = BTreeMap::new();
@@ -183,7 +183,7 @@ impl Report {
                     }
                     (format!("{} + {}", m_tag.short(), r_tag.short()), sort_map(&avg))
                 }
-                (Some(t), None) | (None, Some(t)) => {
+                (Some(t), _) | (_, Some(t)) => {
                     (t.long().to_string(), sort_map(&self.scale_factors[&t]))
                 }
                 (None, None) => {
@@ -223,35 +223,92 @@ pub fn focus_tags(focus: Focus) -> &'static [Tag] {
     }
 }
 
-/// The primary fight-style stage `score()` selects for `report` under `focus`.
-pub fn ranking_tag(report: &Report, focus: Focus) -> Option<Tag> {
+/// Stage(s) chosen once per report from its baselines to score every row consistently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RankingStages {
+    None,
+    Single(Tag),
+    /// Two distinct stages (M+ and Raid) that must both be present to score a row.
+    Both(Tag, Tag),
+}
+
+/// Resolves the stage(s) a report ranks by under `focus` from `baselines`.
+/// In `Focus::Both`, when M+ and Raid pick the same stage (e.g. a 2T-only or 3T-only report),
+/// returns `Single(tag)` so the error is never divided by `sqrt(2)`.
+pub fn ranking_stages(baselines: &BTreeMap<Tag, Baseline>, focus: Focus) -> RankingStages {
     let pick = |f: Focus| {
         focus_tags(f)
             .iter()
             .copied()
-            .find(|t| report.baselines.contains_key(t))
+            .find(|t| baselines.contains_key(t))
     };
     match focus {
-        Focus::Both => pick(Focus::MPlus)
-            .or_else(|| pick(Focus::Raid))
-            .or_else(|| report.baselines.keys().next().copied()),
-        f => pick(f).or_else(|| report.baselines.keys().next().copied()),
+        Focus::Both => match (pick(Focus::MPlus), pick(Focus::Raid)) {
+            (Some(m), Some(r)) if m != r => RankingStages::Both(m, r),
+            (Some(t), _) | (_, Some(t)) => RankingStages::Single(t),
+            (None, None) => baselines
+                .keys()
+                .next()
+                .copied()
+                .map(RankingStages::Single)
+                .unwrap_or(RankingStages::None),
+        },
+        f => pick(f)
+            .or_else(|| baselines.keys().next().copied())
+            .map(RankingStages::Single)
+            .unwrap_or(RankingStages::None),
+    }
+}
+
+/// The primary fight-style stage `score_with_stages()` selects for `report` under `focus`.
+pub fn ranking_tag(report: &Report, focus: Focus) -> Option<Tag> {
+    match ranking_stages(&report.baselines, focus) {
+        RankingStages::Single(t) => Some(t),
+        RankingStages::Both(m, _) => Some(m),
+        RankingStages::None => None,
+    }
+}
+
+/// Scores a row strictly against the report-selected `RankingStages`.
+/// Rows missing a required stage receive `None` rather than falling back to a different style.
+pub fn score_with_stages(deltas: &BTreeMap<Tag, Delta>, stages: RankingStages) -> Option<Delta> {
+    match stages {
+        RankingStages::None => None,
+        RankingStages::Single(t) => deltas.get(&t).copied(),
+        RankingStages::Both(m, r) => {
+            if m == r {
+                return deltas.get(&m).copied();
+            }
+            let a = deltas.get(&m).copied()?;
+            let b = deltas.get(&r).copied()?;
+            Some(Delta {
+                pct: (a.pct + b.pct) / 2.0,
+                err: (a.err * a.err + b.err * b.err).sqrt() / 2.0,
+                dps: (a.dps + b.dps) / 2.0,
+            })
+        }
     }
 }
 
 pub fn score(deltas: &BTreeMap<Tag, Delta>, focus: Focus) -> Option<Delta> {
-    let pick = |f: Focus| focus_tags(f).iter().find_map(|t| deltas.get(t).copied());
-    match focus {
-        Focus::Both => match (pick(Focus::MPlus), pick(Focus::Raid)) {
-            (Some(a), Some(b)) => Some(Delta {
-                pct: (a.pct + b.pct) / 2.0,
-                err: (a.err * a.err + b.err * b.err).sqrt() / 2.0,
-                dps: (a.dps + b.dps) / 2.0,
-            }),
-            (a, b) => a.or(b),
+    let pick_tag = |f: Focus| focus_tags(f).iter().copied().find(|t| deltas.contains_key(t));
+    let stages = match focus {
+        Focus::Both => match (pick_tag(Focus::MPlus), pick_tag(Focus::Raid)) {
+            (Some(m), Some(r)) if m != r => RankingStages::Both(m, r),
+            (Some(t), _) | (_, Some(t)) => RankingStages::Single(t),
+            (None, None) => deltas
+                .keys()
+                .next()
+                .copied()
+                .map(RankingStages::Single)
+                .unwrap_or(RankingStages::None),
         },
-        f => pick(f).or_else(|| deltas.values().next().copied()),
-    }
+        f => pick_tag(f)
+            .or_else(|| deltas.keys().next().copied())
+            .map(RankingStages::Single)
+            .unwrap_or(RankingStages::None),
+    };
+    score_with_stages(deltas, stages)
 }
 
 /// Profileset definitions found in `.simc` files of one folder.
@@ -262,27 +319,55 @@ pub struct Inputs {
 
 impl Inputs {
     pub fn load(dir: &Path) -> Inputs {
+        Self::load_checked(dir).0
+    }
+
+    /// Loads all `.simc` files in `dir`, also returning `true` if any `.simc` file failed to read
+    /// so callers can avoid caching a transient read failure.
+    pub fn load_checked(dir: &Path) -> (Inputs, bool) {
         let mut files = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|x| x.to_str()) != Some("simc") {
-                    continue;
-                }
-                let Ok(text) = std::fs::read_to_string(&p) else {
-                    continue;
-                };
-                let defs: HashMap<_, _> = parse_profilesets(&text)
-                    .into_iter()
-                    .map(|d| (d.name.clone(), d))
-                    .collect();
-                if !defs.is_empty() {
-                    files.push((p, defs));
+        let mut had_error = false;
+        match std::fs::read_dir(dir) {
+            Ok(rd) => {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.extension().and_then(|x| x.to_str()) != Some("simc") {
+                        continue;
+                    }
+                    let text = match std::fs::read_to_string(&p) {
+                        Ok(t) => t,
+                        Err(_) => {
+                            had_error = true;
+                            continue;
+                        }
+                    };
+                    let defs: HashMap<_, _> = parse_profilesets(&text)
+                        .into_iter()
+                        .map(|d| (d.name.clone(), d))
+                        .collect();
+                    if !defs.is_empty() {
+                        files.push((p, defs));
+                    }
                 }
             }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                had_error = true;
+            }
+            Err(_) => {}
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        Inputs { files }
+        (Inputs { files }, had_error)
+    }
+
+    /// The definitions of the `.simc` file whose stem matches `run_id` exactly.
+    pub fn exact_for_run(&self, run_id: &str) -> Option<&HashMap<String, ProfilesetDef>> {
+        if run_id.is_empty() {
+            return None;
+        }
+        self.files
+            .iter()
+            .find(|(p, _)| p.file_stem().and_then(|s| s.to_str()) == Some(run_id))
+            .map(|(_, defs)| defs)
     }
 
     /// The definitions of the file whose stem matches `run_id`, falling back to `best_for`.
@@ -291,25 +376,25 @@ impl Inputs {
         run_id: &str,
         names: &[&str],
     ) -> Option<&HashMap<String, ProfilesetDef>> {
-        if !run_id.is_empty()
-            && let Some((_, defs)) = self
-                .files
-                .iter()
-                .find(|(p, _)| p.file_stem().and_then(|s| s.to_str()) == Some(run_id))
-        {
-            return Some(defs);
-        }
-        self.best_for(names)
+        self.exact_for_run(run_id).or_else(|| self.best_for(names))
     }
 
-    /// The definitions of the file that covers the most of `names`.
+    /// Returns a fallback `.simc` file ONLY if it covers every profileset in `names` and no
+    /// other `.simc` file in the folder also has full coverage (never guesses on partial or tied matches).
     pub fn best_for(&self, names: &[&str]) -> Option<&HashMap<String, ProfilesetDef>> {
-        self.files
-            .iter()
-            .map(|(_, d)| (names.iter().filter(|n| d.contains_key(**n)).count(), d))
-            .filter(|(n, _)| *n > 0)
-            .max_by_key(|(n, _)| *n)
-            .map(|(_, d)| d)
+        if names.is_empty() {
+            return None;
+        }
+        let mut matched: Option<&HashMap<String, ProfilesetDef>> = None;
+        for (_, defs) in &self.files {
+            if names.iter().all(|n| defs.contains_key(*n)) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(defs);
+            }
+        }
+        matched
     }
 }
 
@@ -448,16 +533,17 @@ pub fn build(run: &Run, ctx: &Context, focus: Focus) -> Report {
             Err(e) => stage_errors.push(format!("{}: {e}", tag.long())),
         }
     }
-    build_from_stages(run, stages, stage_errors, ctx, focus)
+    build_from_stages(run, &stages, &stage_errors, ctx, focus)
 }
 
 pub fn build_from_stages(
     run: &Run,
-    stages: BTreeMap<Tag, Stage>,
-    mut stage_errors: Vec<String>,
+    stages: &BTreeMap<Tag, Stage>,
+    stage_errors: &[String],
     ctx: &Context,
     focus: Focus,
 ) -> Report {
+    let mut stage_errors = stage_errors.to_vec();
     let first = stages.values().next();
     let player = first.map(|s| s.player.clone()).unwrap_or_default();
     let spec = first.map(|s| s.spec.clone()).unwrap_or_default();
@@ -521,7 +607,7 @@ pub fn build_from_stages(
     let mut names: Vec<String> = Vec::new();
     let mut results: HashMap<(Tag, String), (f64, f64)> = HashMap::new();
     let mut override_defs: HashMap<String, ProfilesetDef> = HashMap::new();
-    for (tag, s) in &stages {
+    for (tag, s) in stages {
         for r in &s.sets {
             if !names.contains(&r.name) {
                 names.push(r.name.clone());
@@ -544,14 +630,21 @@ pub fn build_from_stages(
         .map(|m| (m.name.clone(), m))
         .collect();
     let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-    let defs = ctx.inputs.best_for_run(&run.id, &name_refs);
+    let exact_defs = ctx.inputs.exact_for_run(&run.id);
+    let fallback_defs = if exact_defs.is_none() {
+        ctx.inputs.best_for(&name_refs)
+    } else {
+        None
+    };
+    let rank_stages = ranking_stages(&baselines, focus);
 
     let mut rows: Vec<Row> = names
         .iter()
         .map(|n| {
-            let def = defs
+            let def = exact_defs
                 .and_then(|d| d.get(n))
-                .or_else(|| override_defs.get(n));
+                .or_else(|| override_defs.get(n))
+                .or_else(|| fallback_defs.and_then(|d| d.get(n)));
             let m = meta.get(n);
             let mut deltas = BTreeMap::new();
             for (tag, b) in &baselines {
@@ -577,7 +670,7 @@ pub fn build_from_stages(
                     }
                 }
             }
-            make_row(n, def, m, ctx.db, &equipped_by_slot, deltas, focus)
+            make_row(n, def, m, ctx.db, &equipped_by_slot, deltas, rank_stages)
         })
         .collect();
     disambiguate(&mut rows);
@@ -722,8 +815,9 @@ fn sort_rows(rows: &mut [Row]) {
 
 /// Re-scores an existing report for another focus without reading files again.
 pub fn refocus(report: &mut Report, focus: Focus) {
+    let rank_stages = ranking_stages(&report.baselines, focus);
     for r in &mut report.rows {
-        r.score = score(&r.deltas, focus);
+        r.score = score_with_stages(&r.deltas, rank_stages);
     }
     report.focus = focus;
     sort_rows(&mut report.rows);
@@ -736,7 +830,7 @@ fn make_row(
     db: &ItemDb,
     equipped: &HashMap<String, String>,
     deltas: BTreeMap<Tag, Delta>,
-    focus: Focus,
+    rank_stages: RankingStages,
 ) -> Row {
     let items: Vec<ItemSpec> = def.map(|d| d.items.clone()).unwrap_or_default();
     let talents = def.and_then(|d| d.talents.clone());
@@ -844,7 +938,7 @@ fn make_row(
         };
     }
     let replaces = slot.as_ref().and_then(|s| equipped.get(s).cloned());
-    let score = score(&deltas, focus);
+    let score = score_with_stages(&deltas, rank_stages);
     let item_id = meta
         .map(|m| m.id)
         .filter(|id| *id != 0)
@@ -1145,8 +1239,8 @@ mod tests {
         let inputs = Inputs::default();
         let rep = build_from_stages(
             &run,
-            stages,
-            Vec::new(),
+            &stages,
+            &[],
             &Context {
                 db: &db,
                 inputs: &inputs,
@@ -1236,8 +1330,8 @@ mod tests {
         let inputs = Inputs::default();
         let rep = build_from_stages(
             &run,
-            stages,
-            Vec::new(),
+            &stages,
+            &[],
             &Context {
                 db: &db,
                 inputs: &inputs,
@@ -1314,8 +1408,8 @@ mod tests {
         };
         let t_rep = build_from_stages(
             &t_run,
-            t_stages,
-            Vec::new(),
+            &t_stages,
+            &[],
             &Context {
                 db: &db,
                 inputs: &inputs,
@@ -1387,7 +1481,7 @@ mod tests {
                 meta: None,
                 modified: SystemTime::UNIX_EPOCH,
             };
-            build_from_stages(&run, stages, Vec::new(), &Context { db: &db, inputs: &inputs }, Focus::Raid)
+            build_from_stages(&run, &stages, &[], &Context { db: &db, inputs: &inputs }, Focus::Raid)
         };
 
         let rep_a = make_report("run_a");
@@ -1399,8 +1493,32 @@ mod tests {
         assert_eq!(rep_a.rows[0].origin, Origin::Combo);
         assert_eq!(rep_b.rows[0].origin, Origin::Combo);
 
-        // Legacy run without a matching `<run_id>.simc` still falls back to best_for.
-        let rep_legacy = make_report("legacy_unmatched");
+        // When two .simc files tie for coverage, an unmatched run refuses to guess.
+        let rep_ambiguous = make_report("legacy_unmatched");
+        assert!(rep_ambiguous.rows[0].items.is_empty());
+
+        // When only a single .simc file covers all profilesets with no tie, legacy fallback works.
+        std::fs::remove_file(dir.join("run_b.simc")).unwrap();
+        let inputs_unique = Inputs::load(&dir);
+        let mut stages_u = BTreeMap::new();
+        stages_u.insert(Tag::T1, parse_stage(stage_json).unwrap());
+        let run_u = Run {
+            id: "legacy_unmatched".into(),
+            dir: dir.clone(),
+            stages: BTreeMap::new(),
+            meta: None,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let rep_legacy = build_from_stages(
+            &run_u,
+            &stages_u,
+            &[],
+            &Context {
+                db: &db,
+                inputs: &inputs_unique,
+            },
+            Focus::Raid,
+        );
         assert_eq!(rep_legacy.rows[0].items.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1440,8 +1558,8 @@ mod tests {
         let inputs = Inputs::default();
         let rep = build_from_stages(
             &run,
-            stages,
-            Vec::new(),
+            &stages,
+            &[],
             &Context {
                 db: &db,
                 inputs: &inputs,
@@ -1503,8 +1621,8 @@ mod tests {
         let inputs = Inputs::default();
         let rep = build_from_stages(
             &run,
-            stages,
-            Vec::new(),
+            &stages,
+            &[],
             &Context { db: &db, inputs: &inputs },
             Focus::Raid,
         );
@@ -1517,5 +1635,265 @@ mod tests {
 
         // Out-of-bounds chosen row indices in ksl_string must return Err instead of panicking.
         assert!(ksl_string(&rep, &[999]).is_err());
+    }
+
+    #[test]
+    fn p1_2_missing_ranking_stage_gets_none_and_sorts_last_in_build_and_refocus() {
+        use crate::simc_json::parse_stage;
+        use std::time::SystemTime;
+
+        // T1 has rows A (+1%), B (+10%), C (-2%); T5 has only A (+1%) and C (-2%) (B missing!).
+        let t1_json = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{
+                    "name": "Nemreaper",
+                    "specialization": "Subtlety Rogue",
+                    "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } }
+                }],
+                "profilesets": {
+                    "results": [
+                        { "name": "row_a", "mean": 101000.0, "mean_std_dev": 50.0 },
+                        { "name": "row_b_only_t1", "mean": 110000.0, "mean_std_dev": 50.0 },
+                        { "name": "row_c_loss", "mean": 98000.0, "mean_std_dev": 50.0 }
+                    ]
+                }
+            }
+        }"#;
+        let t5_json = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 5 },
+                "players": [{
+                    "name": "Nemreaper",
+                    "specialization": "Subtlety Rogue",
+                    "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } }
+                }],
+                "profilesets": {
+                    "results": [
+                        { "name": "row_a", "mean": 101000.0, "mean_std_dev": 50.0 },
+                        { "name": "row_c_loss", "mean": 98000.0, "mean_std_dev": 50.0 }
+                    ]
+                }
+            }
+        }"#;
+        let mut stages = BTreeMap::new();
+        stages.insert(Tag::T1, parse_stage(t1_json).unwrap());
+        stages.insert(Tag::T5, parse_stage(t5_json).unwrap());
+        let run = Run {
+            id: "partial_stage".into(),
+            dir: PathBuf::new(),
+            stages: BTreeMap::new(),
+            meta: None,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let db = ItemDb::default();
+        let inputs = Inputs::default();
+        let mut rep = build_from_stages(
+            &run,
+            &stages,
+            &[],
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::MPlus,
+        );
+
+        // Under M+ (ranks by T5), row_b_only_t1 MUST NOT fall back to T1's +10%; it gets None and sorts LAST.
+        assert_eq!(
+            rep.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["row_a", "row_c_loss", "row_b_only_t1"]
+        );
+        assert!(rep.rows[2].score.is_none());
+
+        // Under Both (report has both T5 and T1), row_b_only_t1 misses T5 so it still gets None and sorts LAST.
+        refocus(&mut rep, Focus::Both);
+        assert_eq!(
+            rep.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["row_a", "row_c_loss", "row_b_only_t1"]
+        );
+        assert!(rep.rows[2].score.is_none());
+
+        // Under Raid (ranks by T1), row_b_only_t1 has T1 so it scores +10% and sorts FIRST.
+        refocus(&mut rep, Focus::Raid);
+        assert_eq!(rep.rows[0].name, "row_b_only_t1");
+        assert!((rep.rows[0].score.unwrap().pct - 10.0).abs() < 1e-6);
+
+        // Switching back to M+ matches build_from_stages identically.
+        refocus(&mut rep, Focus::MPlus);
+        assert_eq!(rep.rows[2].name, "row_b_only_t1");
+        assert!(rep.rows[2].score.is_none());
+    }
+
+    #[test]
+    fn p1_9_both_focus_does_not_understate_error_when_only_2t_or_3t_exists() {
+        use crate::simc_json::parse_stage;
+        use std::time::SystemTime;
+
+        for targets in [2u32, 3u32] {
+            let tag = if targets == 2 { Tag::T2 } else { Tag::T3 };
+            // Standalone score() check.
+            let mut deltas = BTreeMap::new();
+            deltas.insert(tag, d(2.0, 0.25));
+            let sc = score(&deltas, Focus::Both).unwrap();
+            assert!((sc.pct - 2.0).abs() < 1e-12);
+            assert!(
+                (sc.err - 0.25).abs() < 1e-12,
+                "Both focus on single {tag:?} stage must keep err=0.25 unchanged, got {}",
+                sc.err
+            );
+
+            // End-to-end build_from_stages + refocus + focus_scale_factors check.
+            let json = format!(
+                r#"{{
+                    "version": "1210-01",
+                    "sim": {{
+                        "options": {{ "fight_style": "Patchwerk", "desired_targets": {targets} }},
+                        "players": [{{
+                            "name": "Nem",
+                            "specialization": "Subtlety Rogue",
+                            "collected_data": {{ "dps": {{ "mean": 100000.0, "mean_std_dev": 100.0 }} }},
+                            "scale_factors": {{ "Crit": 12.0, "Haste": 10.0 }}
+                        }}],
+                        "profilesets": {{
+                            "results": [
+                                {{ "name": "item_x", "mean": 102000.0, "mean_std_dev": 100.0 }}
+                            ]
+                        }}
+                    }}
+                }}"#
+            );
+            let mut stages = BTreeMap::new();
+            stages.insert(tag, parse_stage(&json).unwrap());
+            let run = Run {
+                id: format!("only_{targets}t"),
+                dir: PathBuf::new(),
+                stages: BTreeMap::new(),
+                meta: None,
+                modified: SystemTime::UNIX_EPOCH,
+            };
+            let db = ItemDb::default();
+            let inputs = Inputs::default();
+            let mut rep = build_from_stages(
+                &run,
+                &stages,
+                &[],
+                &Context {
+                    db: &db,
+                    inputs: &inputs,
+                },
+                Focus::Both,
+            );
+            let single_err = rep.rows[0].deltas[&tag].err;
+            let both_err = rep.rows[0].score.unwrap().err;
+            assert!(
+                (both_err - single_err).abs() < 1e-12,
+                "build_from_stages Both err ({both_err}) must equal single-stage err ({single_err})"
+            );
+            refocus(&mut rep, Focus::Both);
+            assert!((rep.rows[0].score.unwrap().err - single_err).abs() < 1e-12);
+            let (lbl, _) = rep.focus_scale_factors().unwrap();
+            assert_eq!(lbl, tag.long());
+        }
+    }
+
+    #[test]
+    fn p1_4_import_without_simc_prefers_overrides_and_never_borrows_partial_or_tied_simc() {
+        use crate::simc_json::parse_stage;
+        use std::time::SystemTime;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nem_sim_coach_p1_4_no_borrow_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Another run's .simc defines `set_a` (wrong item 111111) and does NOT define `set_b`.
+        std::fs::write(
+            dir.join("other_run.simc"),
+            "profileset.\"set_a\"+=head=,id=111111,ilevel=334\n",
+        )
+        .unwrap();
+
+        let stage_json = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{
+                    "name": "Nem",
+                    "specialization": "Subtlety Rogue",
+                    "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } }
+                }],
+                "profilesets": {
+                    "results": [
+                        {
+                            "name": "set_a",
+                            "mean": 103000.0,
+                            "mean_std_dev": 50.0,
+                            "overrides": { "gear": { "head": { "item_id": 999999, "item_level": 341 } } }
+                        },
+                        {
+                            "name": "set_b",
+                            "mean": 102000.0,
+                            "mean_std_dev": 50.0
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let inputs = Inputs::load(&dir);
+        let db = ItemDb::default();
+        let mut stages = BTreeMap::new();
+        stages.insert(Tag::T1, parse_stage(stage_json).unwrap());
+        let run = Run {
+            id: "imported_without_simc".into(),
+            dir: dir.clone(),
+            stages: BTreeMap::new(),
+            meta: None,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let rep = build_from_stages(
+            &run,
+            &stages,
+            &[],
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::Raid,
+        );
+        // `set_a` uses its own JSON overrides (999999), never `other_run.simc`'s 111111.
+        let row_a = rep.rows.iter().find(|r| r.name == "set_a").unwrap();
+        assert_eq!(row_a.items.len(), 1);
+        assert_eq!(row_a.items[0].id, 999999);
+        // Partial coverage (`other_run.simc` only has 1 of 2 profilesets) must NOT match `best_for`.
+        assert!(inputs.best_for(&["set_a", "set_b"]).is_none());
+        let row_b = rep.rows.iter().find(|r| r.name == "set_b").unwrap();
+        assert!(!row_b.mapped);
+
+        // Even if `set_a` had NO overrides, partial coverage still refuses to borrow `other_run.simc`.
+        let stage_no_ovr = stage_json.replace(
+            r#""overrides": { "gear": { "head": { "item_id": 999999, "item_level": 341 } } }"#,
+            r#""iterations": 1000"#,
+        );
+        let mut stages2 = BTreeMap::new();
+        stages2.insert(Tag::T1, parse_stage(&stage_no_ovr).unwrap());
+        let rep2 = build_from_stages(
+            &run,
+            &stages2,
+            &[],
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::Raid,
+        );
+        let row_a2 = rep2.rows.iter().find(|r| r.name == "set_a").unwrap();
+        assert!(row_a2.items.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

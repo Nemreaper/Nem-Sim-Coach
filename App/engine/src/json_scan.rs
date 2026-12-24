@@ -44,18 +44,18 @@ const NUM_CONT: [bool; 256] = {
     tbl
 };
 
-pub(crate) struct Scanner<'a> {
+pub struct Scanner<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Scanner<'a> {
-    pub(crate) fn new(buf: &'a [u8]) -> Self {
+    pub fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
     #[inline(always)]
-    pub(crate) fn skip_ws(&mut self) {
+    pub fn skip_ws(&mut self) {
         let bytes = self.buf;
         let mut i = self.pos;
         if i < bytes.len() && bytes[i] > b' ' {
@@ -68,12 +68,12 @@ impl<'a> Scanner<'a> {
     }
 
     #[inline]
-    pub(crate) fn peek(&self) -> Option<u8> {
+    pub fn peek(&self) -> Option<u8> {
         self.buf.get(self.pos).copied()
     }
 
     #[inline]
-    pub(crate) fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
+    pub fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
         self.skip_ws();
         match self.peek() {
             Some(b) if b == expected => {
@@ -92,7 +92,7 @@ impl<'a> Scanner<'a> {
     }
 
     #[inline]
-    pub(crate) fn expect_eof(&mut self) -> Result<(), String> {
+    pub fn expect_eof(&mut self) -> Result<(), String> {
         self.skip_ws();
         if self.pos == self.buf.len() {
             Ok(())
@@ -156,7 +156,7 @@ impl<'a> Scanner<'a> {
 
     /// Reads a JSON string into an owned `String`.
     #[inline]
-    pub(crate) fn read_string(&mut self) -> Result<String, String> {
+    pub fn read_string(&mut self) -> Result<String, String> {
         let (inner, quoted, has_escape) = self.read_string_parts()?;
         if !has_escape {
             let s = std::str::from_utf8(inner).map_err(|e| format!("invalid UTF-8: {e}"))?;
@@ -166,9 +166,25 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// Reads a JSON boolean (`true` or `false`) without allocation.
+    #[inline]
+    pub fn read_bool(&mut self) -> Result<bool, String> {
+        self.skip_ws();
+        let rest = &self.buf[self.pos..];
+        if rest.starts_with(b"true") {
+            self.pos += 4;
+            Ok(true)
+        } else if rest.starts_with(b"false") {
+            self.pos += 5;
+            Ok(false)
+        } else {
+            Err(format!("expected boolean at byte {}", self.pos))
+        }
+    }
+
     /// Reads an unsigned `u32` JSON integer directly without serde overhead.
     #[inline]
-    pub(crate) fn read_u32(&mut self) -> Result<u32, String> {
+    pub fn read_u32(&mut self) -> Result<u32, String> {
         self.skip_ws();
         let bytes = self.buf;
         let start = self.pos;
@@ -198,7 +214,7 @@ impl<'a> Scanner<'a> {
 
     /// Skips any JSON value (object, array, string, number, bool, null) without heap allocation.
     #[inline]
-    pub(crate) fn skip_value(&mut self) -> Result<(), String> {
+    pub fn skip_value(&mut self) -> Result<(), String> {
         self.skip_ws();
         let bytes = self.buf;
         let Some(&b) = bytes.get(self.pos) else {
@@ -341,7 +357,7 @@ impl<'a> Scanner<'a> {
 
     /// Captures the exact byte slice of the next JSON value without allocating.
     #[inline]
-    pub(crate) fn capture_value(&mut self) -> Result<&'a [u8], String> {
+    pub fn capture_value(&mut self) -> Result<&'a [u8], String> {
         self.skip_ws();
         let start = self.pos;
         self.skip_value()?;
@@ -350,7 +366,7 @@ impl<'a> Scanner<'a> {
 
     /// Iterates key-value pairs of a JSON object `{ ... }`.
     /// `on_field` receives the key bytes and `self` positioned just after `:`, and must consume the value.
-    pub(crate) fn read_object<F>(&mut self, mut on_field: F) -> Result<(), String>
+    pub fn read_object<F>(&mut self, mut on_field: F) -> Result<(), String>
     where
         F: FnMut(&[u8], &mut Self) -> Result<(), String>,
     {
@@ -386,7 +402,7 @@ impl<'a> Scanner<'a> {
 
     /// Iterates elements of a JSON array `[ ... ]`.
     /// `on_elem` receives `(index, self)` and must consume the element value.
-    pub(crate) fn read_array<F>(&mut self, mut on_elem: F) -> Result<(), String>
+    pub fn read_array<F>(&mut self, mut on_elem: F) -> Result<(), String>
     where
         F: FnMut(usize, &mut Self) -> Result<(), String>,
     {

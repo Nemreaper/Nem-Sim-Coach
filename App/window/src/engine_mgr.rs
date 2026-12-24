@@ -1077,21 +1077,31 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
         src_w.push(0);
         let mut dst_w: Vec<u16> = dst.as_os_str().encode_wide().collect();
         dst_w.push(0);
-        // SAFETY: Both pointers are valid null-terminated UTF-16 strings for the call duration.
-        let ok = unsafe {
-            MoveFileExW(
-                src_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
-            return Err(format!(
-                "atomic replace failed: {}",
-                io::Error::last_os_error()
-            ));
+        let mut last_err: Option<io::Error> = None;
+        for attempt in 0..4u32 {
+            // SAFETY: Both pointers are valid null-terminated UTF-16 strings for the call duration.
+            let ok = unsafe {
+                MoveFileExW(
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            let transient = matches!(err.raw_os_error(), Some(5 | 32));
+            last_err = Some(err);
+            if !transient || attempt == 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15 * (1u64 << attempt)));
         }
-        Ok(())
+        Err(format!(
+            "atomic replace failed: {}",
+            last_err.unwrap_or_else(|| io::Error::other("unknown error"))
+        ))
     }
     #[cfg(not(windows))]
     {

@@ -16,10 +16,12 @@ use eframe::egui::{self, Align2, Color32, Frame, Rect, Stroke, StrokeKind, Ui, p
 use engine::items::SourceKind;
 use engine::rank::{self, Focus, Origin, Report, Row};
 use engine::simc_json::Tag;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const RAIL_W: f32 = 316.0;
 pub const TOP_H: f32 = 60.0;
@@ -92,6 +94,7 @@ struct PendingSelect {
     run_id: String,
     player: String,
     import_stage: Option<Tag>,
+    warning: Option<sim_runner::SimWarning>,
 }
 
 type KslResult = Result<(String, usize), String>;
@@ -104,6 +107,25 @@ struct KslCacheKey {
     snapshot_gen: u64,
     ids: BTreeSet<u32>,
 }
+
+#[derive(Clone, PartialEq, Eq)]
+struct FarmCacheKey {
+    char_key: String,
+    run_id: String,
+    focus: Focus,
+    snapshot_gen: u64,
+}
+
+#[derive(Default)]
+struct SimcProbeCache {
+    path: Option<PathBuf>,
+    checked_at: Option<Instant>,
+    exists: bool,
+    #[cfg(test)]
+    probe_count: usize,
+}
+
+const SIMC_PROBE_TTL: Duration = Duration::from_secs(1);
 
 pub struct App {
     rx: Option<Receiver<Msg>>,
@@ -118,13 +140,14 @@ pub struct App {
     pub sim_ui: SimUiState,
     pub detected_simc: Option<DetectedSimc>,
     pub pending_simc_candidate: Option<PathBuf>,
+    simc_probe: RefCell<SimcProbeCache>,
     simc_job: Option<SimcJobHandle>,
     data_job: Option<EngineJobHandle>,
     sim_job: Option<SimJobHandle>,
     import_job: Option<ImportJobHandle>,
     pub updater: UpdaterController,
     pending_select: Option<PendingSelect>,
-    pending_toast: Option<String>,
+    pending_toast: Option<(String, bool)>,
     pub char_idx: usize,
     pub gear_sel: HashMap<String, String>,
     pub talent_sel: HashMap<String, String>,
@@ -138,8 +161,11 @@ pub struct App {
     ksl_cache: Option<(KslCacheKey, KslResult)>,
     #[cfg(test)]
     ksl_rebuilds: usize,
+    farm_cache: Option<(FarmCacheKey, Arc<Vec<rank::FarmSource>>)>,
+    #[cfg(test)]
+    farm_rebuilds: usize,
     pub expanded: Option<String>,
-    toast: Option<(String, f64)>,
+    toast: Option<(String, f64, bool)>,
     shot: Option<Shot>,
     frames: u64,
     args: Args,
@@ -148,8 +174,9 @@ pub struct App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        if let Some(job) = self.sim_job.take() {
+        if let Some(mut job) = self.sim_job.take() {
             job.cancel();
+            job.join_if_committing();
             drop(job);
         }
         if let Some(job) = self.simc_job.take() {
@@ -160,8 +187,9 @@ impl Drop for App {
             job.cancel();
             drop(job);
         }
-        if let Some(job) = self.import_job.take() {
+        if let Some(mut job) = self.import_job.take() {
             job.cancel();
+            job.join_if_committing();
             drop(job);
         }
     }
@@ -212,6 +240,7 @@ impl App {
             sim_ui,
             detected_simc: None,
             pending_simc_candidate: None,
+            simc_probe: RefCell::new(SimcProbeCache::default()),
             simc_job,
             data_job: None,
             sim_job: None,
@@ -236,6 +265,9 @@ impl App {
             ksl_cache: None,
             #[cfg(test)]
             ksl_rebuilds: 0,
+            farm_cache: None,
+            #[cfg(test)]
+            farm_rebuilds: 0,
             expanded: None,
             toast: None,
             shot: args.shot.clone().map(|path| Shot {
@@ -251,15 +283,41 @@ impl App {
 
     pub fn save_settings(&mut self) {
         if let Err(e) = self.settings.save(&self.app_data) {
-            self.pending_toast = Some(format!("Could not save settings: {e}"));
+            self.pending_toast = Some((format!("Could not save settings: {e}"), false));
         }
     }
 
+    fn probe_simc_path(&self, path: &Path, force_fresh: bool) -> bool {
+        let mut cache = self.simc_probe.borrow_mut();
+        if !force_fresh
+            && cache.path.as_deref() == Some(path)
+            && cache
+                .checked_at
+                .is_some_and(|t| t.elapsed() < SIMC_PROBE_TTL)
+        {
+            return cache.exists;
+        }
+        #[cfg(test)]
+        {
+            cache.probe_count += 1;
+        }
+        let exists = path.is_file();
+        cache.path = Some(path.to_path_buf());
+        cache.checked_at = Some(Instant::now());
+        cache.exists = exists;
+        exists
+    }
+
+    /// Returns the detected `simc` binary path using the ~1s throttled existence cache.
     pub fn simc_binary(&self) -> Option<PathBuf> {
-        self.detected_simc
-            .as_ref()
-            .map(|d| d.path.clone())
-            .filter(|p| p.is_file())
+        let path = &self.detected_simc.as_ref()?.path;
+        self.probe_simc_path(path, false).then(|| path.clone())
+    }
+
+    /// Uncached pre-launch existence check so starting a sim always verifies the binary on disk.
+    pub fn simc_binary_fresh(&self) -> Option<PathBuf> {
+        let path = &self.detected_simc.as_ref()?.path;
+        self.probe_simc_path(path, true).then(|| path.clone())
     }
 
     pub fn simc_ready(&self) -> bool {
@@ -287,7 +345,7 @@ impl App {
             return SimcState::Checking;
         }
         if let Some(d) = &self.detected_simc
-            && d.path.is_file()
+            && self.probe_simc_path(&d.path, false)
         {
             return SimcState::Ready {
                 version: d.version.clone(),
@@ -417,7 +475,7 @@ impl App {
             return;
         }
         self.sim_ui.refresh_parsed_simc();
-        let Some(simc_bin) = self.simc_binary() else {
+        let Some(simc_bin) = self.simc_binary_fresh() else {
             self.sim_ui.local_error = Some(InlineError {
                 message: copy::ERR_MISSING_SIMC.into(),
                 details: None,
@@ -481,7 +539,7 @@ impl App {
             job.cancel();
         }
         self.sim_ui.sim_progress = None;
-        self.pending_toast = Some(copy::ERR_CANCELLED.into());
+        self.pending_toast = Some((copy::ERR_CANCELLED.into(), false));
     }
 
     pub fn cancel_import(&mut self) {
@@ -490,7 +548,7 @@ impl App {
         }
         self.sim_ui.importing_url = false;
         self.sim_ui.importing_local = false;
-        self.pending_toast = Some("Import cancelled.".into());
+        self.pending_toast = Some(("Import cancelled.".into(), false));
     }
 
     pub fn try_start_raidbots_import(&mut self, ctx: &egui::Context) {
@@ -498,11 +556,13 @@ impl App {
             return;
         }
         let Some(root) = self.root.clone() else { return };
+        let shared_db = self.reload.as_ref().and_then(ReloadHandle::raidbots_db);
         self.sim_ui.import_error = None;
         self.sim_ui.importing_url = true;
         self.import_job = Some(raidbots_import::start_raidbots_url_import(
             self.sim_ui.raidbots_url.clone(),
             root,
+            shared_db,
             ctx.clone(),
         ));
     }
@@ -519,11 +579,13 @@ impl App {
         else {
             return;
         };
+        let shared_db = self.reload.as_ref().and_then(ReloadHandle::raidbots_db);
         self.sim_ui.import_error = None;
         self.sim_ui.importing_local = true;
         self.import_job = Some(raidbots_import::start_local_json_import(
             path,
             root,
+            shared_db,
             ui.ctx().clone(),
         ));
     }
@@ -545,20 +607,19 @@ impl App {
             while let Ok(m) = rx.try_recv() {
                 match m {
                     Msg::Snapshot(s) => {
+                        let prev_char_key = self.chars.get(self.char_idx).map(|c| c.key.clone());
                         self.chars = s.chars;
                         self.raidbots = s.raidbots;
                         self.loaded = true;
-                        let f = self.focus;
-                        for c in &mut self.chars {
-                            for r in &mut c.runs {
-                                rank::refocus(&mut Arc::make_mut(r).report, f);
-                            }
-                        }
+                        self.char_idx = prev_char_key
+                            .as_deref()
+                            .and_then(|k| self.chars.iter().position(|c| c.key == k))
+                            .unwrap_or(0);
                         self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
                         self.targets
                             .retain(|k, _| self.manual_targets.contains(k));
                         self.ksl_cache = None;
-                        self.char_idx = self.char_idx.min(self.chars.len().saturating_sub(1));
+                        self.farm_cache = None;
                         got_snapshot = true;
                     }
                     Msg::Status(s) => self.status = s,
@@ -566,6 +627,7 @@ impl App {
             }
         }
         if got_snapshot {
+            self.ensure_visible_runs_focused();
             self.try_apply_pending_select();
         }
 
@@ -630,17 +692,18 @@ impl App {
                                     }
                                     if user_triggered {
                                         self.pending_toast =
-                                            Some("SimulationCraft detected and verified".into());
+                                            Some(("SimulationCraft detected and verified".into(), false));
                                     }
                                 }
                                 None => {
                                     self.detected_simc = None;
                                     self.pending_simc_candidate = None;
                                     if user_triggered {
-                                        self.pending_toast = Some(
+                                        self.pending_toast = Some((
                                             "SimulationCraft not found — install it or browse to simc"
                                                 .into(),
-                                        );
+                                            false,
+                                        ));
                                     }
                                 }
                             }
@@ -658,7 +721,7 @@ impl App {
                                     self.sim_ui.setup_error = None;
                                     self.sim_ui.local_error = None;
                                     self.pending_toast =
-                                        Some("SimulationCraft binary verified and saved".into());
+                                        Some(("SimulationCraft binary verified and saved".into(), false));
                                 }
                                 Err(e) => {
                                     self.sim_ui.setup_error = Some(InlineError {
@@ -723,7 +786,7 @@ impl App {
                             if self.simc_ready() && self.raidbots_files_ready() {
                                 self.sim_ui.setup_expanded = Some(false);
                             }
-                            self.pending_toast = Some("Raidbots item data ready".into());
+                            self.pending_toast = Some(("Raidbots item data ready".into(), false));
                         }
                         EngineMsg::Failed { message, details } => {
                             data_finished = true;
@@ -789,6 +852,7 @@ impl App {
                             char_key,
                             run_id,
                             player,
+                            warning,
                         } => {
                             sim_finished = true;
                             self.sim_ui.sim_progress = None;
@@ -798,6 +862,7 @@ impl App {
                                 run_id,
                                 player,
                                 import_stage: None,
+                                warning,
                             });
                             if let Some(r) = &self.reload {
                                 r.trigger(false);
@@ -806,7 +871,7 @@ impl App {
                         SimMsg::Cancelled => {
                             sim_finished = true;
                             self.sim_ui.sim_progress = None;
-                            self.pending_toast = Some(copy::ERR_CANCELLED.into());
+                            self.pending_toast = Some((copy::ERR_CANCELLED.into(), false));
                         }
                         SimMsg::Failed { message, details } => {
                             sim_finished = true;
@@ -856,6 +921,7 @@ impl App {
                                 run_id: res.run_id,
                                 player: res.player,
                                 import_stage: Some(res.tag),
+                                warning: None,
                             });
                             if let Some(r) = &self.reload {
                                 r.trigger(false);
@@ -930,6 +996,7 @@ impl App {
                 let key = ch.key.clone();
                 self.gear_sel.insert(key, r);
             }
+            self.ensure_visible_runs_focused();
             if self.args.tab.is_none() && self.chars.is_empty() {
                 self.tab = Tab::Sim;
             }
@@ -950,12 +1017,6 @@ impl App {
         let run_kind = self.chars[ci]
             .find(&pending.run_id)
             .map(|r| r.report.kind);
-        let top_gain_txt = self.chars[ci]
-            .find(&pending.run_id)
-            .and_then(|r| rank::top_action(&r.report))
-            .and_then(|row| row.score)
-            .map(|s| format!(" ({})", gain_text(s.pct)))
-            .unwrap_or_default();
 
         match run_kind {
             Some(rank::RunKind::Talents) => {
@@ -969,31 +1030,152 @@ impl App {
                 self.tab = Tab::Overview;
             }
         }
+        self.ensure_visible_runs_focused();
+        let top_gain_txt = self.chars[ci]
+            .find(&pending.run_id)
+            .and_then(|r| rank::top_action(&r.report))
+            .and_then(|row| row.score)
+            .map(|s| format!(" ({})", gain_text(s.pct)))
+            .unwrap_or_default();
         self.expanded = None;
         self.slot_filter = None;
-        let toast_msg = if let Some(tag) = pending.import_stage {
-            format!(
-                "Report imported — {} ({}){top_gain_txt}",
-                pending.player,
-                tag.long()
-            )
+        if let Some(warn) = pending.warning {
+            let tail: Vec<&str> = warn
+                .log_tail
+                .iter()
+                .map(String::as_str)
+                .filter(|l| !l.trim().is_empty())
+                .rev()
+                .take(2)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let toast_msg = if tail.is_empty() {
+                format!("Sim ready — {}{top_gain_txt}\n{}", pending.player, warn.summary)
+            } else {
+                format!(
+                    "Sim ready — {}{top_gain_txt}\n{}\n{}",
+                    pending.player,
+                    warn.summary,
+                    tail.join(" | ")
+                )
+            };
+            self.pending_toast = Some((toast_msg, true));
         } else {
-            format!("Sim ready — {}{top_gain_txt}", pending.player)
+            let toast_msg = if let Some(tag) = pending.import_stage {
+                format!(
+                    "Report imported — {} ({}){top_gain_txt}",
+                    pending.player,
+                    tag.long()
+                )
+            } else {
+                format!("Sim ready — {}{top_gain_txt}", pending.player)
+            };
+            self.pending_toast = Some((toast_msg, false));
+        }
+    }
+
+    /// Refocuses ONLY the currently visible runs for the active character (selected gear run,
+    /// selected talent run, and any newer runs checked by the Overview banner) and ONLY when
+    /// their report focus differs from `self.focus`, preserving shared `Arc<RunData>` elsewhere.
+    pub fn ensure_visible_runs_focused(&mut self) {
+        let focus = self.focus;
+        let Some(ch) = self.chars.get_mut(self.char_idx) else {
+            return;
         };
-        self.pending_toast = Some(toast_msg);
+        let gear_id = self
+            .gear_sel
+            .get(&ch.key)
+            .filter(|id| ch.find(id).is_some())
+            .cloned()
+            .or_else(|| ch.default_gear().map(|r| r.run.id.clone()));
+        let tal_id = self
+            .talent_sel
+            .get(&ch.key)
+            .filter(|id| ch.find(id).is_some())
+            .cloned()
+            .or_else(|| ch.latest_talents().map(|r| r.run.id.clone()));
+        let gear_modified = gear_id
+            .as_deref()
+            .and_then(|id| ch.find(id))
+            .map(|r| r.run.modified);
+
+        for r in &mut ch.runs {
+            let is_visible = Some(r.run.id.as_str()) == gear_id.as_deref()
+                || Some(r.run.id.as_str()) == tal_id.as_deref()
+                || gear_modified.is_some_and(|gm| r.run.modified > gm);
+            if is_visible && r.report.focus != focus {
+                rank::refocus(&mut Arc::make_mut(r).report, focus);
+            }
+        }
+    }
+
+    pub fn select_char(&mut self, idx: usize) {
+        if idx < self.chars.len() {
+            self.char_idx = idx;
+            self.expanded = None;
+            self.slot_filter = None;
+            self.ensure_visible_runs_focused();
+        }
+    }
+
+    pub fn select_run(&mut self, char_key: String, run_id: String, kind: rank::RunKind) {
+        match kind {
+            rank::RunKind::Talents => {
+                self.talent_sel.insert(char_key, run_id);
+                self.tab = Tab::Talents;
+            }
+            _ => {
+                self.gear_sel.insert(char_key, run_id);
+                self.expanded = None;
+                self.tab = Tab::Overview;
+            }
+        }
+        self.ensure_visible_runs_focused();
     }
 
     pub fn set_focus(&mut self, f: Focus) {
         self.focus = f;
-        for c in &mut self.chars {
-            for r in &mut c.runs {
-                rank::refocus(&mut Arc::make_mut(r).report, f);
-            }
-        }
+        self.ensure_visible_runs_focused();
         // Refresh untouched default KeystoneLoot targets for the new focus while preserving
         // any manual checkbox customizations made by the user.
         self.targets.retain(|k, _| self.manual_targets.contains(k));
         self.ksl_cache = None;
+        self.farm_cache = None;
+    }
+
+    /// Cached `farm_sources` for the active gear run, keyed by `(character, run, focus, snapshot_gen)`.
+    pub fn farm_sources_for_gear(&mut self) -> Arc<Vec<rank::FarmSource>> {
+        let Some((char_key, run_id)) = self
+            .cur()
+            .zip(self.gear())
+            .map(|(ch, g)| (ch.key.clone(), g.run.id.clone()))
+        else {
+            return Arc::new(Vec::new());
+        };
+        let cache_key = FarmCacheKey {
+            char_key,
+            run_id,
+            focus: self.focus,
+            snapshot_gen: self.snapshot_gen,
+        };
+        if let Some((ref cached_key, ref cached_farms)) = self.farm_cache
+            && *cached_key == cache_key
+        {
+            return Arc::clone(cached_farms);
+        }
+        #[cfg(test)]
+        {
+            self.farm_rebuilds += 1;
+        }
+        let farms = self
+            .gear()
+            .map(|g| rank::farm_sources(&g.report))
+            .unwrap_or_default();
+        let arc = Arc::new(farms);
+        self.farm_cache = Some((cache_key, Arc::clone(&arc)));
+        arc
     }
 
     pub fn cur(&self) -> Option<&CharData> {
@@ -1080,7 +1262,11 @@ impl App {
     }
 
     pub fn toast(&mut self, ui: &Ui, text: String) {
-        self.toast = Some((text, ui.input(|i| i.time)));
+        self.toast = Some((text, ui.input(|i| i.time), false));
+    }
+
+    pub fn toast_warning(&mut self, ui: &Ui, text: String) {
+        self.toast = Some((text, ui.input(|i| i.time), true));
     }
 }
 
@@ -1142,6 +1328,9 @@ pub fn focus_delta(row: &Row, rep: &Report, focus: Focus) -> Option<engine::rank
 
 /// Tag pill text and color for a row.
 pub fn row_tag(r: &Row) -> (&'static str, Color32, bool) {
+    if r.score.is_none() {
+        return ("NOT SIMMED", MUTED, true);
+    }
     if r.noise() {
         return ("WITHIN NOISE", MUTED, true);
     }
@@ -1251,16 +1440,21 @@ impl eframe::App for App {
                     Ok((s, n)) => {
                         ctx.copy_text(s);
                         self.pending_toast =
-                            Some(format!("Copied KeystoneLoot string with {n} items"));
+                            Some((format!("Copied KeystoneLoot string with {n} items"), false));
                     }
                     Err(e) => {
-                        self.pending_toast = Some(format!("Cannot copy KeystoneLoot string: {e}"));
+                        self.pending_toast =
+                            Some((format!("Cannot copy KeystoneLoot string: {e}"), false));
                     }
                 }
             }
         }
-        if let Some(t) = self.pending_toast.take() {
-            self.toast(ui, t);
+        if let Some((t, is_warn)) = self.pending_toast.take() {
+            if is_warn {
+                self.toast_warning(ui, t);
+            } else {
+                self.toast(ui, t);
+            }
         }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG))
@@ -1989,9 +2183,7 @@ impl App {
         });
 
         if let Some(i) = clicked_char {
-            self.char_idx = i;
-            self.expanded = None;
-            self.slot_filter = None;
+            self.select_char(i);
         }
         if let Some((s, n)) = copied_ksl {
             ui.ctx().copy_text(s);
@@ -2001,19 +2193,42 @@ impl App {
 
     fn draw_toast(&mut self, ui: &mut Ui, main: Rect) {
         let now = ui.input(|i| i.time);
-        let Some((t, at_t)) = &self.toast else { return };
-        if now - at_t > 2.2 {
+        let Some((t, at_t, is_warning)) = &self.toast else {
+            return;
+        };
+        let duration = if *is_warning { 6.5 } else { 2.2 };
+        if now - at_t > duration {
             self.toast = None;
             return;
         }
         let p = ui.painter();
-        let g = p.layout_no_wrap(t.clone(), semi(14.0), INK);
+        let max_w = (main.width() - 80.0).clamp(240.0, 680.0);
+        let g = if *is_warning {
+            let mut j = egui::text::LayoutJob::single_section(
+                t.clone(),
+                egui::TextFormat {
+                    font_id: semi(13.0),
+                    color: INK,
+                    ..Default::default()
+                },
+            );
+            j.wrap.max_width = max_w;
+            p.layout_job(j)
+        } else {
+            p.layout_no_wrap(t.clone(), semi(14.0), INK)
+        };
+        let pad_y = if *is_warning { 18.0 } else { 16.0 };
         let r = Rect::from_center_size(
-            pos2(main.center().x, main.bottom() - 40.0),
-            g.size() + vec2(28.0, 16.0),
+            pos2(main.center().x, main.bottom() - (g.size().y / 2.0 + 26.0)),
+            g.size() + vec2(28.0, pad_y),
         );
         p.rect_filled(r, 5.0, SURFACE2);
-        p.rect_stroke(r, 5.0, Stroke::new(1.0, WIN_BORDER), StrokeKind::Inside);
+        p.rect_stroke(
+            r,
+            5.0,
+            Stroke::new(1.0, if *is_warning { GOLD } else { WIN_BORDER }),
+            StrokeKind::Inside,
+        );
         p.galley(r.center() - g.size() / 2.0, g, INK);
         ui.ctx().request_repaint();
     }
@@ -2144,6 +2359,7 @@ mod layout_tests {
             sim_ui: SimUiState::default(),
             detected_simc: None,
             pending_simc_candidate: None,
+            simc_probe: RefCell::new(SimcProbeCache::default()),
             simc_job: None,
             data_job: None,
             sim_job: None,
@@ -2163,6 +2379,8 @@ mod layout_tests {
             snapshot_gen: 0,
             ksl_cache: None,
             ksl_rebuilds: 0,
+            farm_cache: None,
+            farm_rebuilds: 0,
             expanded: None,
             toast: None,
             shot: None,
@@ -2280,8 +2498,8 @@ mod layout_tests {
         let inputs = Inputs::default();
         let report = rank::build_from_stages(
             &run,
-            stages,
-            Vec::new(),
+            &stages,
+            &[],
             &Context {
                 db: &db,
                 inputs: &inputs,
@@ -2468,8 +2686,8 @@ mod layout_tests {
         let inputs = Inputs::default();
         let report = rank::build_from_stages(
             &run,
-            stages,
-            Vec::new(),
+            &stages,
+            &[],
             &Context {
                 db: &db,
                 inputs: &inputs,
@@ -2578,8 +2796,8 @@ mod layout_tests {
         let inputs = Inputs::default();
         let rep = rank::build_from_stages(
             &run,
-            stages,
-            Vec::new(),
+            &stages,
+            &[],
             &Context {
                 db: &db,
                 inputs: &inputs,
@@ -2601,5 +2819,254 @@ mod layout_tests {
             "Focus::Both whisker must plot positive mean score, got {:.2}%",
             fd.pct
         );
+    }
+
+    #[test]
+    fn p1_2_row_tag_displays_not_simmed_when_score_is_none() {
+        let row = Row {
+            name: "missing_stage_row".into(),
+            title: "Missing Stage".into(),
+            subtitle: String::new(),
+            slot: None,
+            items: Vec::new(),
+            info: None,
+            origin: Origin::Drop,
+            talents: None,
+            deltas: std::collections::BTreeMap::new(),
+            score: None,
+            mapped: true,
+            replaces: None,
+            item_id: None,
+        };
+        let (lbl, col, dashed) = row_tag(&row);
+        assert_eq!(lbl, "NOT SIMMED");
+        assert_eq!(col, MUTED);
+        assert!(dashed);
+    }
+
+    #[test]
+    fn p1_7_selected_character_preserved_across_snapshot_insert_remove_and_defaults_when_gone() {
+        use std::sync::mpsc::channel;
+
+        let make_char = |key: &str| CharData {
+            key: key.into(),
+            dir: PathBuf::new(),
+            runs: Vec::new(),
+        };
+        let (tx, rx) = channel();
+        let mut app = test_app();
+        app.rx = Some(rx);
+        app.chars = vec![make_char("hunter/mm_b"), make_char("rogue/sub_c")];
+        app.char_idx = 1; // rogue/sub_c selected
+
+        // Insert a character before the selected one -> index shifts 1 -> 2, selection stays rogue/sub_c.
+        tx.send(Msg::Snapshot(model::Snapshot {
+            chars: vec![
+                make_char("deathknight/frost_a"),
+                make_char("hunter/mm_b"),
+                make_char("rogue/sub_c"),
+            ],
+            raidbots: true,
+        }))
+        .unwrap();
+        app.poll();
+        assert_eq!(app.char_idx, 2);
+        assert_eq!(app.cur().unwrap().key, "rogue/sub_c");
+
+        // Remove middle character -> index shifts 2 -> 1, selection stays rogue/sub_c.
+        tx.send(Msg::Snapshot(model::Snapshot {
+            chars: vec![make_char("deathknight/frost_a"), make_char("rogue/sub_c")],
+            raidbots: true,
+        }))
+        .unwrap();
+        app.poll();
+        assert_eq!(app.char_idx, 1);
+        assert_eq!(app.cur().unwrap().key, "rogue/sub_c");
+
+        // Remove selected character -> defaults to index 0.
+        tx.send(Msg::Snapshot(model::Snapshot {
+            chars: vec![make_char("deathknight/frost_a"), make_char("hunter/mm_b")],
+            raidbots: true,
+        }))
+        .unwrap();
+        app.poll();
+        assert_eq!(app.char_idx, 0);
+        assert_eq!(app.cur().unwrap().key, "deathknight/frost_a");
+    }
+
+    #[test]
+    fn p1_12_completed_sim_warning_surfaces_warning_toast_with_log_tail() {
+        use engine::items::ItemDb;
+        use engine::rank::{Context, Inputs};
+        use engine::runs::Run;
+        use engine::simc_json::parse_stage;
+        use std::collections::BTreeMap;
+        use std::sync::mpsc::channel;
+        use std::time::SystemTime;
+
+        let (tx_sim, rx_sim) = channel::<SimMsg>();
+        let (tx_snap, rx_snap) = channel::<Msg>();
+        let mut app = test_app();
+        app.sim_job = Some(SimJobHandle::from_rx_for_test(rx_sim));
+        app.rx = Some(rx_snap);
+
+        tx_sim
+            .send(SimMsg::Completed {
+                char_key: "rogue/subtlety_nem".into(),
+                run_id: "local_tg_1".into(),
+                player: "Nem".into(),
+                warning: Some(sim_runner::SimWarning {
+                    summary: "Top Gear Pass 2 (multi-slot combos) failed; saved Pass 1.".into(),
+                    log_tail: vec!["Pass 2 1 Target exited with code 42".into()],
+                }),
+            })
+            .unwrap();
+        app.poll();
+
+        let json = r#"{"version":"1210-01","sim":{"options":{"fight_style":"Patchwerk","desired_targets":1},"players":[{"name":"Nem","specialization":"Subtlety Rogue","collected_data":{"dps":{"mean":100000.0,"mean_std_dev":50.0}}}],"profilesets":{"results":[]}}}"#;
+        let mut stages = BTreeMap::new();
+        stages.insert(Tag::T1, parse_stage(json).unwrap());
+        let run = Run {
+            id: "local_tg_1".into(),
+            dir: PathBuf::new(),
+            stages: BTreeMap::new(),
+            meta: None,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let db = ItemDb::default();
+        let inputs = Inputs::default();
+        let report = rank::build_from_stages(&run, &stages, &[], &Context { db: &db, inputs: &inputs }, Focus::MPlus);
+        tx_snap
+            .send(Msg::Snapshot(model::Snapshot {
+                chars: vec![CharData {
+                    key: "rogue/subtlety_nem".into(),
+                    dir: PathBuf::new(),
+                    runs: vec![Arc::new(RunData { run, report })],
+                }],
+                raidbots: true,
+            }))
+            .unwrap();
+        app.poll();
+
+        let (toast_txt, is_warn) = app
+            .pending_toast
+            .as_ref()
+            .expect("warning toast expected after Pass 2 fallback");
+        assert!(*is_warn);
+        assert!(toast_txt.contains("Top Gear Pass 2"));
+        assert!(toast_txt.contains("exited with code 42"));
+    }
+
+    #[test]
+    fn p2_4_and_p2_5_refocus_only_visible_runs_farm_cache_and_simc_ready_throttle() {
+        use engine::items::{ItemDb, ItemInfo, SourceKind};
+        use engine::rank::{Context, Inputs};
+        use engine::runs::Run;
+        use engine::simc_json::parse_stage;
+        use std::collections::BTreeMap;
+        use std::time::SystemTime;
+
+        let make_run = |id: &str| {
+            let t1 = r#"{"version":"1210-01","sim":{"options":{"fight_style":"Patchwerk","desired_targets":1},"players":[{"name":"Nem","specialization":"Subtlety Rogue","collected_data":{"dps":{"mean":100000.0,"mean_std_dev":50.0}}}],"profilesets":{"results":[{"name":"drop_ring","mean":105000.0,"mean_std_dev":50.0,"overrides":{"gear":{"finger1":{"item_id":158366,"item_level":334}}}}]}}}"#;
+            let t5 = r#"{"version":"1210-01","sim":{"options":{"fight_style":"Patchwerk","desired_targets":5},"players":[{"name":"Nem","specialization":"Subtlety Rogue","collected_data":{"dps":{"mean":100000.0,"mean_std_dev":50.0}}}],"profilesets":{"results":[{"name":"drop_ring","mean":98000.0,"mean_std_dev":50.0,"overrides":{"gear":{"finger1":{"item_id":158366,"item_level":334}}}}]}}}"#;
+            let mut stages = BTreeMap::new();
+            stages.insert(Tag::T1, parse_stage(t1).unwrap());
+            stages.insert(Tag::T5, parse_stage(t5).unwrap());
+            let run = Run {
+                id: id.into(),
+                dir: PathBuf::new(),
+                stages: BTreeMap::new(),
+                meta: None,
+                modified: SystemTime::UNIX_EPOCH,
+            };
+            let mut db = ItemDb::default();
+            db.insert(
+                158366,
+                ItemInfo {
+                    name: "Temple Ring".into(),
+                    kind: SourceKind::Dungeon,
+                    instance: Some("Temple".into()),
+                    boss: Some("Galvazzt".into()),
+                },
+            );
+            let inputs = Inputs::default();
+            let report = rank::build_from_stages(
+                &run,
+                &stages,
+                &[],
+                &Context { db: &db, inputs: &inputs },
+                Focus::MPlus,
+            );
+            Arc::new(RunData { run, report })
+        };
+
+        let mut app = test_app();
+        app.focus = Focus::MPlus;
+        let c0_run = make_run("r0");
+        let c1_run = make_run("r1");
+        let c1_orig = Arc::clone(&c1_run);
+        app.chars = vec![
+            CharData {
+                key: "rogue/char0".into(),
+                dir: PathBuf::new(),
+                runs: vec![c0_run],
+            },
+            CharData {
+                key: "rogue/char1".into(),
+                dir: PathBuf::new(),
+                runs: vec![c1_run],
+            },
+        ];
+
+        // 1. P2-4: Switching focus to Raid refocuses visible char0 while leaving inactive char1 Arc untouched.
+        app.set_focus(Focus::Raid);
+        assert_eq!(app.chars[0].runs[0].report.focus, Focus::Raid);
+        assert!(
+            Arc::ptr_eq(&app.chars[1].runs[0], &c1_orig),
+            "inactive character's Arc<RunData> must not be cloned or refocused until selected"
+        );
+        assert_eq!(app.chars[1].runs[0].report.focus, Focus::MPlus);
+
+        // Selecting char1 refocuses its visible run on demand.
+        app.select_char(1);
+        assert_eq!(app.chars[1].runs[0].report.focus, Focus::Raid);
+
+        // 2. P2-5a: farm_sources_for_gear caches by (character, run, focus, snapshot_gen).
+        let f1 = app.farm_sources_for_gear();
+        let f2 = app.farm_sources_for_gear();
+        assert!(Arc::ptr_eq(&f1, &f2));
+        assert_eq!(app.farm_rebuilds, 1);
+        app.set_focus(Focus::MPlus);
+        let f3 = app.farm_sources_for_gear();
+        assert!(!Arc::ptr_eq(&f1, &f3));
+        assert_eq!(app.farm_rebuilds, 2);
+
+        // 3. P2-5c: simc_ready throttles disk checks (~1s) while simc_binary_fresh probes pre-launch.
+        let tmp_bin = std::env::temp_dir().join(format!(
+            "nem_sim_coach_p2_5_simc_probe_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_bin, b"simc").unwrap();
+        app.detected_simc = Some(DetectedSimc {
+            path: tmp_bin.clone(),
+            version: Some("1210".into()),
+            banner: "SimulationCraft 1210".into(),
+            is_custom: true,
+        });
+        for _ in 0..5 {
+            assert!(app.simc_ready());
+        }
+        assert_eq!(
+            app.simc_probe.borrow().probe_count,
+            1,
+            "repeated simc_ready calls within 1s must only stat disk once"
+        );
+        assert!(app.simc_binary_fresh().is_some());
+        assert_eq!(
+            app.simc_probe.borrow().probe_count,
+            2,
+            "pre-launch simc_binary_fresh must force an uncached disk check"
+        );
+        let _ = std::fs::remove_file(&tmp_bin);
     }
 }
