@@ -2,6 +2,22 @@
 
 All notable changes to **Nem Sim Coach** are documented in this file.
 
+## [0.7.1] - 2026-12-23
+
+### Performance
+- Added a selective JSON byte scanner for SimC stage outputs and Raidbots data, skipping large unused subtrees for faster report loading.
+- Replaced per-character item database cloning with an O(1) shared `ItemDb` overlay and cached parsed stage results across Raidbots reloads.
+
+### Reliability & Hardening
+- Added cancellable HTTP body streaming with prompt socket shutdown and reader cleanup so cancelling stalled Raidbots downloads never leaks threads or connections.
+- Hardened atomic writes and Top Gear Pass 2 merging so disk-full errors, corrupt outputs, or failed stage merges preserve existing files and Pass 1 results without leftover temporary files.
+- Hardened local SimulationCraft execution and cancellation: explicit `input=` arguments for paths with spaces, Unicode, or `=`, non-blocking cancel when child processes hold pipes open, bounded log ring buffers, and rejection of empty or truncated `json2` outputs.
+- Added a 1 MiB decompression limit on KeystoneLoot decoding, non-finite delta and bounds guards in ranking, and file-size change detection for run cache invalidation.
+
+### CLI & Visual Polish
+- Added Windows PE VersionInfo metadata to `simcoach.exe` and strict `-h`/`--help` and argument parsing with clean exit codes.
+- Updated README cover art and V4A app icons.
+
 ## [0.7.0] - 2026-12-22
 
 ### Accuracy & Engine

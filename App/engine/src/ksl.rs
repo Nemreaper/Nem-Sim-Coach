@@ -45,15 +45,25 @@ pub fn encode(list: &KslList) -> Result<String, String> {
     Ok(s)
 }
 
+/// Maximum decompressed JSON payload size accepted by `decode` (1 MiB) to block zlib bombs.
+pub const MAX_KSL_DECOMPRESSED_BYTES: u64 = 1024 * 1024;
+
 pub fn decode(s: &str) -> Result<KslList, String> {
     let s = s.trim();
     let payload = s.split_once(',').map(|(_, p)| p).unwrap_or(s);
     let comp = STANDARD.decode(payload.trim()).map_err(|e| e.to_string())?;
-    let mut raw = String::new();
+    let mut raw = Vec::new();
     ZlibDecoder::new(&comp[..])
-        .read_to_string(&mut raw)
+        .take(MAX_KSL_DECOMPRESSED_BYTES + 1)
+        .read_to_end(&mut raw)
         .map_err(|e| e.to_string())?;
-    serde_json::from_str(&raw).map_err(|e| e.to_string())
+    if (raw.len() as u64) > MAX_KSL_DECOMPRESSED_BYTES {
+        return Err(format!(
+            "KeystoneLoot payload exceeded size limit ({MAX_KSL_DECOMPRESSED_BYTES} bytes)"
+        ));
+    }
+    let text = String::from_utf8(raw).map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
 /// One spec's list.
@@ -156,5 +166,27 @@ mod tests {
             assert_eq!(spec_id(name), Some(id), "missing spec id for {name}");
             assert!(seen.insert(id), "duplicate spec id {id} for {name}");
         }
+    }
+
+    #[test]
+    fn b1_ksl_decode_rejects_empty_garbage_truncated_and_zlib_bomb() {
+        assert!(decode("").is_err());
+        assert!(decode("   ").is_err());
+        assert!(decode("KeystoneLoot:v3,!!!not-base64!!!").is_err());
+        assert!(decode("KeystoneLoot:v3,eJzT").is_err()); // truncated zlib
+
+        // Crafted high-ratio zlib payload: 2 MiB of spaces compresses to ~2 KiB.
+        // Without a decompression cap, decode() allocates and parses the entire 2 MiB+.
+        let bomb_raw = vec![b' '; 2 * 1024 * 1024];
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&bomb_raw).unwrap();
+        let comp = enc.finish().unwrap();
+        let bomb = format!("KeystoneLoot:v3,{}", STANDARD.encode(comp));
+        let err = decode(&bomb).unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("limit")
+                || err.to_ascii_lowercase().contains("too large"),
+            "expected decompression size limit error, got: {err}"
+        );
     }
 }

@@ -191,45 +191,12 @@ pub fn infer_class_slug(spec: &str) -> Option<&'static str> {
     None
 }
 
-#[derive(Deserialize)]
-struct Root {
-    #[serde(default)]
-    version: String,
-    sim: Sim,
-}
-#[derive(Deserialize)]
-struct Sim {
-    #[serde(default)]
-    options: Options,
-    players: Vec<Player>,
-    #[serde(default)]
-    profilesets: Option<Profilesets>,
-}
 #[derive(Deserialize, Default)]
 struct Options {
     #[serde(default)]
     fight_style: String,
     #[serde(default)]
     desired_targets: Option<serde_json::Value>,
-}
-#[derive(Deserialize)]
-struct Player {
-    name: String,
-    #[serde(default)]
-    specialization: String,
-    #[serde(default)]
-    talents: Option<serde_json::Value>,
-    #[serde(default)]
-    collected_data: Collected,
-    #[serde(default)]
-    gear: BTreeMap<String, JGear>,
-    #[serde(default)]
-    scale_factors: BTreeMap<String, f64>,
-}
-#[derive(Deserialize, Default)]
-struct Collected {
-    #[serde(default)]
-    dps: Dps,
 }
 #[derive(Deserialize, Default)]
 struct Dps {
@@ -395,37 +362,141 @@ fn parse_set_overrides(val: &serde_json::Value) -> Option<SetOverrides> {
 }
 
 pub fn read_stage(path: &Path) -> Result<Stage, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    parse_stage(&text).map_err(|e| format!("{}: {e}", path.display()))
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_stage_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn parse_stage(text: &str) -> Result<Stage, String> {
-    let root: Root = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    let p = root
-        .sim
-        .players
-        .into_iter()
-        .next()
-        .ok_or("no player in the sim")?;
-    let targets = match root.sim.options.desired_targets {
-        Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(1) as u32,
+    parse_stage_bytes(text.as_bytes())
+}
+
+fn parse_stage_bytes(bytes: &[u8]) -> Result<Stage, String> {
+    use crate::json_scan::Scanner;
+
+    let mut sc = Scanner::new(bytes);
+    let mut version = String::new();
+    let mut has_sim = false;
+    let mut options = Options::default();
+    let mut has_players = false;
+    let mut has_player0 = false;
+    let mut player_name: Option<String> = None;
+    let mut spec = String::new();
+    let mut talents = String::new();
+    let mut dps = Dps::default();
+    let mut gear_map: BTreeMap<String, JGear> = BTreeMap::new();
+    let mut scale_factors: BTreeMap<String, f64> = BTreeMap::new();
+    let mut profilesets: Option<Profilesets> = None;
+
+    sc.read_object(|key, s| match key {
+        b"version" => {
+            version = s.read_string()?;
+            Ok(())
+        }
+        b"sim" => {
+            has_sim = true;
+            s.read_object(|skey, s| match skey {
+                b"options" => {
+                    let sl = s.capture_value()?;
+                    options = serde_json::from_slice(sl).map_err(|e| e.to_string())?;
+                    Ok(())
+                }
+                b"players" => {
+                    has_players = true;
+                    s.read_array(|idx, s| {
+                        if idx == 0 {
+                            has_player0 = true;
+                            s.read_object(|pkey, s| match pkey {
+                                b"name" => {
+                                    player_name = Some(s.read_string()?);
+                                    Ok(())
+                                }
+                                b"specialization" => {
+                                    spec = s.read_string()?;
+                                    Ok(())
+                                }
+                                b"talents" => {
+                                    s.skip_ws();
+                                    if s.peek() == Some(b'"') {
+                                        talents = s.read_string()?;
+                                    } else {
+                                        s.skip_value()?;
+                                    }
+                                    Ok(())
+                                }
+                                b"collected_data" => {
+                                    s.skip_ws();
+                                    if s.peek() == Some(b'{') {
+                                        s.read_object(|ckey, s| {
+                                            if ckey == b"dps" {
+                                                let sl = s.capture_value()?;
+                                                dps = serde_json::from_slice(sl)
+                                                    .map_err(|e| e.to_string())?;
+                                            } else {
+                                                s.skip_value()?;
+                                            }
+                                            Ok(())
+                                        })
+                                    } else {
+                                        s.skip_value()
+                                    }
+                                }
+                                b"gear" => {
+                                    let sl = s.capture_value()?;
+                                    gear_map =
+                                        serde_json::from_slice(sl).map_err(|e| e.to_string())?;
+                                    Ok(())
+                                }
+                                b"scale_factors" => {
+                                    let sl = s.capture_value()?;
+                                    scale_factors =
+                                        serde_json::from_slice(sl).map_err(|e| e.to_string())?;
+                                    Ok(())
+                                }
+                                _ => s.skip_value(),
+                            })
+                        } else {
+                            s.skip_value()
+                        }
+                    })
+                }
+                b"profilesets" => {
+                    let sl = s.capture_value()?;
+                    profilesets = serde_json::from_slice(sl).map_err(|e| e.to_string())?;
+                    Ok(())
+                }
+                _ => s.skip_value(),
+            })
+        }
+        _ => s.skip_value(),
+    })?;
+    sc.expect_eof()?;
+
+    if !has_sim {
+        return Err("missing field `sim`".into());
+    }
+    if !has_players {
+        return Err("missing field `players`".into());
+    }
+    if !has_player0 {
+        return Err("no player in the sim".into());
+    }
+    let player = player_name.ok_or("missing field `name`")?;
+
+    let targets = match options.desired_targets {
+        Some(serde_json::Value::Number(n)) => {
+            u32::try_from(n.as_u64().unwrap_or(1)).unwrap_or(u32::MAX)
+        }
         Some(serde_json::Value::String(s)) => s.parse().unwrap_or(1),
         _ => 1,
     };
-    let talents = match p.talents {
-        Some(serde_json::Value::String(s)) => s,
-        _ => String::new(),
-    };
-    let base_err = if p.collected_data.dps.mean_std_dev > 0.0 {
-        p.collected_data.dps.mean_std_dev
-    } else if p.collected_data.dps.count > 0 && p.collected_data.dps.std_dev > 0.0 {
-        p.collected_data.dps.std_dev / (p.collected_data.dps.count as f64).sqrt()
+    let base_err = if dps.mean_std_dev > 0.0 {
+        dps.mean_std_dev
+    } else if dps.count > 0 && dps.std_dev > 0.0 {
+        dps.std_dev / (dps.count as f64).sqrt()
     } else {
         0.0
     };
-    let sets = root
-        .sim
-        .profilesets
+    let sets = profilesets
         .map(|ps| ps.results)
         .unwrap_or_default()
         .into_iter()
@@ -450,15 +521,14 @@ pub fn parse_stage(text: &str) -> Result<Stage, String> {
         })
         .collect();
     Ok(Stage {
-        fight_style: root.sim.options.fight_style,
+        fight_style: options.fight_style,
         targets,
-        player: p.name,
-        spec: p.specialization,
+        player,
+        spec,
         talents,
-        mean: p.collected_data.dps.mean,
+        mean: dps.mean,
         err: base_err,
-        gear: p
-            .gear
+        gear: gear_map
             .into_iter()
             .map(|(slot, g)| GearItem {
                 slot,
@@ -468,8 +538,8 @@ pub fn parse_stage(text: &str) -> Result<Stage, String> {
             })
             .collect(),
         sets,
-        simc_version: root.version,
-        scale_factors: p.scale_factors,
+        simc_version: version,
+        scale_factors,
     })
 }
 
@@ -571,5 +641,46 @@ mod tests {
         assert_eq!(ovr0.gear[0].item_level, Some(334));
         let ovr1 = st.sets[1].overrides.as_ref().unwrap();
         assert_eq!(ovr1.talents.as_deref(), Some("CUQA5HmDzx68KWyrW"));
+    }
+
+    #[test]
+    fn b1_parse_stage_handles_empty_corrupt_truncated_wrong_schema_and_huge_targets() {
+        assert!(parse_stage("").is_err());
+        assert!(parse_stage("not json at all").is_err());
+        assert!(parse_stage(r#"{"version":"1210","sim":{"players":[{"name":"A""#).is_err());
+        assert!(parse_stage("{}").is_err());
+        assert!(parse_stage(r#"{"sim":{"players":[]}}"#).is_err());
+
+        // Invalid UTF-8 binary file rejected cleanly by read_stage.
+        let dir = std::env::temp_dir().join(format!(
+            "nem_sim_coach_b1_simc_json_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin_path = dir.join("binary.json");
+        std::fs::write(&bin_path, [0xFF, 0xFE, 0x00, 0x80]).unwrap();
+        assert!(read_stage(&bin_path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Huge u64 desired_targets (> u32::MAX) must saturate rather than wrap to 0 -> Tag::T1.
+        let huge = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 4294967296 },
+                "players": [{
+                    "name": "Overflow",
+                    "specialization": "Subtlety Rogue",
+                    "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } }
+                }]
+            }
+        }"#;
+        let st = parse_stage(huge).unwrap();
+        assert!(
+            st.targets >= 8,
+            "desired_targets=4294967296 wrapped to {}",
+            st.targets
+        );
+        assert_eq!(st.infer_tag(), Tag::T8);
     }
 }

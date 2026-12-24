@@ -5,17 +5,119 @@ use engine::rank::{self, Context, Focus, Inputs};
 use engine::runs;
 use std::path::PathBuf;
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) != Some("report") || args.len() < 3 {
-        eprintln!("usage: simcoach report <char-dir> <run-id> [m+|raid|both] [--raidbots <dir>]");
-        std::process::exit(2);
+const USAGE: &str = "usage: simcoach report <char-dir> <run-id> [m+|raid|both] [--raidbots <dir>]";
+
+enum Action {
+    Help,
+    Report {
+        dir: PathBuf,
+        run_id: String,
+        focus: Focus,
+        raidbots: Option<PathBuf>,
+    },
+}
+
+fn parse_args(args: &[String]) -> Result<Action, String> {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return Err("missing command".to_string());
+    };
+    if matches!(cmd, "-h" | "--help") {
+        if args.len() == 1 {
+            return Ok(Action::Help);
+        }
+        return Err(format!("unexpected argument '{}'", args[1]));
     }
-    let dir = PathBuf::from(&args[1]);
-    let focus = match args.get(3).map(String::as_str) {
+    if cmd != "report" {
+        return if cmd.starts_with('-') {
+            Err(format!("unknown option '{cmd}'"))
+        } else {
+            Err(format!("unknown command '{cmd}'"))
+        };
+    }
+    if args.len() == 2 && matches!(args[1].as_str(), "-h" | "--help") {
+        return Ok(Action::Help);
+    }
+
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut raidbots: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--raidbots" {
+            if raidbots.is_some() {
+                return Err("duplicate option '--raidbots'".to_string());
+            }
+            let Some(val) = args.get(i + 1).map(String::as_str) else {
+                return Err("missing value for '--raidbots'".to_string());
+            };
+            if val.is_empty() || val.starts_with('-') {
+                return Err("missing value for '--raidbots'".to_string());
+            }
+            raidbots = Some(PathBuf::from(val));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--raidbots=") {
+            if raidbots.is_some() {
+                return Err("duplicate option '--raidbots'".to_string());
+            }
+            if val.is_empty() || val.starts_with('-') {
+                return Err("missing value for '--raidbots'".to_string());
+            }
+            raidbots = Some(PathBuf::from(val));
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option '{arg}'"));
+        } else {
+            positionals.push(arg);
+            i += 1;
+        }
+    }
+
+    if positionals.is_empty() {
+        return Err("missing required arguments <char-dir> and <run-id>".to_string());
+    }
+    if positionals.len() == 1 {
+        return Err("missing required argument <run-id>".to_string());
+    }
+    if positionals.len() > 3 {
+        return Err(format!("unexpected argument '{}'", positionals[3]));
+    }
+
+    let focus = match positionals.get(2).copied() {
+        None | Some("m+") => Focus::MPlus,
         Some("raid") => Focus::Raid,
         Some("both") => Focus::Both,
-        _ => Focus::MPlus,
+        Some(other) => {
+            return Err(format!(
+                "invalid focus '{other}' (expected m+, raid, or both)"
+            ));
+        }
+    };
+
+    Ok(Action::Report {
+        dir: PathBuf::from(positionals[0]),
+        run_id: positionals[1].to_string(),
+        focus,
+        raidbots,
+    })
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (dir, run_id, focus, raidbots) = match parse_args(&args) {
+        Ok(Action::Help) => {
+            println!("{USAGE}");
+            return;
+        }
+        Ok(Action::Report {
+            dir,
+            run_id,
+            focus,
+            raidbots,
+        }) => (dir, run_id, focus, raidbots),
+        Err(msg) => {
+            eprintln!("error: {msg}\n{USAGE}");
+            std::process::exit(2);
+        }
     };
     let root = dir.parent().and_then(|p| p.parent()).map(PathBuf::from);
     let chars = root.as_deref().map(runs::discover).unwrap_or_default();
@@ -23,10 +125,9 @@ fn main() {
         eprintln!("no runs found for {}", dir.display());
         std::process::exit(1);
     };
-    let Some(run) = ch.runs.iter().find(|r| r.id == args[2]) else {
+    let Some(run) = ch.runs.iter().find(|r| r.id == run_id) else {
         eprintln!(
-            "run '{}' not found; runs: {}",
-            args[2],
+            "run '{run_id}' not found; runs: {}",
             ch.runs
                 .iter()
                 .map(|r| r.id.as_str())
@@ -37,10 +138,8 @@ fn main() {
     };
     let mut db =
         ItemDb::from_candidates(&ch.sims_dir().join("candidates.json")).unwrap_or_default();
-    if let Some(pos) = args.iter().position(|a| a == "--raidbots")
-        && let Some(d) = args.get(pos + 1)
-    {
-        match ItemDb::from_raidbots(&PathBuf::from(d)) {
+    if let Some(d) = raidbots {
+        match ItemDb::from_raidbots(&d) {
             Ok(rb) => db.merge(rb),
             Err(e) => eprintln!("raidbots: {e}"),
         }

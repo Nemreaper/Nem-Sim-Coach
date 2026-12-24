@@ -1084,4 +1084,110 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err3, FetchError::TooLarge(8)));
     }
+
+    #[test]
+    fn b1_parse_github_release_handles_empty_truncated_invalid_utf8_missing_tag_and_overflow_semver() {
+        assert!(parse_github_release(b"", "0.7.0").is_err());
+        assert!(parse_github_release(b"{\"tag_name\":\"v0.8.0\"", "0.7.0").is_err());
+        assert!(parse_github_release(&[0xFF, 0xFE, 0x00], "0.7.0").is_err());
+        assert!(parse_github_release(b"{}", "0.7.0").is_err());
+        // Overflowing u64 component in tag_name -> safely returns Ok(None) (ignored, no panic).
+        assert_eq!(
+            parse_github_release(b"{\"tag_name\":\"v99999999999999999999.0.0\"}", "0.7.0").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn b1_updater_controller_poll_handles_manual_vs_silent_failure_and_disconnect() {
+        // Silent background failure stays Idle and keeps drawer closed.
+        let mut ctrl = UpdaterController::default();
+        let (tx, rx) = channel();
+        ctrl.phase = UpdatePhase::Checking { manual: false };
+        ctrl.job = Some(UpdaterJobHandle {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        tx.send(UpdaterMsg::CheckFailed {
+            manual: false,
+            details: "offline".into(),
+        })
+        .unwrap();
+        ctrl.poll();
+        assert_eq!(ctrl.phase, UpdatePhase::Idle);
+        assert!(!ctrl.drawer_open);
+
+        // Manual failure surfaces Error and opens drawer.
+        let (tx2, rx2) = channel();
+        ctrl.phase = UpdatePhase::Checking { manual: true };
+        ctrl.job = Some(UpdaterJobHandle {
+            rx: rx2,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        tx2.send(UpdaterMsg::CheckFailed {
+            manual: true,
+            details: "HTTP 500".into(),
+        })
+        .unwrap();
+        ctrl.poll();
+        assert!(matches!(ctrl.phase, UpdatePhase::Error { .. }));
+        assert!(ctrl.drawer_open);
+
+        // Disconnected channel on manual check surfaces Error cleanly.
+        let (tx3, rx3) = channel::<UpdaterMsg>();
+        drop(tx3);
+        ctrl.phase = UpdatePhase::Checking { manual: true };
+        ctrl.job = Some(UpdaterJobHandle {
+            rx: rx3,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        ctrl.poll();
+        assert!(matches!(ctrl.phase, UpdatePhase::Error { .. }));
+        assert!(ctrl.job.is_none());
+    }
+
+    #[test]
+    fn b1_stream_writer_storage_full_returns_fetch_io_error_cleanly() {
+        struct StorageFullWriter {
+            limit: usize,
+            written: usize,
+        }
+        impl Write for StorageFullWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.written >= self.limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "simulated disk full",
+                    ));
+                }
+                let take = (self.limit - self.written).min(buf.len());
+                self.written += take;
+                Ok(take)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let cancel = AtomicBool::new(false);
+        let mut reader = io::Cursor::new(vec![b'x'; 128]);
+        let mut writer = StorageFullWriter {
+            limit: 32,
+            written: 0,
+        };
+        let err = read_stream_with_cancel_and_deadline(
+            &mut reader,
+            &mut writer,
+            1024,
+            Some(128),
+            &cancel,
+            Instant::now() + Duration::from_secs(5),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, FetchError::Io(ref s) if s.contains("simulated disk full")),
+            "expected FetchError::Io on StorageFull, got: {err:?}"
+        );
+    }
 }

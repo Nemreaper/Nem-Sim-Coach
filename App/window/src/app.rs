@@ -249,8 +249,10 @@ impl App {
         }
     }
 
-    pub fn save_settings(&self) {
-        let _ = self.settings.save(&self.app_data);
+    pub fn save_settings(&mut self) {
+        if let Err(e) = self.settings.save(&self.app_data) {
+            self.pending_toast = Some(format!("Could not save settings: {e}"));
+        }
     }
 
     pub fn simc_binary(&self) -> Option<PathBuf> {
@@ -570,6 +572,7 @@ impl App {
         // 2a. Poll background simc scanner / verifier
         let mut simc_finished = false;
         let mut simc_disconnected = false;
+        let mut simc_save_settings = false;
         if let Some(job) = &self.simc_job {
             loop {
                 match job.rx.try_recv() {
@@ -580,7 +583,7 @@ impl App {
                             match outcome {
                                 StartupSimcOutcome::Verified(d) => {
                                     self.settings.simc_version_banner = Some(d.banner.clone());
-                                    self.save_settings();
+                                    simc_save_settings = true;
                                     self.detected_simc = Some(d);
                                     self.pending_simc_candidate = None;
                                     self.sim_ui.local_error = None;
@@ -613,7 +616,7 @@ impl App {
                                 Some(d) => {
                                     self.settings.custom_simc_path = Some(d.path.clone());
                                     self.settings.simc_version_banner = Some(d.banner.clone());
-                                    self.save_settings();
+                                    simc_save_settings = true;
                                     self.detected_simc = Some(d);
                                     self.pending_simc_candidate = None;
                                     self.sim_ui.local_error = None;
@@ -649,7 +652,7 @@ impl App {
                                 Ok(d) => {
                                     self.settings.custom_simc_path = Some(d.path.clone());
                                     self.settings.simc_version_banner = Some(d.banner.clone());
-                                    self.save_settings();
+                                    simc_save_settings = true;
                                     self.detected_simc = Some(d);
                                     self.pending_simc_candidate = None;
                                     self.sim_ui.setup_error = None;
@@ -679,6 +682,9 @@ impl App {
                 }
             }
         }
+        if simc_save_settings {
+            self.save_settings();
+        }
         if simc_disconnected && !simc_finished {
             simc_finished = true;
             self.sim_ui.checking_simc = false;
@@ -696,6 +702,7 @@ impl App {
         // 2b. Poll Raidbots static item data HTTPS downloader
         let mut data_finished = false;
         let mut data_disconnected = false;
+        let mut data_save_settings = false;
         if let Some(job) = &self.data_job {
             loop {
                 match job.rx.try_recv() {
@@ -709,7 +716,7 @@ impl App {
                             self.sim_ui.download_progress = None;
                             self.sim_ui.setup_error = None;
                             self.settings.raidbots_date = Some(raidbots_date);
-                            self.save_settings();
+                            data_save_settings = true;
                             if let Some(r) = &self.reload {
                                 r.trigger(true);
                             }
@@ -739,6 +746,9 @@ impl App {
                     }
                 }
             }
+        }
+        if data_save_settings {
+            self.save_settings();
         }
         if data_disconnected && !data_finished {
             data_finished = true;

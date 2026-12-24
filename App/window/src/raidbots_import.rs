@@ -458,7 +458,8 @@ pub fn import_json_bytes(
                 profileset_slots.insert(def.name, def.items[0].slot.clone());
             }
         }
-        let _ = write_atomic_bytes(&sims_dir.join(format!("{run_id}.simc")), clean_ps.as_bytes());
+        write_atomic_bytes(&sims_dir.join(format!("{run_id}.simc")), clean_ps.as_bytes())
+            .map_err(|e| format!("write imported .simc: {e}"))?;
     }
 
     // Whenever profileset names use Raidbots Droptimizer `/` encoding
@@ -472,7 +473,8 @@ pub fn import_json_bytes(
         if !meta_entries.is_empty()
             && let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta_entries)
         {
-            let _ = write_atomic_bytes(&sims_dir.join(format!("{run_id}_meta.json")), &meta_bytes);
+            write_atomic_bytes(&sims_dir.join(format!("{run_id}_meta.json")), &meta_bytes)
+                .map_err(|e| format!("write imported _meta.json: {e}"))?;
         }
     }
 
@@ -1089,5 +1091,90 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
         assert_eq!(rep_fallback.rows[0].replaces.as_deref(), Some("Old Signet"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn b1_import_rejects_empty_binary_invalid_utf8_truncated_and_wrong_version_json() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_b1_bad_imports_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let src_dir = base.join("src");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let cases: &[(&str, &[u8])] = &[
+            ("empty.json", b""),
+            ("binary.json", &[0x00, 0xFF, 0xFE, 0x80, 0x13, 0x37]),
+            ("truncated.json", br#"{"version":"1210","sim":{"players":[{"name":"Nem""#),
+            ("wrong_schema.json", br#"{"raidbots_v99":true,"results":[]}"#),
+            ("no_players.json", br#"{"version":"1210","sim":{"players":[]}}"#),
+        ];
+        for (name, bytes) in cases {
+            let p = src_dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            let (msg, _) = import_local_json(&p, &root).unwrap_err();
+            assert_eq!(msg, copy::ERR_INVALID_LOCAL_JSON, "failed case {name}");
+        }
+        // None of the failed imports may create character runs on disk.
+        assert!(runs::discover(&root).is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn b1_repeated_local_and_raidbots_imports_are_idempotent_with_no_duplicate_runs() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_b1_idempotent_imports_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let src_dir = base.join("src");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let sample = r#"{
+            "version": "1210-01",
+            "simbot": { "charClass": "rogue", "player": "Nemreaper" },
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{
+                    "name": "Nemreaper",
+                    "specialization": "Subtlety Rogue",
+                    "collected_data": { "dps": { "mean": 100000.0, "mean_std_dev": 50.0 } }
+                }],
+                "profilesets": { "results": [] }
+            }
+        }"#;
+        let local_file = src_dir.join("repeat_1t.json");
+        fs::write(&local_file, sample).unwrap();
+
+        let r1 = import_local_json(&local_file, &root).unwrap();
+        let r2 = import_local_json(&local_file, &root).unwrap();
+        assert_eq!(r1.run_id, r2.run_id);
+
+        let rb_id = raidbots_run_id("AbCdEf123456");
+        let u1 = import_json_bytes(sample.as_bytes(), &root, Some(&rb_id)).unwrap();
+        let u2 = import_json_bytes(sample.as_bytes(), &root, Some(&rb_id)).unwrap();
+        assert_eq!(u1.run_id, u2.run_id);
+
+        let chars = runs::discover(&root);
+        assert_eq!(chars.len(), 1);
+        assert_eq!(chars[0].runs.len(), 2, "expected 1 local + 1 raidbots run with zero duplicates");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn b1_raidbots_fetch_error_messages_cover_too_large_io_and_offline() {
+        assert!(raidbots_fetch_error_message(&FetchError::TooLarge(50 * 1024 * 1024)).contains("50 MB"));
+        assert_eq!(
+            raidbots_fetch_error_message(&FetchError::Io("disk full".into())),
+            copy::ERR_INVALID_RAIDBOTS_URL
+        );
+        assert!(raidbots_fetch_error_message(&FetchError::Transport("connection refused".into())).contains("offline"));
     }
 }

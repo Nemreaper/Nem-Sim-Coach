@@ -4,7 +4,7 @@ use crate::engine_mgr::{atomic_replace_file, copy, write_atomic_bytes};
 use engine::simc_input::{self, ItemSpec};
 use engine::simc_json::Tag;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -1805,6 +1805,40 @@ pub fn build_top_gear_combo_pass_with_meta(
     })
 }
 
+/// Merges Pass 2 combo stage outputs into Pass 1 `staged_outputs` using sibling files so any
+/// failure on a later stage leaves every Pass 1 stage file on disk completely unmodified.
+/// Returns `true` and swaps `staged_outputs` only if every stage merges cleanly.
+pub(crate) fn merge_pass2_staged_outputs(
+    staging_dir: &Path,
+    run_id: &str,
+    staged_outputs: &mut BTreeMap<Tag, PathBuf>,
+    combo_outputs: &BTreeMap<Tag, PathBuf>,
+) -> bool {
+    if combo_outputs.len() != staged_outputs.len() {
+        return false;
+    }
+    let mut merged_paths: BTreeMap<Tag, PathBuf> = BTreeMap::new();
+    for (&tag, combo_path) in combo_outputs {
+        let merged_dst = staging_dir.join(format!("{run_id}_merged_{}.json", tag.code()));
+        let ok = staged_outputs
+            .get(&tag)
+            .and_then(|base_path| {
+                let b_txt = fs::read_to_string(base_path).ok()?;
+                let e_txt = fs::read_to_string(combo_path).ok()?;
+                let merged = merge_stage_json_profilesets(&b_txt, &e_txt).ok()?;
+                write_atomic_bytes(&merged_dst, merged.as_bytes()).ok()?;
+                Some(())
+            })
+            .is_some();
+        if !ok {
+            return false;
+        }
+        merged_paths.insert(tag, merged_dst);
+    }
+    *staged_outputs = merged_paths;
+    true
+}
+
 /// Appends profileset results from a Pass 2 JSON2 document into a Pass 1 JSON2 document.
 pub fn merge_stage_json_profilesets(base_json: &str, extra_json: &str) -> Result<String, String> {
     let mut base: serde_json::Value =
@@ -2381,6 +2415,17 @@ pub fn normalize_stages_for_class(class_token: &str, stages: &[Tag]) -> Vec<Tag>
     out
 }
 
+/// Formats a `.simc` file path argument for SimulationCraft.
+/// Paths containing `=` must be prefixed with `input=` so SimC does not misparse them as `option=value`.
+fn format_simc_input_arg(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s.contains('=') {
+        format!("input={s}")
+    } else {
+        s.into_owned()
+    }
+}
+
 /// Builds the SimulationCraft CLI arguments for a single stage.
 pub fn build_stage_args(
     input_simc: &Path,
@@ -2395,7 +2440,7 @@ pub fn build_stage_args(
     } else {
         tag
     };
-    let mut args = vec![input_simc.to_string_lossy().into_owned()];
+    let mut args = vec![format_simc_input_arg(input_simc)];
     match effective_tag {
         Tag::T1 => {
             args.push("fight_style=Patchwerk".into());
@@ -2427,7 +2472,7 @@ pub fn build_stage_args(
         }
         Tag::Route => {
             if let Some(rf) = route_file {
-                args.push(rf.to_string_lossy().into_owned());
+                args.push(format_simc_input_arg(rf));
             } else {
                 args.push("fight_style=DungeonRoute".into());
             }
@@ -2647,6 +2692,26 @@ enum StageRunOutcome {
     Failed(String),
 }
 
+/// Maximum log lines retained in memory per stage run to prevent OOM on noisy/broken `simc`.
+const MAX_STAGE_LOG_LINES: usize = 256;
+/// Maximum byte length retained per log line.
+const MAX_STAGE_LOG_LINE_BYTES: usize = 4096;
+
+fn push_bounded_log_line(buf: &mut VecDeque<String>, mut line: String) {
+    if line.len() > MAX_STAGE_LOG_LINE_BYTES {
+        let mut cut = MAX_STAGE_LOG_LINE_BYTES;
+        while cut > 0 && !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        line.truncate(cut);
+        line.push('…');
+    }
+    if buf.len() >= MAX_STAGE_LOG_LINES {
+        buf.pop_front();
+    }
+    buf.push_back(line);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_stage(
     simc_bin: &Path,
@@ -2682,13 +2747,13 @@ fn run_single_stage(
         }
     };
 
-    let shared_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let shared_log: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let t_out = stdout.map(|out| {
         let sl = shared_log.clone();
         std::thread::spawn(move || {
             drain_lossy_lines(out, |line| {
                 if let Ok(mut g) = sl.lock() {
-                    g.push(line);
+                    push_bounded_log_line(&mut g, line);
                 }
             });
         })
@@ -2698,7 +2763,7 @@ fn run_single_stage(
         std::thread::spawn(move || {
             drain_lossy_lines(err, |line| {
                 if let Ok(mut g) = sl.lock() {
-                    g.push(line);
+                    push_bounded_log_line(&mut g, line);
                 }
             });
         })
@@ -2746,7 +2811,10 @@ fn run_single_stage(
             PollStep::Running => {
                 let tail = shared_log
                     .lock()
-                    .map(|g| tail_lines(&g, 40))
+                    .map(|g| {
+                        let start = g.len().saturating_sub(40);
+                        g.iter().skip(start).cloned().collect::<Vec<_>>()
+                    })
                     .unwrap_or_default();
                 let _ = tx.send(SimMsg::Progress {
                     stage_idx: stage_num,
@@ -2761,14 +2829,21 @@ fn run_single_stage(
         }
     };
 
-    if let Some(h) = t_out {
-        let _ = h.join();
-    }
-    if let Some(h) = t_err {
-        let _ = h.join();
+    // Do not block on pipe reader threads when cancelled (a grandchild may inherit stdio handles).
+    if !matches!(outcome, StageRunOutcome::Cancelled) {
+        if let Some(h) = t_out {
+            let _ = h.join();
+        }
+        if let Some(h) = t_err {
+            let _ = h.join();
+        }
     }
     if let Ok(g) = shared_log.lock() {
         log_lines.extend(g.iter().cloned());
+        if log_lines.len() > MAX_STAGE_LOG_LINES {
+            let drop_n = log_lines.len() - MAX_STAGE_LOG_LINES;
+            log_lines.drain(..drop_n);
+        }
     }
     outcome
 }
@@ -2860,7 +2935,8 @@ fn run_local_sim(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let staging_dir = sims_dir.join(format!(".run-stage-{}-{nanos}", std::process::id()));
+    let stage_seq = RUN_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_dir = sims_dir.join(format!(".run-stage-{}-{nanos}-{stage_seq:x}", std::process::id()));
     if let Err(e) = fs::create_dir_all(&staging_dir) {
         let _ = tx.send(SimMsg::Failed {
             message: copy::ERR_SIM_PROCESS.into(),
@@ -2975,6 +3051,19 @@ fn run_local_sim(
                     });
                     return;
                 }
+                if let Err(parse_err) = engine::simc_json::read_stage(&json2_stage) {
+                    let details = format!(
+                        "Stage {} ({}) produced invalid JSON2 output: {parse_err}\n{}",
+                        tag.long(),
+                        tag.code(),
+                        tail_lines(&log_lines, 60).join("\n")
+                    );
+                    let _ = tx.send(SimMsg::Failed {
+                        message: copy::ERR_SIM_PROCESS.into(),
+                        details,
+                    });
+                    return;
+                }
                 staged_outputs.insert(tag, json2_stage);
             }
         }
@@ -3051,27 +3140,19 @@ fn run_local_sim(
                         }
                     }
                 }
-                if combo_ok && combo_outputs.len() == staged_outputs.len() {
-                    let mut merged_all = true;
-                    for (&tag, combo_path) in &combo_outputs {
-                        if let Some(base_path) = staged_outputs.get(&tag)
-                            && let (Ok(b_txt), Ok(e_txt)) =
-                                (fs::read_to_string(base_path), fs::read_to_string(combo_path))
-                            && let Ok(merged) = merge_stage_json_profilesets(&b_txt, &e_txt)
-                            && fs::write(base_path, merged).is_ok()
-                        {
-                            continue;
-                        }
-                        merged_all = false;
-                        break;
-                    }
-                    if merged_all {
-                        // Append Pass 2 combo profilesets into the published `.simc` input.
-                        if let Some(pos) = combo_gen.simc_body.find("# Nem Sim Coach — Top Gear (Pass 2")
-                        {
-                            generated.simc_body.push('\n');
-                            generated.simc_body.push_str(&combo_gen.simc_body[pos..]);
-                        }
+                if combo_ok
+                    && merge_pass2_staged_outputs(
+                        &staging_dir,
+                        &run_id,
+                        &mut staged_outputs,
+                        &combo_outputs,
+                    )
+                {
+                    // Append Pass 2 combo profilesets into the published `.simc` input.
+                    if let Some(pos) = combo_gen.simc_body.find("# Nem Sim Coach — Top Gear (Pass 2")
+                    {
+                        generated.simc_body.push('\n');
+                        generated.simc_body.push_str(&combo_gen.simc_body[pos..]);
                     }
                 }
             }
@@ -5030,5 +5111,235 @@ neck=,id=268265,gem_id=240983/240984,ilevel=328
         let pass2 = build_top_gear_combo_pass(&parsed, &pass1.meta, &[(Tag::T1, stage)], 20, 10, None)
             .expect("expected bounded Pass 2 output");
         assert_eq!(pass2.profileset_count, 10);
+    }
+
+    #[test]
+    fn b1_parse_simc_unusual_inputs_bom_crlf_unicode_and_truncated_lines() {
+        let with_bom = "\u{FEFF}rogue=\"José\"\r\nlevel=90\r\nspec=subtlety\r\n# Broken item\r\nhead=,id=notanumber\r\nneck=,id=251142,ilevel=341\r\n";
+        let parsed = parse_simc_text(with_bom).unwrap();
+        assert_eq!(parsed.character_name, "José");
+        assert_eq!(parsed.equipped_count, 1);
+        assert_eq!(parsed.equipped_items[0].slot, "neck");
+        assert!(parsed.char_slug().is_ok());
+
+        // Truncated class header or missing both spec and gear rejected.
+        assert!(parse_simc_text("rogue=\"\"").is_err());
+        assert!(parse_simc_text("rogue=\"Lonely\"\nlevel=90\n").is_err());
+    }
+
+    #[test]
+    fn b1_stage_args_use_explicit_input_option_for_paths_with_spaces_unicode_and_equals() {
+        let input = Path::new(r"C:\Users\José A=B\My Sims\run_1.simc");
+        let route = Path::new(r"C:\Users\José A=B\My Sims\route=m+.simc");
+        let out = Path::new(r"C:\Users\José A=B\My Sims\out_rt.json");
+        let args = build_stage_args(input, Tag::Route, Some(route), out, SimType::QuickSim, "rogue");
+        assert_eq!(
+            args[0],
+            format!("input={}", input.to_string_lossy()),
+            "input path containing '=' must use explicit input=<path> option, got: {:?}",
+            args[0]
+        );
+        assert!(
+            args.iter().any(|a| a == &format!("input={}", route.to_string_lossy())),
+            "route path containing '=' must use explicit input=<path> option, got: {args:?}"
+        );
+        assert!(args.iter().any(|a| a == &format!("json2={}", out.to_string_lossy())));
+    }
+
+    #[test]
+    fn b1_run_local_sim_fails_cleanly_on_missing_bin_nonzero_exit_empty_json_and_truncated_json() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_b1_sim_runner_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let bins = base.join("bins");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&bins).unwrap();
+
+        let parsed = parse_simc_text(SAMPLE_ROGUE).unwrap();
+        let ctx = eframe::egui::Context::default();
+
+        let run_and_wait = |simc_bin: PathBuf| -> SimMsg {
+            let req = SimRequest {
+                simc_bin,
+                root: root.clone(),
+                parsed: parsed.clone(),
+                sim_type: SimType::QuickSim,
+                drop_ilvl: None,
+                stages: vec![Tag::T1],
+            };
+            let handle = start_local_sim(req, ctx.clone());
+            loop {
+                match handle.rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap() {
+                    SimMsg::Progress { .. } => continue,
+                    terminal => return terminal,
+                }
+            }
+        };
+
+        // 1. Missing binary fails cleanly.
+        assert!(matches!(
+            run_and_wait(bins.join("missing_simc.exe")),
+            SimMsg::Failed { .. }
+        ));
+
+        #[cfg(windows)]
+        {
+            // 2. Non-zero exit code fails cleanly.
+            let nz = bins.join("nonzero.cmd");
+            fs::write(&nz, "@echo off\r\necho boom 1>&2\r\nexit /b 40\r\n").unwrap();
+            assert!(matches!(run_and_wait(nz), SimMsg::Failed { .. }));
+
+            // 3. Exit 0 writing an EMPTY 0-byte json2 file MUST fail and NOT publish!
+            let empty_json = bins.join("empty_json.cmd");
+            fs::write(
+                &empty_json,
+                "@echo off\r\nfor %%A in (%*) do (\r\n  set \"arg=%%~A\"\r\n  setlocal enabledelayedexpansion\r\n  if \"!arg:~0,6!\"==\"json2=\" (\r\n    type nul > \"!arg:~6!\"\r\n  )\r\n  endlocal\r\n)\r\nexit /b 0\r\n",
+            )
+            .unwrap();
+            assert!(
+                matches!(run_and_wait(empty_json), SimMsg::Failed { .. }),
+                "empty 0-byte json2 output must emit SimMsg::Failed, not Completed"
+            );
+
+            // 4. Exit 0 writing TRUNCATED JSON MUST fail and NOT publish!
+            let trunc_json = bins.join("trunc_json.cmd");
+            fs::write(
+                &trunc_json,
+                "@echo off\r\nfor %%A in (%*) do (\r\n  set \"arg=%%~A\"\r\n  setlocal enabledelayedexpansion\r\n  if \"!arg:~0,6!\"==\"json2=\" (\r\n    echo {\"sim\":{\"players\":[ > \"!arg:~6!\"\r\n  )\r\n  endlocal\r\n)\r\nexit /b 0\r\n",
+            )
+            .unwrap();
+            assert!(
+                matches!(run_and_wait(trunc_json), SimMsg::Failed { .. }),
+                "truncated json2 output must emit SimMsg::Failed, not Completed"
+            );
+        }
+
+        // Zero runs should have been published to sims/out/ from any failed sim.
+        assert!(engine::runs::discover(&root).is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn b1_bounded_log_ring_caps_memory_and_repeated_runs_produce_unique_ids() {
+        let mut ring = VecDeque::new();
+        for i in 0..1000 {
+            push_bounded_log_line(&mut ring, format!("line-{i}-{}", "x".repeat(5000)));
+        }
+        assert_eq!(ring.len(), MAX_STAGE_LOG_LINES);
+        assert!(ring.front().unwrap().starts_with("line-744-"));
+        assert!(ring.back().unwrap().starts_with("line-999-"));
+        assert!(ring.iter().all(|l| l.len() <= MAX_STAGE_LOG_LINE_BYTES + 4));
+
+        // Repeated local run IDs in a tight loop are strictly unique.
+        let mut ids = HashSet::new();
+        for _ in 0..50 {
+            assert!(ids.insert(generate_run_id(SimType::TopGear)));
+        }
+    }
+
+    #[test]
+    fn f4b_run_single_stage_cancel_does_not_block_on_grandchild_open_pipe() {
+        let (simc_bin, args): (&Path, Vec<String>) = if cfg!(windows) {
+            // Grandchild `ping` inherits stdout/stderr handles and keeps them open for ~5s
+            // even after `cmd.exe` is killed on Cancel.
+            (
+                Path::new("cmd"),
+                vec![
+                    "/C".into(),
+                    "start /B ping -n 6 127.0.0.1 & ping -n 6 127.0.0.1".into(),
+                ],
+            )
+        } else {
+            (Path::new("sh"), vec!["-c".into(), "sleep 5 & sleep 5".into()])
+        };
+
+        let state = Arc::new(Mutex::new(RunnerChildState::default()));
+        let cancel_state = state.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            cancel_and_reap(&cancel_state);
+        });
+
+        let (tx, _rx) = channel();
+        let ctx = eframe::egui::Context::default();
+        let mut log_lines = Vec::new();
+        let t0 = Instant::now();
+        let outcome = run_single_stage(
+            simc_bin,
+            &args,
+            1,
+            1,
+            "1 Target",
+            t0,
+            &state,
+            &mut log_lines,
+            &tx,
+            &ctx,
+        );
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(outcome, StageRunOutcome::Cancelled),
+            "expected Cancelled outcome"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "cancelled run_single_stage blocked on inherited pipe handles for {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn f4c_top_gear_pass2_merge_failure_leaves_pass1_stage1_unmodified() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_f4c_pass2_merge_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let pass1_t1_json = r#"{"version":"1210-01","sim":{"options":{"fight_style":"Patchwerk","desired_targets":1},"players":[{"name":"Nem","specialization":"Subtlety Rogue","collected_data":{"dps":{"mean":100000.0,"mean_std_dev":50.0}}}],"profilesets":{"results":[{"name":"bag_head_0","mean":101000.0,"mean_std_dev":50.0}]}}}"#;
+        let pass1_t5_json = r#"{"version":"1210-01","sim":{"options":{"fight_style":"Patchwerk","desired_targets":5},"players":[{"name":"Nem","specialization":"Subtlety Rogue","collected_data":{"dps":{"mean":300000.0,"mean_std_dev":80.0}}}],"profilesets":{"results":[{"name":"bag_head_0","mean":303000.0,"mean_std_dev":80.0}]}}}"#;
+        let combo_t1_json = r#"{"version":"1210-01","sim":{"profilesets":{"results":[{"name":"combo_1_head_chest","mean":104000.0,"mean_std_dev":50.0}]}}}"#;
+        let corrupt_combo_t5 = "{ truncated pass2 json";
+
+        let p1_t1 = base.join("run_1t.json");
+        let p1_t5 = base.join("run_5t.json");
+        let c2_t1 = base.join("run_combo_1t.json");
+        let c2_t5 = base.join("run_combo_5t.json");
+        fs::write(&p1_t1, pass1_t1_json).unwrap();
+        fs::write(&p1_t5, pass1_t5_json).unwrap();
+        fs::write(&c2_t1, combo_t1_json).unwrap();
+        fs::write(&c2_t5, corrupt_combo_t5).unwrap();
+
+        let mut staged = BTreeMap::new();
+        staged.insert(Tag::T1, p1_t1.clone());
+        staged.insert(Tag::T5, p1_t5.clone());
+        let mut combos = BTreeMap::new();
+        combos.insert(Tag::T1, c2_t1.clone());
+        combos.insert(Tag::T5, c2_t5.clone());
+
+        // Stage 1 merges cleanly, stage 2 fails -> merge must abort and leave Stage 1 Pass 1 file UNMODIFIED.
+        let ok = merge_pass2_staged_outputs(&base, "run", &mut staged, &combos);
+        assert!(!ok, "corrupt stage 2 combo JSON must fail merge");
+        assert_eq!(staged.get(&Tag::T1), Some(&p1_t1));
+        assert_eq!(
+            fs::read_to_string(&p1_t1).unwrap(),
+            pass1_t1_json,
+            "Pass 1 stage 1 file must remain byte-for-byte unmodified when stage 2 fails"
+        );
+        assert_eq!(fs::read_to_string(&p1_t5).unwrap(), pass1_t5_json);
+
+        // When both stages are valid, merge succeeds and swaps staged_outputs to merged files.
+        let combo_t5_json = r#"{"version":"1210-01","sim":{"profilesets":{"results":[{"name":"combo_1_head_chest","mean":310000.0,"mean_std_dev":80.0}]}}}"#;
+        fs::write(&c2_t5, combo_t5_json).unwrap();
+        let ok2 = merge_pass2_staged_outputs(&base, "run", &mut staged, &combos);
+        assert!(ok2);
+        let merged_t1 = fs::read_to_string(staged.get(&Tag::T1).unwrap()).unwrap();
+        assert!(merged_t1.contains("combo_1_head_chest"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

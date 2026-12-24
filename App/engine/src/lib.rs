@@ -1,6 +1,7 @@
 //! Nem Sim Coach engine: reads SimC output and turns it into ranked, noise-aware verdicts.
 //! No UI and no network.
 pub mod items;
+mod json_scan;
 pub mod ksl;
 pub mod rank;
 pub mod runs;

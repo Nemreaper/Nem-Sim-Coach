@@ -3,6 +3,7 @@
 use engine::items::ItemDb;
 use engine::rank::{self, Context, Focus, Inputs, Report, RunKind};
 use engine::runs::{self, Run};
+use engine::simc_json::{Stage, Tag, read_stage};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -113,17 +114,34 @@ pub fn start(root: PathBuf, ctx: eframe::egui::Context) -> (Receiver<Msg>, Reloa
     (rx, handle)
 }
 
-fn stamp(run: &Run) -> Vec<SystemTime> {
-    let mt = |p: &Path| {
-        std::fs::metadata(p)
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH)
-    };
-    let mut v: Vec<SystemTime> = run.stages.values().map(|p| mt(p)).collect();
+type FileStamp = (SystemTime, u64);
+
+fn file_stamp(p: &Path) -> FileStamp {
+    std::fs::metadata(p)
+        .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
+        .unwrap_or((SystemTime::UNIX_EPOCH, 0))
+}
+
+fn stamp(run: &Run) -> Vec<FileStamp> {
+    let mut v: Vec<FileStamp> = run.stages.values().map(|p| file_stamp(p)).collect();
     if let Some(m) = &run.meta {
-        v.push(mt(m));
+        v.push(file_stamp(m));
     }
     v
+}
+
+fn inputs_dir_stamp(dir: &Path) -> Vec<(String, FileStamp)> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("simc") {
+                out.push((e.file_name().to_string_lossy().into_owned(), file_stamp(&p)));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 #[derive(Default)]
@@ -131,16 +149,18 @@ struct LoaderState {
     db_by_char: HashMap<String, ItemDb>,
     raidbots: Option<ItemDb>,
     // (<class>/<char>, run_id) -> (stamp, report)
-    cache: HashMap<(String, String), (Vec<SystemTime>, Report)>,
-    inputs_cache: HashMap<PathBuf, (SystemTime, Inputs)>,
-    last_keys: BTreeMap<(String, String), Vec<SystemTime>>,
+    cache: HashMap<(String, String), (Vec<FileStamp>, Report)>,
+    // (<class>/<char>, run_id) -> (stamp, parsed stages, stage errors)
+    stages_cache: HashMap<(String, String), (Vec<FileStamp>, BTreeMap<Tag, Stage>, Vec<String>)>,
+    inputs_cache: HashMap<PathBuf, (Vec<(String, FileStamp)>, Inputs)>,
+    last_keys: BTreeMap<(String, String), Vec<FileStamp>>,
     has_emitted: bool,
 }
 
 impl LoaderState {
     fn poll_once(&mut self, root: &Path, force_emit: bool) -> Option<Snapshot> {
         let chars = runs::discover(root);
-        let mut current_keys: BTreeMap<(String, String), Vec<SystemTime>> = BTreeMap::new();
+        let mut current_keys: BTreeMap<(String, String), Vec<FileStamp>> = BTreeMap::new();
         for ch in &chars {
             for run in &ch.runs {
                 current_keys.insert((ch.key.clone(), run.id.clone()), stamp(run));
@@ -153,6 +173,7 @@ impl LoaderState {
 
         // Prune stale cache entries for deleted runs, characters, or directories.
         self.cache.retain(|k, _| current_keys.contains_key(k));
+        self.stages_cache.retain(|k, _| current_keys.contains_key(k));
         let active_chars: HashSet<&str> = chars.iter().map(|c| c.key.as_str()).collect();
         self.db_by_char
             .retain(|k, _| active_chars.contains(k.as_str()));
@@ -182,19 +203,39 @@ impl LoaderState {
                     .unwrap_or_else(|| stamp(run));
                 let fresh = self.cache.get(&key).is_some_and(|(s, _)| *s == st);
                 if !fresh {
-                    let dir_m = std::fs::metadata(&run.dir)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    let dir_st = inputs_dir_stamp(&run.dir);
                     let ok = self
                         .inputs_cache
                         .get(&run.dir)
-                        .is_some_and(|(m, _)| *m == dir_m);
+                        .is_some_and(|(m, _)| *m == dir_st);
                     if !ok {
                         self.inputs_cache
-                            .insert(run.dir.clone(), (dir_m, Inputs::load(&run.dir)));
+                            .insert(run.dir.clone(), (dir_st, Inputs::load(&run.dir)));
                     }
                     let inputs = &self.inputs_cache[&run.dir].1;
-                    let report = rank::build(run, &Context { db, inputs }, Focus::MPlus);
+                    let stages_fresh = self.stages_cache.get(&key).is_some_and(|(s, _, _)| *s == st);
+                    if !stages_fresh {
+                        let mut stages = BTreeMap::new();
+                        let mut stage_errors = Vec::new();
+                        for (tag, path) in &run.stages {
+                            match read_stage(path) {
+                                Ok(s) => {
+                                    stages.insert(*tag, s);
+                                }
+                                Err(e) => stage_errors.push(format!("{}: {e}", tag.long())),
+                            }
+                        }
+                        self.stages_cache
+                            .insert(key.clone(), (st.clone(), stages, stage_errors));
+                    }
+                    let (_, cached_stages, cached_errors) = &self.stages_cache[&key];
+                    let report = rank::build_from_stages(
+                        run,
+                        cached_stages.clone(),
+                        cached_errors.clone(),
+                        &Context { db, inputs },
+                        Focus::MPlus,
+                    );
                     self.cache.insert(key.clone(), (st, report));
                 }
                 runs_out.push(Arc::new(RunData {
@@ -274,6 +315,7 @@ fn run_loop(
             g.1 = false;
             if woke {
                 loader.inputs_cache.clear();
+                loader.stages_cache.clear();
                 force_emit = true;
             }
             if reload_rb {
@@ -639,6 +681,104 @@ mod tests {
             mage.runs[0].report.baselines[&engine::simc_json::Tag::T1].mean,
             120_000.0
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b1_loader_invalidates_cache_on_same_mtime_size_change_and_corrupt_stage_file() {
+        let root = std::env::temp_dir().join(format!(
+            "nem_sim_coach_b1_loader_stamp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let stage_path = root
+            .join("rogue")
+            .join("subtlety_nem")
+            .join("sims")
+            .join("out")
+            .join("scan_1t.json");
+        write_sample_stage(&stage_path, "Nem", "Subtlety Rogue", 100_000.0);
+        let orig_mtime = std::fs::metadata(&stage_path).unwrap().modified().unwrap();
+
+        let mut loader = LoaderState::default();
+        let snap1 = loader.poll_once(&root, false).expect("initial snapshot");
+        assert_eq!(
+            snap1.chars[0].runs[0].report.baselines[&engine::simc_json::Tag::T1].mean,
+            100_000.0
+        );
+
+        // Overwrite with different-sized content AND restore the exact same mtime.
+        // Without file length in the stamp, LoaderState misses this update.
+        write_sample_stage(&stage_path, "Nem", "Subtlety Rogue", 123_456_789.0);
+        let f = std::fs::OpenOptions::new().write(true).open(&stage_path).unwrap();
+        f.set_modified(orig_mtime).unwrap();
+        drop(f);
+
+        let snap2 = loader
+            .poll_once(&root, false)
+            .expect("loader must detect same-mtime file size change");
+        assert_eq!(
+            snap2.chars[0].runs[0].report.baselines[&engine::simc_json::Tag::T1].mean,
+            123_456_789.0
+        );
+
+        // Corrupting the stage file must surface stage_errors cleanly without panicking.
+        std::fs::write(&stage_path, "{ truncated json").unwrap();
+        let snap3 = loader.poll_once(&root, true).expect("snapshot after corruption");
+        assert!(!snap3.chars[0].runs[0].report.stage_errors.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stages_cache_reuses_parsed_stages_across_raidbots_reload_and_prunes_on_delete() {
+        let root = std::env::temp_dir().join(format!(
+            "nem_sim_coach_stages_cache_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let stage_path = root
+            .join("rogue")
+            .join("subtlety_nem")
+            .join("sims")
+            .join("out")
+            .join("scan_1t.json");
+        write_sample_stage(&stage_path, "Nem", "Subtlety Rogue", 150_000.0);
+
+        let mut loader = LoaderState::default();
+        let snap1 = loader.poll_once(&root, false).expect("pass 1");
+        assert_eq!(snap1.chars[0].runs.len(), 1);
+        assert_eq!(loader.stages_cache.len(), 1);
+
+        // Simulate Raidbots load: clears db_by_char and report cache, keeps stages_cache.
+        let mut rb = ItemDb::default();
+        rb.insert(
+            42,
+            engine::items::ItemInfo {
+                name: "Test Item".into(),
+                kind: engine::items::SourceKind::Dungeon,
+                instance: Some("Test Dungeon".into()),
+                boss: None,
+            },
+        );
+        loader.db_by_char.clear();
+        loader.raidbots = Some(rb);
+        loader.cache.clear();
+
+        let snap2 = loader.poll_once(&root, true).expect("pass 2 with raidbots");
+        assert!(snap2.raidbots);
+        assert_eq!(loader.stages_cache.len(), 1);
+        assert_eq!(
+            snap2.chars[0].runs[0].report.baselines[&engine::simc_json::Tag::T1].mean,
+            150_000.0
+        );
+
+        // Deleting the stage file prunes stages_cache too.
+        std::fs::remove_file(&stage_path).unwrap();
+        let snap3 = loader.poll_once(&root, false).expect("delete snapshot");
+        assert!(snap3.chars.is_empty());
+        assert!(loader.stages_cache.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

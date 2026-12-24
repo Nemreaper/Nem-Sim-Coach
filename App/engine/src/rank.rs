@@ -41,7 +41,10 @@ pub struct Delta {
 
 impl Delta {
     pub fn noise(&self) -> bool {
-        self.pct.abs() < NOISE_SIGMAS * self.err
+        !self.pct.is_finite()
+            || !self.err.is_finite()
+            || self.err < 0.0
+            || self.pct.abs() < NOISE_SIGMAS * self.err
     }
     pub fn real_gain(&self) -> bool {
         !self.noise() && self.pct > 0.0
@@ -552,18 +555,26 @@ pub fn build_from_stages(
             let m = meta.get(n);
             let mut deltas = BTreeMap::new();
             for (tag, b) in &baselines {
-                if !b.mean.is_finite() || b.mean <= 0.0 {
+                if !b.mean.is_finite() || b.mean <= 0.0 || !b.err.is_finite() {
                     continue;
                 }
                 if let Some((mean, err)) = results.get(&(*tag, n.clone())) {
-                    deltas.insert(
-                        *tag,
-                        Delta {
-                            pct: (mean - b.mean) / b.mean * 100.0,
-                            err: (err * err + b.err * b.err).sqrt() / b.mean * 100.0,
-                            dps: mean - b.mean,
-                        },
-                    );
+                    if !mean.is_finite() || !err.is_finite() {
+                        continue;
+                    }
+                    let pct = (mean - b.mean) / b.mean * 100.0;
+                    let comb_err = (err * err + b.err * b.err).sqrt() / b.mean * 100.0;
+                    let dps = mean - b.mean;
+                    if pct.is_finite() && comb_err.is_finite() && dps.is_finite() {
+                        deltas.insert(
+                            *tag,
+                            Delta {
+                                pct,
+                                err: comb_err,
+                                dps,
+                            },
+                        );
+                    }
                 }
             }
             make_row(n, def, m, ctx.db, &equipped_by_slot, deltas, focus)
@@ -997,7 +1008,9 @@ pub fn ksl_string(report: &Report, chosen: &[usize]) -> Result<String, String> {
     let spec_id = ksl::spec_id(&report.spec).ok_or(format!("unknown spec '{}'", report.spec))?;
     let mut best_group: HashMap<String, f64> = HashMap::new();
     for &i in chosen {
-        let r = &report.rows[i];
+        let Some(r) = report.rows.get(i) else {
+            continue;
+        };
         let g = slot_group(r.slot.as_deref().unwrap_or("")).to_string();
         let v = r.score.map(|s| s.pct).unwrap_or(0.0);
         let e = best_group.entry(g).or_insert(f64::NEG_INFINITY);
@@ -1006,7 +1019,7 @@ pub fn ksl_string(report: &Report, chosen: &[usize]) -> Result<String, String> {
     let items: Vec<KslItem> = chosen
         .iter()
         .filter_map(|&i| {
-            let r = &report.rows[i];
+            let r = report.rows.get(i)?;
             let g = slot_group(r.slot.as_deref().unwrap_or(""));
             let best = best_group
                 .get(g)
@@ -1445,5 +1458,64 @@ mod tests {
         assert_eq!(rep.rows.len(), 1);
         assert!(rep.rows[0].deltas.is_empty());
         assert!(rep.rows[0].score.is_none());
+    }
+
+    #[test]
+    fn b1_rank_guards_non_finite_deltas_and_oob_ksl_indices() {
+        use crate::simc_json::parse_stage;
+        use std::time::SystemTime;
+
+        // Non-finite Delta values must always be treated as noise and never real_gain.
+        let nan_d = Delta { pct: f64::NAN, err: 0.1, dps: 0.0 };
+        assert!(nan_d.noise());
+        assert!(!nan_d.real_gain());
+        let inf_d = Delta { pct: f64::INFINITY, err: 0.1, dps: f64::INFINITY };
+        assert!(inf_d.noise());
+        assert!(!inf_d.real_gain());
+
+        // Subnormal baseline + huge profileset mean must not produce Infinity/NaN deltas.
+        let overflow_json = r#"{
+            "version": "1210-01",
+            "sim": {
+                "options": { "fight_style": "Patchwerk", "desired_targets": 1 },
+                "players": [{
+                    "name": "Subnormal",
+                    "specialization": "Subtlety Rogue",
+                    "collected_data": { "dps": { "mean": 1e-308, "mean_std_dev": 0.0 } }
+                }],
+                "profilesets": {
+                    "results": [
+                        { "name": "bag_head_Huge", "mean": 1e308, "mean_std_dev": 1.0 }
+                    ]
+                }
+            }
+        }"#;
+        let mut stages = BTreeMap::new();
+        stages.insert(Tag::T1, parse_stage(overflow_json).unwrap());
+        let run = Run {
+            id: "overflow_base".into(),
+            dir: PathBuf::new(),
+            stages: BTreeMap::new(),
+            meta: None,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let db = ItemDb::default();
+        let inputs = Inputs::default();
+        let rep = build_from_stages(
+            &run,
+            stages,
+            Vec::new(),
+            &Context { db: &db, inputs: &inputs },
+            Focus::Raid,
+        );
+        assert!(!rep.rows[0].real_gain(), "non-finite delta must not be a real gain");
+        assert!(
+            rep.rows[0].deltas.values().all(|d| d.pct.is_finite() && d.err.is_finite()),
+            "deltas must never contain non-finite floats: {:?}",
+            rep.rows[0].deltas
+        );
+
+        // Out-of-bounds chosen row indices in ksl_string must return Err instead of panicking.
+        assert!(ksl_string(&rep, &[999]).is_err());
     }
 }

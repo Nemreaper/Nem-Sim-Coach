@@ -11,8 +11,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
@@ -727,7 +727,11 @@ pub fn validate_redirect_hop(
     validate_download_url(next.as_str(), policy)
 }
 
+pub const HTTP_OVERALL_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Builds a pure-Rust TLS `ureq::Agent` with full WebPKI certificate verification and zero auto-redirects.
+/// Preserves a full 30 s response-header wait (`timeout_recv_response`) without capping per-read
+/// waits on initial headers; body streaming handles prompt cancellation separately.
 pub fn build_http_agent() -> ureq::Agent {
     ensure_rustls_provider();
     let tls = ureq::tls::TlsConfig::builder()
@@ -738,9 +742,10 @@ pub fn build_http_agent() -> ureq::Agent {
         .tls_config(tls)
         .max_redirects(0)
         .http_status_as_error(false)
+        .timeout_resolve(Some(Duration::from_secs(10)))
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
-        .timeout_recv_body(Some(Duration::from_secs(120)))
+        .timeout_recv_body(Some(HTTP_OVERALL_TIMEOUT))
         .build();
     ureq::Agent::new_with_config(config)
 }
@@ -768,38 +773,206 @@ impl std::fmt::Display for FetchError {
     }
 }
 
-/// Streams an HTTPS URL into `writer` while enforcing allowlist, redirect validation, byte cap, and cancellation.
-pub fn fetch_to_writer<W, F>(
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ACTIVE_STREAM_READERS: std::cell::RefCell<Option<Arc<AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct TestStreamReaderGuard(Option<Arc<AtomicUsize>>);
+
+#[cfg(test)]
+impl Drop for TestStreamReaderGuard {
+    fn drop(&mut self) {
+        if let Some(counter) = self.0.take() {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+struct StreamReaderGuard<S: FnOnce()> {
+    rx: Option<Receiver<io::Result<Vec<u8>>>>,
+    shutdown_io: Option<S>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<S: FnOnce()> StreamReaderGuard<S> {
+    fn finish(mut self, abort_io: bool) {
+        drop(self.rx.take());
+        let shutdown = self.shutdown_io.take();
+        if abort_io && let Some(shutdown) = shutdown {
+            shutdown();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<S: FnOnce()> Drop for StreamReaderGuard<S> {
+    fn drop(&mut self) {
+        drop(self.rx.take());
+        if let Some(shutdown) = self.shutdown_io.take() {
+            shutdown();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Streams `reader` into `writer` via a bounded background channel so mid-body stalls wake
+/// promptly on `cancel` (<= ~100 ms) without imposing a short per-read timeout on HTTP headers.
+/// On any early exit, `shutdown_io` interrupts the underlying socket and the reader thread is
+/// joined before returning so neither the thread nor the TCP socket leaks.
+#[allow(clippy::too_many_arguments)]
+fn stream_reader_cancellable<R, W, F, S>(
+    mut reader: R,
+    writer: &mut W,
+    max_bytes: u64,
+    content_len: Option<u64>,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    mut on_progress: F,
+    shutdown_io: S,
+) -> Result<u64, FetchError>
+where
+    R: Read + Send + 'static,
+    W: Write,
+    F: FnMut(u64, Option<u64>),
+    S: FnOnce(),
+{
+    let (tx, rx) = sync_channel::<io::Result<Vec<u8>>>(4);
+    #[cfg(test)]
+    let test_counter = TEST_ACTIVE_STREAM_READERS.with(|cell| {
+        let counter = cell.borrow().clone();
+        if let Some(ref c) = counter {
+            c.fetch_add(1, Ordering::AcqRel);
+        }
+        counter
+    });
+    let handle = std::thread::spawn(move || {
+        #[cfg(test)]
+        let _test_guard = TestStreamReaderGuard(test_counter);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    let _ = tx.send(Ok(Vec::new()));
+                    break;
+                }
+                Ok(n) => {
+                    if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    let guard = StreamReaderGuard {
+        rx: Some(rx),
+        shutdown_io: Some(shutdown_io),
+        handle: Some(handle),
+    };
+
+    let mut total: u64 = 0;
+    on_progress(0, content_len);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            guard.finish(true);
+            return Err(FetchError::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            guard.finish(true);
+            return Err(FetchError::Transport("request timed out".into()));
+        }
+        let wait = Duration::from_millis(100).min(deadline.saturating_duration_since(now));
+        let recv_res = guard
+            .rx
+            .as_ref()
+            .expect("reader receiver alive while streaming")
+            .recv_timeout(wait);
+        match recv_res {
+            Ok(Ok(chunk)) => {
+                if chunk.is_empty() {
+                    break;
+                }
+                total = total.saturating_add(chunk.len() as u64);
+                if total > max_bytes {
+                    guard.finish(true);
+                    return Err(FetchError::TooLarge(max_bytes));
+                }
+                writer
+                    .write_all(&chunk)
+                    .map_err(|e| FetchError::Io(e.to_string()))?;
+                on_progress(total, content_len);
+            }
+            Ok(Err(e)) => {
+                guard.finish(true);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(FetchError::Cancelled);
+                }
+                return Err(FetchError::Transport(e.to_string()));
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    guard.finish(false);
+    writer.flush().map_err(|e| FetchError::Io(e.to_string()))?;
+    Ok(total)
+}
+
+fn fetch_to_writer_with_url<W, F, V>(
     agent: &ureq::Agent,
-    initial_url: &str,
-    policy: HostPolicy<'_>,
+    mut current: Url,
     max_bytes: u64,
     cancel: &AtomicBool,
     writer: &mut W,
-    mut on_progress: F,
+    on_progress: F,
+    validate_redirect: V,
 ) -> Result<u64, FetchError>
 where
     W: Write,
     F: FnMut(u64, Option<u64>),
+    V: Fn(&Url, &str) -> Result<Url, String>,
 {
-    let mut current = validate_download_url(initial_url, policy).map_err(FetchError::Policy)?;
-    for _hop in 0..=MAX_REDIRECTS {
+    let req_agent = ureq::Agent::new_with_config(agent.config().clone());
+    let deadline = Instant::now() + HTTP_OVERALL_TIMEOUT;
+    for hop in 0..=MAX_REDIRECTS {
         if cancel.load(Ordering::Relaxed) {
             return Err(FetchError::Cancelled);
         }
-        let resp = agent
+        let resp = match req_agent
             .get(current.as_str())
             .header("User-Agent", USER_AGENT)
             .call()
-            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(FetchError::Cancelled);
+                }
+                return Err(FetchError::Transport(e.to_string()));
+            }
+        };
         let status = resp.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_REDIRECTS {
+                return Err(FetchError::Policy("too many redirects".into()));
+            }
             let loc = resp
                 .headers()
                 .get("location")
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| FetchError::Policy("redirect missing Location header".into()))?;
-            current = validate_redirect_hop(&current, loc, policy).map_err(FetchError::Policy)?;
+            current = validate_redirect(&current, loc).map_err(FetchError::Policy)?;
             continue;
         }
         if !(200..300).contains(&status) {
@@ -815,34 +988,48 @@ where
         {
             return Err(FetchError::TooLarge(max_bytes));
         }
-        let mut reader = resp.into_body().into_reader();
-        let mut buf = [0u8; 64 * 1024];
-        let mut total: u64 = 0;
-        on_progress(0, content_len);
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(FetchError::Cancelled);
-            }
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| FetchError::Transport(e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n as u64);
-            if total > max_bytes {
-                return Err(FetchError::TooLarge(max_bytes));
-            }
-            writer
-                .write_all(&buf[..n])
-                .map_err(|e| FetchError::Io(e.to_string()))?;
-            on_progress(total, content_len);
-        }
-        writer.flush().map_err(|e| FetchError::Io(e.to_string()))?;
-        return Ok(total);
+        let reader = resp.into_body().into_reader();
+        return stream_reader_cancellable(
+            reader,
+            writer,
+            max_bytes,
+            content_len,
+            cancel,
+            deadline,
+            on_progress,
+            move || req_agent.shutdown(),
+        );
     }
     Err(FetchError::Policy("too many redirects".into()))
 }
+
+/// Streams an HTTPS URL into `writer` while enforcing allowlist, redirect validation, byte cap, and cancellation.
+pub fn fetch_to_writer<W, F>(
+    agent: &ureq::Agent,
+    initial_url: &str,
+    policy: HostPolicy<'_>,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+    writer: &mut W,
+    on_progress: F,
+) -> Result<u64, FetchError>
+where
+    W: Write,
+    F: FnMut(u64, Option<u64>),
+{
+    let current = validate_download_url(initial_url, policy).map_err(FetchError::Policy)?;
+    fetch_to_writer_with_url(
+        agent,
+        current,
+        max_bytes,
+        cancel,
+        writer,
+        on_progress,
+        |cur, loc| validate_redirect_hop(cur, loc, policy),
+    )
+}
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// RAII temporary directory that always cleans itself up on Drop.
 struct StagingDir {
@@ -856,7 +1043,8 @@ impl StagingDir {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = parent.join(format!(".{prefix}-{}-{nanos}", std::process::id()));
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".{prefix}-{}-{nanos}-{seq:x}", std::process::id()));
         fs::create_dir_all(&path).map_err(|e| format!("create staging dir: {e}"))?;
         Ok(Self { path })
     }
@@ -911,8 +1099,12 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
-/// Writes `bytes` to a sibling temp file and atomically replaces `dst`.
-pub fn write_atomic_bytes(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Writes to a collision-safe sibling temp file using `write_fn`, fsyncs, and atomically replaces `dst`.
+/// On any write or replace error, removes the temp file and leaves any existing `dst` untouched.
+pub(crate) fn write_atomic_with<F>(dst: &Path, write_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&mut File) -> io::Result<()>,
+{
     let parent = dst
         .parent()
         .ok_or_else(|| "target path has no parent".to_string())?;
@@ -921,14 +1113,15 @@ pub fn write_atomic_bytes(dst: &Path, bytes: &[u8]) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
-        ".{}.tmp-{}-{nanos}",
+        ".{}.tmp-{}-{nanos}-{seq:x}",
         dst.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
         std::process::id()
     ));
     let write_res = (|| -> io::Result<()> {
         let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
+        write_fn(&mut f)?;
         f.sync_all()?;
         Ok(())
     })();
@@ -941,6 +1134,11 @@ pub fn write_atomic_bytes(dst: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(e);
     }
     Ok(())
+}
+
+/// Writes `bytes` to a sibling temp file and atomically replaces `dst`.
+pub fn write_atomic_bytes(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_with(dst, |f| f.write_all(bytes))
 }
 
 fn read_pipe_bounded<R: Read + Send + 'static>(
@@ -1101,7 +1299,11 @@ pub fn verify_simc_binary_with_limits(
     let (status, out_bytes, err_bytes) = run_command_bounded(&mut cmd, timeout, max_output_bytes)?;
     let stdout = String::from_utf8_lossy(&out_bytes).trim().to_string();
     let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
-    let combined = if stdout.is_empty() { stderr } else { stdout };
+    let combined = match (stdout.is_empty(), stderr.is_empty()) {
+        (true, _) => stderr,
+        (false, true) => stdout,
+        (false, false) => format!("{stdout}\n{stderr}"),
+    };
     if !status.success() {
         return Err(format!("simc verification exited {status}: {combined}"));
     }
@@ -2044,6 +2246,296 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "pipe drain hung past deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn b1_verify_simc_handles_missing_directory_nonzero_exit_empty_stdout_and_stderr_banner() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_b1_verify_simc_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Missing path & directory path both fail cleanly.
+        assert!(verify_simc_binary(&base.join("does_not_exist.exe")).is_err());
+        assert!(verify_simc_binary(&base).is_err());
+
+        // Non-zero exit, empty output, and banner printed to stderr while stdout has warning text.
+        #[cfg(windows)]
+        {
+            let fail_bat = base.join("fail_simc.cmd");
+            fs::write(&fail_bat, "@echo off\r\nexit /b 40\r\n").unwrap();
+            assert!(verify_simc_binary(&fail_bat).is_err());
+
+            let empty_bat = base.join("empty_simc.cmd");
+            fs::write(&empty_bat, "@echo off\r\nexit /b 0\r\n").unwrap();
+            assert!(verify_simc_binary(&empty_bat).is_err());
+
+            let stderr_banner = base.join("stderr_banner.cmd");
+            fs::write(
+                &stderr_banner,
+                "@echo off\r\necho warning: init\r\necho SimulationCraft 1210-01 for WoW 1>&2\r\nexit /b 0\r\n",
+            )
+            .unwrap();
+            let banner = verify_simc_binary(&stderr_banner)
+                .expect("banner on stderr must be recognized even when stdout is non-empty");
+            assert!(banner.contains("SimulationCraft 1210-01"));
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn b1_settings_load_recovers_from_empty_corrupt_truncated_invalid_utf8_and_wrong_types() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_b1_settings_corrupt_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let path = AppSettings::path(&base);
+
+        for payload in [
+            b"".as_slice(),
+            b"{",
+            b"{\"custom_simc_path\": 12345}",
+            b"{\"setup_banner_dismissed\": \"yes\"}",
+            b"\xFF\xFE\x00\x80",
+            b"null",
+        ] {
+            fs::write(&path, payload).unwrap();
+            assert_eq!(AppSettings::load(&base), AppSettings::default());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn b1_write_atomic_bytes_concurrent_and_leftover_tmp_ignored_by_discover() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_b1_atomic_concurrent_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Target path is an existing directory -> returns Err cleanly without leaving .tmp files.
+        let dir_target = base.join("is_a_dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(write_atomic_bytes(&dir_target, b"hello").is_err());
+        let leftover_tmps: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leftover tmp files: {leftover_tmps:?}");
+
+        // Leftover .tmp-* and .run-stage-* files must not crash or pollute engine::runs::discover.
+        let out_dir = base.join("rogue").join("sub_test").join("sims").join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join(".scan_1t.json.tmp-999-123"), b"{corrupt").unwrap();
+        let stale_stage = base.join("rogue").join("sub_test").join("sims").join(".run-stage-999-1");
+        fs::create_dir_all(&stale_stage).unwrap();
+        fs::write(stale_stage.join("partial_1t.json"), b"{corrupt").unwrap();
+        let valid_json = r#"{"version":"1210-01","sim":{"options":{"fight_style":"Patchwerk","desired_targets":1},"players":[{"name":"Nem","specialization":"Subtlety Rogue","collected_data":{"dps":{"mean":100000.0,"mean_std_dev":50.0}}}]}}"#;
+        fs::write(out_dir.join("scan_1t.json"), valid_json).unwrap();
+        let chars = engine::runs::discover(&base);
+        assert_eq!(chars.len(), 1);
+        assert_eq!(chars[0].runs.len(), 1);
+        assert_eq!(chars[0].runs[0].id, "scan");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn b1_write_atomic_with_storage_full_preserves_existing_file_and_cleans_tmp() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_b1_storage_full_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let dst = base.join("settings.json");
+        write_atomic_bytes(&dst, br#"{"setup_banner_dismissed":true}"#).unwrap();
+
+        let err = write_atomic_with(&dst, |f| {
+            f.write_all(b"{\"partial\":")?;
+            Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "simulated disk full",
+            ))
+        })
+        .unwrap_err();
+        assert!(err.contains("simulated disk full"), "unexpected error: {err}");
+
+        // Existing target file must remain 100% intact.
+        assert_eq!(
+            fs::read_to_string(&dst).unwrap(),
+            r#"{"setup_banner_dismissed":true}"#
+        );
+        // Zero leftover .tmp-* files in directory.
+        let leftover: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover tmp files: {leftover:?}");
+
+        // Concurrent same-directory atomic writes must not collide on temp names.
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let p = base.join(format!("concurrent_{i}.dat"));
+            handles.push(std::thread::spawn(move || {
+                for j in 0..10 {
+                    write_atomic_bytes(&p, format!("val-{i}-{j}").as_bytes()).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let leftover2: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftover2.is_empty(), "leftover tmp files after concurrent writes: {leftover2:?}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f1_build_http_agent_succeeds_after_4s_response_header_delay() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            // Delay 4s before sending HTTP response headers to verify build_http_agent()
+            // preserves its 30s header wait (would fail if timeout_per_read=2s were set).
+            std::thread::sleep(Duration::from_secs(4));
+            let body = b"{\"ok\":true}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        });
+
+        let agent = build_http_agent();
+        let url = Url::parse(&format!("http://{addr}/slow-headers")).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let n = fetch_to_writer_with_url(
+            &agent,
+            url,
+            1024,
+            &cancel,
+            &mut out,
+            |_, _| {},
+            |_, _| Err("unexpected redirect".into()),
+        )
+        .expect("4s response-header delay must succeed under build_http_agent()");
+        assert_eq!(n, 11);
+        assert_eq!(out, b"{\"ok\":true}");
+        let _ = server.join();
+    }
+
+    #[test]
+    fn f4a_fetch_to_writer_cancels_stalled_body_well_under_3_5s() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (peer_closed_tx, peer_closed_rx) = channel::<(Instant, io::Result<usize>)>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            // Send headers + partial body immediately, then keep the server socket open and
+            // wait up to 2s to observe whether client cancel closes/resets the TCP socket.
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\npartial";
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(2500)))
+                .unwrap();
+            let mut probe = [0u8; 16];
+            let read_res = stream.read(&mut probe);
+            let _ = peer_closed_tx.send((Instant::now(), read_res));
+        });
+
+        struct ScopedReaderCounter;
+        impl Drop for ScopedReaderCounter {
+            fn drop(&mut self) {
+                TEST_ACTIVE_STREAM_READERS.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+            }
+        }
+        let active_readers = Arc::new(AtomicUsize::new(0));
+        TEST_ACTIVE_STREAM_READERS.with(|cell| {
+            *cell.borrow_mut() = Some(active_readers.clone());
+        });
+        let _counter_scope = ScopedReaderCounter;
+
+        let agent = build_http_agent();
+        let url = Url::parse(&format!("http://{addr}/stalled-body")).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (cancel_at_tx, cancel_at_rx) = channel::<Instant>();
+        let cancel_trigger = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = cancel_at_tx.send(Instant::now());
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        let err = fetch_to_writer_with_url(
+            &agent,
+            url,
+            4096,
+            &cancel,
+            &mut out,
+            |_, _| {},
+            |_, _| Err("unexpected redirect".into()),
+        )
+        .unwrap_err();
+        let elapsed = t0.elapsed();
+        let leaked_threads_on_return = active_readers.load(Ordering::Acquire);
+        assert!(
+            matches!(err, FetchError::Cancelled),
+            "expected FetchError::Cancelled, got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(3500),
+            "cancel on stalled body took too long: {elapsed:?}"
+        );
+
+        let cancel_at = cancel_at_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let (observed_at, peer_read) = peer_closed_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("mock server probe must finish within 3s");
+        let close_delay = observed_at.saturating_duration_since(cancel_at);
+        let socket_closed = match &peer_read {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => !matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock),
+        };
+        let _ = server.join();
+
+        assert_eq!(
+            leaked_threads_on_return, 0,
+            "reader thread was still alive when fetch_to_writer returned (active={leaked_threads_on_return}; peer_read={peer_read:?}, close_delay={close_delay:?})"
+        );
+        assert!(
+            socket_closed && close_delay < Duration::from_secs(2),
+            "mock server TCP socket did not observe EOF/reset within 2s after cancel: peer_read={peer_read:?}, close_delay={close_delay:?}"
         );
     }
 }
