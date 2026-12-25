@@ -69,10 +69,11 @@ Everything runs locally with no account required. Neither SimulationCraft nor Ra
 - **Farm Targets:** Drops grouped by dungeon or raid boss, with a KeystoneLoot v3 import string built from checked items.
 - **Talents:** Ranked talent profilesets with copy buttons.
 - **Runs:** Every sim run detected on disk.
+- **Sim & Import:** Run local SimulationCraft protocols (Top Gear, Droptimizer, Quick Sim, Stat Weights) or import Raidbots reports and local `json2` files.
 
 ## CLI & power-user workflow (optional)
 
-If you already manage SimulationCraft runs on disk, the Windows release also includes a standalone `simcoach.exe` CLI binary alongside `NemSimCoach.exe` (or build both from source):
+If you already manage SimulationCraft runs on disk, both Windows (`simcoach.exe` alongside `NemSimCoach.exe`) and macOS (`Nem Sim Coach.app/Contents/MacOS/simcoach`) releases include the standalone `simcoach` CLI binary (or build both from source):
 
 ```sh
 simcoach report <char-dir> <run-id> [m+|raid|both] [--raidbots <dir>]
@@ -83,11 +84,12 @@ Expected folder layout when pointing `--root` at an existing workspace:
 
 ```text
 <root>/
-  shared/raidbots/              Raidbots static data (rb_equippable-items.json, rb_instances.json)
+  shared/raidbots/                Raidbots static data (rb_equippable-items.json, rb_instances.json)
   <class>/<character>/
-    candidates.json             optional item names and sources
-    sims/*.simc                 SimC inputs with profilesets
-    sims/out/<run>_<tag>.json   SimC json2 output (tag = 1t, 5t, 8t, rt, ds)
+    sims/candidates.json          optional item names and sources
+    sims/*.simc                   SimC inputs with profilesets
+    sims/out/<run>_<tag>.json     legacy SimC json2 output (tag = 1t, 2t, 3t, 5t, 8t, rt, ds)
+    Runs/<run>/Out/<tag>.json     protocol run json2 output (with optional Runs/<run>/meta.json)
 ```
 
 ## More Nem projects
@@ -96,7 +98,7 @@ Expected folder layout when pointing `--root` at an existing workspace:
 - [Nem: DPS Alerts](https://github.com/Nemreaper/NemDpsAlerts) · [Nem: Tank Alerts](https://github.com/Nemreaper/NemTankAlerts) · [Nem: Healer Alerts](https://github.com/Nemreaper/NemHealerAlerts) · [Nem: Pet Alerts](https://github.com/Nemreaper/NemPetAlerts) · [Nem: UI Swap](https://github.com/Nemreaper/NemUISwap)
 
 **WoW Tools & Guides:**
-- [Nem WoW Keybinds](https://github.com/Nemreaper/Nem-WoW-Keybinds) · [Nem Sim Coach](https://github.com/Nemreaper/Nem-Sim-Coach) · [Nem PvP Coach](https://github.com/Nemreaper/Nem-PvP-Coach) · [Nem: Blitz Caller](https://github.com/Nemreaper/Nem-Blitz-Caller)
+- [Nem WoW Keybinds](https://github.com/Nemreaper/Nem-WoW-Keybinds) · [Nem WoW Forever Keybinds](https://github.com/Nemreaper/Nem-WoW-Forever-Keybinds) · [Nem Sim Coach](https://github.com/Nemreaper/Nem-Sim-Coach) · [Nem PvP Coach](https://github.com/Nemreaper/Nem-PvP-Coach) · [Nem: Blitz Caller](https://github.com/Nemreaper/Nem-Blitz-Caller)
 
 **Editor Themes & Orca Plugins:**
 - [Nem Obsidian for Orca](https://github.com/Nemreaper/Nem-Obsidian-Orca) · [Nem Obsidian for VS Code](https://github.com/Nemreaper/Nem-Obsidian-VSCode) · [Nem Voice for Orca](https://github.com/Nemreaper/Nem-Orca-Voice-Plugin)
