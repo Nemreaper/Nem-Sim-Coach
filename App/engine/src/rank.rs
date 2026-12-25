@@ -436,22 +436,7 @@ fn title_case_token(s: &str) -> String {
         .join(" ")
 }
 
-fn slot_label(slot: &str) -> String {
-    match slot {
-        "finger1" => "Ring 1".into(),
-        "finger2" => "Ring 2".into(),
-        "trinket1" => "Trinket 1".into(),
-        "trinket2" => "Trinket 2".into(),
-        "main_hand" => "Main hand".into(),
-        "off_hand" => "Off hand".into(),
-        s => title_case_token(s),
-    }
-}
-
-/// Paired slots count as one group for farm sums.
-fn slot_group(slot: &str) -> &str {
-    slot.trim_end_matches(['1', '2'])
-}
+use crate::wow::{slot_group, slot_label};
 
 /// Section headers in `.simc` files ("Stage C: ...", rules) are not row titles.
 fn is_row_label(l: &str) -> bool {

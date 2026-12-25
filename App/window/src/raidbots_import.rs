@@ -1,14 +1,17 @@
 //! Raidbots report URL (strict SSRF-free HTTPS) and local SimC JSON2 importer.
-use crate::engine_mgr::{
-    FetchError, HostPolicy, MAX_RAIDBOTS_REPORT_BYTES, build_http_agent, copy, fetch_to_writer,
-    is_valid_raidbots_report_id, write_atomic_bytes,
-};
-use crate::sim_runner::{
-    GeneratedMetaEntry, is_valid_talent_string, parse_validated_item_line, safe_slug,
+use crate::atomic_fs::{BatchOp, commit_batch};
+use crate::engine_mgr::{MAX_RAIDBOTS_REPORT_BYTES, copy};
+use crate::net_http::{
+    FetchError, FetchOptions, UrlPolicy, build_default_http_agent, fetch_to_writer,
+    is_valid_raidbots_report_id, open_https_url,
 };
 use engine::items::ItemDb;
 use engine::json_scan::Scanner;
+use engine::protocol::GeneratedMetaEntry;
+use engine::raidbots_catalog::RaidbotsCatalog;
 use engine::simc_json::{self, Tag};
+use engine::simc_profile::{is_valid_talent_string, safe_slug};
+use engine::wow::{FNV1A_64_OFFSET, fnv1a_64, fnv1a_64_update, strip_class_suffix};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
@@ -66,15 +69,6 @@ pub fn parse_raidbots_report_url(raw: &str) -> Result<(String, String), String> 
     Ok((report_id.to_string(), data_url))
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 /// Deterministic, case-collision-safe run ID for a Raidbots report ID.
 /// Two report IDs that differ only in ASCII case produce distinct lowercase filenames on
 /// Windows/macOS filesystems.
@@ -110,29 +104,18 @@ fn local_import_run_id_inner(
     content: Option<&[u8]>,
 ) -> Option<String> {
     let slug = safe_slug(base_stem).ok()?;
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h = FNV1A_64_OFFSET;
     if let Some(dir) = parent_dir.filter(|p| !p.as_os_str().is_empty()) {
         let resolved = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        for &b in resolved.to_string_lossy().as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        h = fnv1a_64_update(h, resolved.to_string_lossy().as_bytes());
         // Domain separator between parent directory path and file stem.
-        h ^= 0xff;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h = fnv1a_64_update(h, &[0xff]);
     }
-    for &b in base_stem.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    h = fnv1a_64_update(h, base_stem.as_bytes());
     if let Some(bytes) = content {
-        h ^= 0xfe;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h = fnv1a_64_update(h, &[0xfe]);
         let content_h = fnv1a_64(bytes);
-        for b in content_h.to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        h = fnv1a_64_update(h, &content_h.to_le_bytes());
     }
     let hash48 = h & 0x0000_ffff_ffff_ffff;
     let prefix = &slug[..slug.len().min(48)];
@@ -143,42 +126,11 @@ fn local_import_run_id_inner(
 /// trailing class name (e.g. `"Beast Mastery Hunter"` -> `"beast_mastery"`,
 /// `"Unholy Death Knight"` -> `"unholy"`).
 pub fn spec_slug_from_full_spec(spec: &str) -> String {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
+    let rem = strip_class_suffix(spec);
+    if rem.is_empty() {
         return String::new();
     }
-    let low = trimmed.to_ascii_lowercase();
-    let mut remainder = low.as_str();
-    for suffix in [
-        "death knight",
-        "deathknight",
-        "demon hunter",
-        "demonhunter",
-        "hunter",
-        "rogue",
-        "shaman",
-        "druid",
-        "warlock",
-        "mage",
-        "priest",
-        "monk",
-        "paladin",
-        "warrior",
-        "evoker",
-    ] {
-        if let Some(prefix) = remainder.strip_suffix(suffix)
-            && (prefix.is_empty()
-                || prefix.ends_with(|c: char| c.is_whitespace() || c == '_' || c == '-'))
-        {
-            remainder = prefix.trim_end_matches(|c: char| c.is_whitespace() || c == '_' || c == '-');
-            break;
-        }
-    }
-    let trimmed_rem = remainder.trim();
-    if trimmed_rem.is_empty() {
-        return String::new();
-    }
-    safe_slug(trimmed_rem).unwrap_or_default()
+    safe_slug(&rem).unwrap_or_default()
 }
 
 /// Captures ONLY the top-level `"simbot"` JSON value using the selective byte scanner,
@@ -352,7 +304,7 @@ impl Drop for ImportJobHandle {
 pub fn start_raidbots_url_import(
     raw_url: String,
     root: PathBuf,
-    shared_db: Option<Arc<ItemDb>>,
+    shared_catalog: Option<Arc<RaidbotsCatalog>>,
     ctx: eframe::egui::Context,
 ) -> ImportJobHandle {
     let (tx, rx) = channel();
@@ -373,13 +325,13 @@ pub fn start_raidbots_url_import(
                 return;
             }
         };
-        let agent = build_http_agent();
+        let agent = build_default_http_agent();
         let mut bytes = Vec::new();
         match fetch_to_writer(
             &agent,
             &data_url,
-            HostPolicy::RaidbotsReport(&report_id),
-            MAX_RAIDBOTS_REPORT_BYTES,
+            UrlPolicy::RaidbotsReport(&report_id),
+            FetchOptions::raidbots(MAX_RAIDBOTS_REPORT_BYTES),
             &c,
             &mut bytes,
             |_, _| {},
@@ -401,6 +353,7 @@ pub fn start_raidbots_url_import(
             }
         }
         let run_id = raidbots_run_id(&report_id);
+        let shared_db = shared_catalog.as_deref().map(RaidbotsCatalog::item_db);
         match import_json_bytes_inner(
             &bytes,
             &root,
@@ -408,7 +361,7 @@ pub fn start_raidbots_url_import(
             false,
             Some(&c),
             Some(&cs),
-            shared_db.as_deref(),
+            shared_db,
         ) {
             Ok(res) => {
                 let _ = tx.send(ImportMsg::Done(res));
@@ -439,7 +392,7 @@ pub fn start_raidbots_url_import(
 pub fn start_local_json_import(
     path: PathBuf,
     root: PathBuf,
-    shared_db: Option<Arc<ItemDb>>,
+    shared_catalog: Option<Arc<RaidbotsCatalog>>,
     ctx: eframe::egui::Context,
 ) -> ImportJobHandle {
     let (tx, rx) = channel();
@@ -448,7 +401,8 @@ pub fn start_local_json_import(
     let c = cancel.clone();
     let cs = commit_state.clone();
     let worker = std::thread::spawn(move || {
-        match import_local_json_inner(&path, &root, Some(&c), Some(&cs), shared_db.as_deref()) {
+        let shared_db = shared_catalog.as_deref().map(RaidbotsCatalog::item_db);
+        match import_local_json_inner(&path, &root, Some(&c), Some(&cs), shared_db) {
             Ok(res) => {
                 let _ = tx.send(ImportMsg::Done(res));
             }
@@ -589,11 +543,10 @@ fn render_sanitized_profileset_block(def: &engine::simc_input::ProfilesetDef) ->
     }
     let mut lines = Vec::new();
     for item in &def.items {
-        let line = format!("{}={}", item.slot, item.raw);
-        if let Some(validated) = parse_validated_item_line(&line) {
+        if item.strict_valid {
             lines.push(format!(
                 "profileset.\"{safe_name}\"+={}\n",
-                validated.to_simc_line()
+                item.to_simc_line()
             ));
         }
     }
@@ -690,37 +643,17 @@ fn merge_meta_entries(
     existing
 }
 
-/// Atomically writes a batch of `(destination, bytes)` pairs, rolling back every already-written
-/// file (restoring prior bytes or removing newly created files) if any write fails.
+/// Atomically writes a batch of `(destination, bytes)` pairs via `atomic_fs::commit_batch`,
+/// rolling back every already-written file if any write fails.
 pub(crate) fn commit_import_files(files: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
-    let mut snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(files.len());
-    for (dst, _) in files {
-        let prev = if dst.exists() {
-            Some(fs::read(dst).map_err(|e| format!("snapshot {}: {e}", dst.display()))?)
-        } else {
-            None
-        };
-        snapshots.push((dst.clone(), prev));
-    }
-    let mut written_count = 0usize;
-    for (dst, bytes) in files {
-        if let Err(e) = write_atomic_bytes(dst, bytes) {
-            // Roll back all previously written files in reverse order.
-            for (prev_dst, prev_bytes) in snapshots[..written_count].iter().rev() {
-                match prev_bytes {
-                    Some(orig) => {
-                        let _ = write_atomic_bytes(prev_dst, orig);
-                    }
-                    None => {
-                        let _ = fs::remove_file(prev_dst);
-                    }
-                }
-            }
-            return Err(format!("write {}: {e}", dst.display()));
-        }
-        written_count += 1;
-    }
-    Ok(())
+    let ops: Vec<BatchOp> = files
+        .iter()
+        .map(|(dst, bytes)| BatchOp::WriteBytes {
+            dst: dst.clone(),
+            bytes: bytes.clone(),
+        })
+        .collect();
+    commit_batch(&ops)
 }
 
 /// Validates and writes SimC `json2` or Raidbots `data.json` bytes into canonical storage.
@@ -979,33 +912,11 @@ fn synthesize_raidbots_meta(
     out
 }
 
-/// Opens `https://www.raidbots.com/simbot` in the user's default browser (hardcoded safe URL).
+/// Opens `https://www.raidbots.com/simbot` in the user's default browser using Defender-safe
+/// native URL opening (`ShellExecuteW` / `open` / `xdg-open`).
 pub fn open_raidbots_in_browser() -> Result<(), String> {
-    const URL: &str = "https://www.raidbots.com/simbot";
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", URL])
-            .creation_flags(crate::engine_mgr::CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(URL)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(URL)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    let url = Url::parse("https://www.raidbots.com/simbot").map_err(|e| e.to_string())?;
+    open_https_url(&url)
 }
 
 #[cfg(test)]
@@ -1769,7 +1680,7 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
         let imported = import_json_bytes(bm_json.as_bytes(), &base, Some("rb_bm1234567")).unwrap();
         assert_eq!(imported.char_key, "hunter/beast_mastery_rexxar");
 
-        let parsed = crate::sim_runner::parse_simc_text(
+        let parsed = engine::simc_profile::parse_simc_text(
             "hunter=\"Rexxar\"\nlevel=90\nspec=beast_mastery\nhead=,id=100,ilevel=330\n",
         )
         .unwrap();

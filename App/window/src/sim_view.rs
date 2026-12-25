@@ -3,13 +3,14 @@ use crate::app::{App, spec_color};
 use crate::draw::*;
 use crate::engine_mgr::{DataState, SimcState, copy};
 use crate::raidbots_import;
-use crate::sim_runner::{self, DropTrack, ParsedSimc, SimType};
 use crate::theme::*;
 use crate::updater::{self, UpdatePhase};
 use eframe::egui::{
     self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2,
 };
+use engine::protocol::{DropTrack, SimType};
 use engine::simc_json::Tag;
+use engine::simc_profile::{self, ParsedSimc, SpecSimSupport};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum InputTab {
@@ -174,7 +175,7 @@ impl SimUiState {
             self.parsed_cache = None;
             return;
         }
-        let parsed = sim_runner::parse_simc_text(&self.simc_text);
+        let parsed = simc_profile::parse_simc_text(&self.simc_text);
         if let Ok(ref p) = parsed
             && !self.sim_type_user_chosen
         {
@@ -336,10 +337,7 @@ pub fn draw_setup_banner(app: &mut App, ui: &mut Ui) -> f32 {
     {
         return 0.0;
     }
-    let pending_candidate = app
-        .pending_simc_candidate
-        .clone()
-        .filter(|p| p.is_file());
+    let pending_candidate = app.pending_simc_candidate_ready();
     let msg = match (simc_missing, pending_candidate.is_some(), data_missing) {
         (true, true, true) => "SimulationCraft was found locally (unverified) and Raidbots item data isn't installed yet.",
         (true, true, false) => "SimulationCraft was found locally — click Verify & Use to confirm.",
@@ -361,8 +359,7 @@ pub fn draw_setup_banner(app: &mut App, ui: &mut Ui) -> f32 {
             ui.label(RichText::new(msg).font(semi(13.5)).color(INK));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if secondary_btn(ui, "Dismiss").clicked() {
-                    app.settings.setup_banner_dismissed = true;
-                    app.save_settings();
+                    app.dismiss_setup_banner();
                 }
                 if simc_missing {
                     if let Some(cand_path) = pending_candidate.clone()
@@ -389,9 +386,7 @@ pub fn draw_setup_banner(app: &mut App, ui: &mut Ui) -> f32 {
                     && warning_btn(ui, copy::BTN_DOWNLOAD_RAIDBOTS_DATA, !app.is_downloading())
                         .clicked()
                 {
-                    app.tab = crate::app::Tab::Sim;
-                    app.sim_ui.setup_expanded = Some(true);
-                    app.begin_raidbots_download(ui.ctx());
+                    app.open_setup_for_raidbots_download(ui.ctx());
                 }
             });
         });
@@ -486,7 +481,7 @@ fn draw_engine_setup_card(app: &mut App, ui: &mut Ui) {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if secondary_btn(ui, "Manage…").clicked() {
-                        app.sim_ui.setup_expanded = Some(true);
+                        app.set_setup_expanded(true);
                     }
                 });
             });
@@ -501,7 +496,7 @@ fn draw_engine_setup_card(app: &mut App, ui: &mut Ui) {
                 if !downloading && !checking {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if subtle_link_btn(ui, "Collapse").clicked() {
-                            app.sim_ui.setup_expanded = Some(false);
+                            app.set_setup_expanded(false);
                         }
                     });
                 }
@@ -1013,8 +1008,8 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
                     });
                 });
 
-            match sim_runner::check_spec_sim_support(parsed) {
-                sim_runner::SpecSimSupport::UnsupportedHealer { message, .. } => {
+            match simc_profile::check_spec_sim_support(parsed) {
+                SpecSimSupport::UnsupportedHealer { message, .. } => {
                     ui.add_space(6.0);
                     Frame::new()
                         .fill(ERR_CARD_BG)
@@ -1027,7 +1022,7 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
                         });
                     blocked_healer_msg = Some(message);
                 }
-                sim_runner::SpecSimSupport::Advisory { headline, detail } => {
+                SpecSimSupport::Advisory { headline, detail } => {
                     ui.add_space(6.0);
                     Frame::new()
                         .fill(SURFACE2)
@@ -1045,7 +1040,7 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
                             });
                         });
                 }
-                sim_runner::SpecSimSupport::Supported => {}
+                SpecSimSupport::Supported => {}
             }
         }
         Some(Err(msg)) => {
@@ -1511,11 +1506,7 @@ fn draw_inline_error(app: &mut App, ui: &mut Ui, err: &InlineError, is_setup: bo
                         }
                     }
                     ErrorKind::MissingSimc => {
-                        if let Some(cand_path) = app
-                            .pending_simc_candidate
-                            .clone()
-                            .filter(|p| p.is_file())
-                        {
+                        if let Some(cand_path) = app.pending_simc_candidate_ready() {
                             if primary_btn(ui, copy::BTN_VERIFY_SIMC, !app.sim_ui.checking_simc)
                                 .clicked()
                             {
@@ -1573,7 +1564,7 @@ fn draw_inline_error(app: &mut App, ui: &mut Ui, err: &InlineError, is_setup: bo
                     app.toast(ui, "Copied error details".into());
                 }
                 if is_setup && subtle_link_btn(ui, "Dismiss").clicked() {
-                    app.sim_ui.setup_error = None;
+                    app.dismiss_setup_error();
                 }
             });
         });

@@ -34,22 +34,9 @@ pub const WIN_BORDER: Color32 = Color32::from_rgb(0x23, 0x61, 0x4F);
 pub const LOSS: Color32 = Color32::from_rgb(0xF2, 0x6B, 0x6B);
 
 pub fn class_color(class: &str) -> Color32 {
-    match class {
-        "Hunter" => Color32::from_rgb(0xAA, 0xD3, 0x72),
-        "Rogue" => Color32::from_rgb(0xF5, 0xDC, 0x56),
-        "Shaman" => Color32::from_rgb(0x4B, 0xA3, 0xFF),
-        "Druid" => Color32::from_rgb(0xFF, 0x8C, 0x2A),
-        "Warlock" => Color32::from_rgb(0xA4, 0xA5, 0xF9),
-        "Mage" => Color32::from_rgb(0x52, 0xD0, 0xF0),
-        "Monk" => Color32::from_rgb(0x2C, 0xF5, 0xA5),
-        "Priest" => Color32::from_rgb(0xF3, 0xEF, 0xE6),
-        "Paladin" => Color32::from_rgb(0xF4, 0x8C, 0xBA),
-        "Warrior" => Color32::from_rgb(0xD2, 0xAC, 0x82),
-        "Death Knight" => Color32::from_rgb(0xE6, 0x52, 0x6A),
-        "Demon Hunter" => Color32::from_rgb(0xC7, 0x63, 0xEB),
-        "Evoker" => Color32::from_rgb(0x4D, 0xB8, 0x9E),
-        _ => INK3,
-    }
+    engine::wow::lookup_class_by_display(class)
+        .map(|c| Color32::from_rgb(c.color_rgb.0, c.color_rgb.1, c.color_rgb.2))
+        .unwrap_or(INK3)
 }
 
 pub fn body(size: f32) -> FontId {

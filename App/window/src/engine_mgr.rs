@@ -5,16 +5,22 @@
 //! or release archives, and is never downloaded by this app. Users install SimulationCraft directly
 //! from official `https://www.simulationcraft.org/download.html`, and Nem Sim Coach auto-detects or
 //! browses to the local `simc` executable and runs it strictly as an external subprocess.
+use crate::atomic_fs::{BatchOp, StagingDir, commit_batch, write_atomic_bytes, ymd};
+use crate::net_http::{
+    FetchError, FetchOptions, RAIDBOTS_EQUIPPABLE_PATH, RAIDBOTS_EQUIPPABLE_URL,
+    RAIDBOTS_INSTANCES_PATH, RAIDBOTS_INSTANCES_URL, UrlPolicy, build_default_http_agent,
+    fetch_to_writer, open_https_url,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
-use std::sync::{Arc, Once};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant, SystemTime};
 use url::Url;
 
 /// Verbatim user-facing copy (Section 1 / 3. Publisher contract + B1 setup copy).
@@ -45,7 +51,7 @@ pub mod copy {
     pub const BTN_IMPORT_REPORT: &str = "Import Report";
     pub const BTN_OPEN_LOCAL_JSON: &str = "Open local JSON…";
 
-    pub const ERR_INVALID_SIMC: &str = "That doesn't look like valid /simc output. Type /simc in WoW, copy the full text, and paste it here.";
+    pub use engine::simc_profile::ERR_INVALID_SIMC;
     pub const ERR_MISSING_SIMC: &str = "SimulationCraft wasn't found. Click Get SimulationCraft to install it, then Re-scan, or choose Browse local simc…";
     pub const ERR_INVALID_RAIDBOTS_URL: &str = "Couldn't load that Raidbots report. Check that the link is a public raidbots.com/simbot/report/ URL and try again.";
     pub const ERR_INVALID_LOCAL_JSON: &str = "Couldn't read that file as SimulationCraft json2 output. Pick a valid .json report from SimulationCraft or Raidbots.";
@@ -57,13 +63,6 @@ pub mod copy {
 /// Official SimulationCraft download page opened in the user's default browser.
 pub const SIMC_DOWNLOAD_PAGE_URL: &str = "https://www.simulationcraft.org/download.html";
 
-pub const RAIDBOTS_EQUIPPABLE_PATH: &str = "/static/data/live/equippable-items.json";
-pub const RAIDBOTS_INSTANCES_PATH: &str = "/static/data/live/instances.json";
-pub const RAIDBOTS_EQUIPPABLE_URL: &str =
-    "https://www.raidbots.com/static/data/live/equippable-items.json";
-pub const RAIDBOTS_INSTANCES_URL: &str =
-    "https://www.raidbots.com/static/data/live/instances.json";
-
 /// Hard deadline for verifying a SimulationCraft binary via `simc display_build=1`.
 pub const VERIFY_SIMC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Hard aggregate stdout+stderr byte cap when verifying a SimulationCraft binary.
@@ -74,49 +73,14 @@ pub const MAX_RAIDBOTS_STATIC_BYTES: u64 = 100 * 1024 * 1024;
 /// 50 MB cap for Raidbots report `data.json` and local JSON imports.
 pub const MAX_RAIDBOTS_REPORT_BYTES: u64 = 50 * 1024 * 1024;
 
-const MAX_REDIRECTS: usize = 5;
-const USER_AGENT: &str = "NemSimCoach/0.2";
-
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-static RUSTLS_INIT: Once = Once::new();
-
-pub fn ensure_rustls_provider() {
-    RUSTLS_INIT.call_once(|| {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
 /// Opens the hardcoded official SimulationCraft download page (`https://www.simulationcraft.org/download.html`)
-/// in the user's default browser without ever passing arbitrary user-controlled URLs to the shell.
+/// in the user's default browser using Defender-safe native URL opening (`ShellExecuteW` / `open` / `xdg-open`).
 pub fn open_simc_download_page() -> Result<(), String> {
-    const URL: &str = SIMC_DOWNLOAD_PAGE_URL;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        Command::new("cmd")
-            .args(["/C", "start", "", URL])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .arg(URL)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        Command::new("xdg-open")
-            .arg(URL)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    let url = Url::parse(SIMC_DOWNLOAD_PAGE_URL).map_err(|e| e.to_string())?;
+    open_https_url(&url)
 }
 
 /// Persistent user settings stored at `<app_data>/settings.json`.
@@ -151,9 +115,20 @@ impl AppSettings {
     }
 }
 
-pub fn raidbots_data_ready(root: &Path) -> bool {
+/// Checks whether both static Raidbots data files exist under `root/shared/raidbots`
+/// and returns `(ready, mtime_ymd_date)` using two metadata lookups.
+pub fn probe_raidbots_data(root: &Path) -> (bool, Option<String>) {
     let dir = root.join("shared").join("raidbots");
-    dir.join("rb_equippable-items.json").is_file() && dir.join("rb_instances.json").is_file()
+    let inst_ok = dir.join("rb_instances.json").is_file();
+    let eq_meta = fs::metadata(dir.join("rb_equippable-items.json")).ok();
+    let eq_ok = eq_meta.as_ref().is_some_and(|m| m.is_file());
+    let ready = inst_ok && eq_ok;
+    let mtime_date = if ready {
+        eq_meta.and_then(|m| m.modified().ok()).map(ymd)
+    } else {
+        None
+    };
+    (ready, mtime_date)
 }
 
 /// Verified local SimulationCraft installation details.
@@ -592,565 +567,6 @@ pub fn scan_for_simc(env: &ScanEnv, cancel: &AtomicBool) -> Result<Option<Detect
     Ok(None)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HostPolicy<'a> {
-    /// Strict HTTPS-only for `www.raidbots.com` and `raidbots.com` across the exact Raidbots
-    /// endpoint allowlist (static JSONs and `/simbot/report/<Alnum10..64>/data.json`), with no
-    /// query string or fragment.
-    #[cfg_attr(not(test), allow(dead_code))]
-    StrictRaidbotsHttps,
-    /// Strict HTTPS-only for `www.raidbots.com` / `raidbots.com` pinned to one exact allowlisted
-    /// static JSON endpoint path, with no query string or fragment.
-    RaidbotsStatic(&'static str),
-    /// Strict HTTPS-only for `www.raidbots.com` / `raidbots.com` pinned to one exact report
-    /// `/simbot/report/<id>/data.json` endpoint, with no query string or fragment.
-    RaidbotsReport(&'a str),
-}
-
-/// Returns true iff `id` is a valid Raidbots report ID (10..=64 ASCII alphanumeric chars).
-pub fn is_valid_raidbots_report_id(id: &str) -> bool {
-    (10..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
-/// Returns true iff `path` is one of the exact allowlisted Raidbots endpoints.
-pub fn is_allowed_raidbots_path(path: &str) -> bool {
-    if path == RAIDBOTS_EQUIPPABLE_PATH || path == RAIDBOTS_INSTANCES_PATH {
-        return true;
-    }
-    if let Some(rest) = path.strip_prefix("/simbot/report/")
-        && let Some(id) = rest.strip_suffix("/data.json")
-    {
-        return is_valid_raidbots_report_id(id);
-    }
-    false
-}
-
-/// Validates a URL against the strict HTTPS-only host, scheme, port, userinfo, endpoint, and
-/// traversal allowlist. Zero non-HTTPS URLs are ever permitted.
-pub fn validate_download_url(raw: &str, policy: HostPolicy<'_>) -> Result<Url, String> {
-    let trimmed = raw.trim();
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err("URL contains control characters".into());
-    }
-    let lower_raw = trimmed.to_ascii_lowercase();
-    if trimmed.contains("..")
-        || trimmed.contains('\\')
-        || lower_raw.contains("%2e%2e")
-        || lower_raw.contains("%5c")
-        || lower_raw.contains("%00")
-    {
-        return Err("URL path traversal is not allowed".into());
-    }
-    let url = Url::parse(trimmed).map_err(|e| format!("invalid URL: {e}"))?;
-    if url.scheme() != "https" {
-        return Err("only HTTPS URLs are allowed".into());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("URL userinfo is not allowed".into());
-    }
-    if url.port().is_some() {
-        return Err("non-default URL ports are not allowed".into());
-    }
-    let host = url
-        .host_str()
-        .ok_or_else(|| "URL has no host".to_string())?
-        .to_ascii_lowercase();
-    if matches!(url.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) {
-        return Err("IP literal hosts are not allowed".into());
-    }
-    let path = url.path();
-    let lower_path = path.to_ascii_lowercase();
-    if path.contains('\\')
-        || path.split('/').any(|seg| seg == "..")
-        || lower_path.contains("%2e%2e")
-        || lower_path.contains("%5c")
-        || lower_path.contains("%00")
-    {
-        return Err("URL path traversal is not allowed".into());
-    }
-    if host != "www.raidbots.com" && host != "raidbots.com" {
-        return Err(format!("host '{host}' is not in Raidbots allowlist"));
-    }
-    if url.query().is_some() {
-        return Err("Raidbots URLs must not contain a query string".into());
-    }
-    if url.fragment().is_some() {
-        return Err("Raidbots URLs must not contain a fragment".into());
-    }
-    match policy {
-        HostPolicy::StrictRaidbotsHttps => {
-            if !is_allowed_raidbots_path(path) {
-                return Err(format!("Raidbots path '{path}' is not in endpoint allowlist"));
-            }
-            Ok(url)
-        }
-        HostPolicy::RaidbotsStatic(expected_path) => {
-            if expected_path != RAIDBOTS_EQUIPPABLE_PATH && expected_path != RAIDBOTS_INSTANCES_PATH
-            {
-                return Err("unknown Raidbots static endpoint policy".into());
-            }
-            if path != expected_path {
-                return Err(format!(
-                    "Raidbots static path '{path}' does not match expected '{expected_path}'"
-                ));
-            }
-            Ok(url)
-        }
-        HostPolicy::RaidbotsReport(report_id) => {
-            if !is_valid_raidbots_report_id(report_id) {
-                return Err("invalid Raidbots report ID policy".into());
-            }
-            let expected = format!("/simbot/report/{report_id}/data.json");
-            if path != expected {
-                return Err(format!(
-                    "Raidbots report path '{path}' does not match expected '{expected}'"
-                ));
-            }
-            Ok(url)
-        }
-    }
-}
-
-/// Resolves and validates a redirect `Location` header against `policy`.
-pub fn validate_redirect_hop(
-    current: &Url,
-    location: &str,
-    policy: HostPolicy<'_>,
-) -> Result<Url, String> {
-    let loc = location.trim();
-    if loc.is_empty() || loc.chars().any(|c| c.is_control()) {
-        return Err("invalid redirect Location header".into());
-    }
-    let next = current
-        .join(loc)
-        .map_err(|e| format!("invalid redirect URL: {e}"))?;
-    validate_download_url(next.as_str(), policy)
-}
-
-pub const HTTP_OVERALL_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Builds a pure-Rust TLS `ureq::Agent` with full WebPKI certificate verification and zero auto-redirects.
-/// Preserves a full 30 s response-header wait (`timeout_recv_response`) without capping per-read
-/// waits on initial headers; body streaming handles prompt cancellation separately.
-pub fn build_http_agent() -> ureq::Agent {
-    ensure_rustls_provider();
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::Rustls)
-        .root_certs(ureq::tls::RootCerts::WebPki)
-        .build();
-    let config = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_resolve(Some(Duration::from_secs(10)))
-        .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_recv_response(Some(Duration::from_secs(30)))
-        .timeout_recv_body(Some(HTTP_OVERALL_TIMEOUT))
-        .build();
-    ureq::Agent::new_with_config(config)
-}
-
-#[derive(Debug)]
-pub enum FetchError {
-    Cancelled,
-    Transport(String),
-    HttpStatus(u16, String),
-    Policy(String),
-    TooLarge(u64),
-    Io(String),
-}
-
-impl std::fmt::Display for FetchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FetchError::Cancelled => write!(f, "cancelled"),
-            FetchError::Transport(s) => write!(f, "{s}"),
-            FetchError::HttpStatus(code, s) => write!(f, "HTTP {code}: {s}"),
-            FetchError::Policy(s) => write!(f, "{s}"),
-            FetchError::TooLarge(limit) => write!(f, "response exceeded size cap ({limit} bytes)"),
-            FetchError::Io(s) => write!(f, "{s}"),
-        }
-    }
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static TEST_ACTIVE_STREAM_READERS: std::cell::RefCell<Option<Arc<AtomicUsize>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-struct TestStreamReaderGuard(Option<Arc<AtomicUsize>>);
-
-#[cfg(test)]
-impl Drop for TestStreamReaderGuard {
-    fn drop(&mut self) {
-        if let Some(counter) = self.0.take() {
-            counter.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-}
-
-struct StreamReaderGuard<S: FnOnce()> {
-    rx: Option<Receiver<io::Result<Vec<u8>>>>,
-    shutdown_io: Option<S>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl<S: FnOnce()> StreamReaderGuard<S> {
-    fn finish(mut self, abort_io: bool) {
-        drop(self.rx.take());
-        let shutdown = self.shutdown_io.take();
-        if abort_io && let Some(shutdown) = shutdown {
-            shutdown();
-        }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl<S: FnOnce()> Drop for StreamReaderGuard<S> {
-    fn drop(&mut self) {
-        drop(self.rx.take());
-        if let Some(shutdown) = self.shutdown_io.take() {
-            shutdown();
-        }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// Streams `reader` into `writer` via a bounded background channel so mid-body stalls wake
-/// promptly on `cancel` (<= ~100 ms) without imposing a short per-read timeout on HTTP headers.
-/// On any early exit, `shutdown_io` interrupts the underlying socket and the reader thread is
-/// joined before returning so neither the thread nor the TCP socket leaks.
-#[allow(clippy::too_many_arguments)]
-fn stream_reader_cancellable<R, W, F, S>(
-    mut reader: R,
-    writer: &mut W,
-    max_bytes: u64,
-    content_len: Option<u64>,
-    cancel: &AtomicBool,
-    deadline: Instant,
-    mut on_progress: F,
-    shutdown_io: S,
-) -> Result<u64, FetchError>
-where
-    R: Read + Send + 'static,
-    W: Write,
-    F: FnMut(u64, Option<u64>),
-    S: FnOnce(),
-{
-    let (tx, rx) = sync_channel::<io::Result<Vec<u8>>>(4);
-    #[cfg(test)]
-    let test_counter = TEST_ACTIVE_STREAM_READERS.with(|cell| {
-        let counter = cell.borrow().clone();
-        if let Some(ref c) = counter {
-            c.fetch_add(1, Ordering::AcqRel);
-        }
-        counter
-    });
-    let handle = std::thread::spawn(move || {
-        #[cfg(test)]
-        let _test_guard = TestStreamReaderGuard(test_counter);
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => {
-                    let _ = tx.send(Ok(Vec::new()));
-                    break;
-                }
-                Ok(n) => {
-                    if tx.send(Ok(buf[..n].to_vec())).is_err() {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(e));
-                    break;
-                }
-            }
-        }
-    });
-    let guard = StreamReaderGuard {
-        rx: Some(rx),
-        shutdown_io: Some(shutdown_io),
-        handle: Some(handle),
-    };
-
-    let mut total: u64 = 0;
-    on_progress(0, content_len);
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            guard.finish(true);
-            return Err(FetchError::Cancelled);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            guard.finish(true);
-            return Err(FetchError::Transport("request timed out".into()));
-        }
-        let wait = Duration::from_millis(100).min(deadline.saturating_duration_since(now));
-        let recv_res = guard
-            .rx
-            .as_ref()
-            .expect("reader receiver alive while streaming")
-            .recv_timeout(wait);
-        match recv_res {
-            Ok(Ok(chunk)) => {
-                if chunk.is_empty() {
-                    break;
-                }
-                total = total.saturating_add(chunk.len() as u64);
-                if total > max_bytes {
-                    guard.finish(true);
-                    return Err(FetchError::TooLarge(max_bytes));
-                }
-                writer
-                    .write_all(&chunk)
-                    .map_err(|e| FetchError::Io(e.to_string()))?;
-                on_progress(total, content_len);
-            }
-            Ok(Err(e)) => {
-                guard.finish(true);
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(FetchError::Cancelled);
-                }
-                return Err(FetchError::Transport(e.to_string()));
-            }
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    guard.finish(false);
-    writer.flush().map_err(|e| FetchError::Io(e.to_string()))?;
-    Ok(total)
-}
-
-fn fetch_to_writer_with_url<W, F, V>(
-    agent: &ureq::Agent,
-    mut current: Url,
-    max_bytes: u64,
-    cancel: &AtomicBool,
-    writer: &mut W,
-    on_progress: F,
-    validate_redirect: V,
-) -> Result<u64, FetchError>
-where
-    W: Write,
-    F: FnMut(u64, Option<u64>),
-    V: Fn(&Url, &str) -> Result<Url, String>,
-{
-    let req_agent = ureq::Agent::new_with_config(agent.config().clone());
-    let deadline = Instant::now() + HTTP_OVERALL_TIMEOUT;
-    for hop in 0..=MAX_REDIRECTS {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(FetchError::Cancelled);
-        }
-        let resp = match req_agent
-            .get(current.as_str())
-            .header("User-Agent", USER_AGENT)
-            .call()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(FetchError::Cancelled);
-                }
-                return Err(FetchError::Transport(e.to_string()));
-            }
-        };
-        let status = resp.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if hop == MAX_REDIRECTS {
-                return Err(FetchError::Policy("too many redirects".into()));
-            }
-            let loc = resp
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| FetchError::Policy("redirect missing Location header".into()))?;
-            current = validate_redirect(&current, loc).map_err(FetchError::Policy)?;
-            continue;
-        }
-        if !(200..300).contains(&status) {
-            return Err(FetchError::HttpStatus(status, current.to_string()));
-        }
-        let content_len = resp
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        if let Some(len) = content_len
-            && len > max_bytes
-        {
-            return Err(FetchError::TooLarge(max_bytes));
-        }
-        let reader = resp.into_body().into_reader();
-        return stream_reader_cancellable(
-            reader,
-            writer,
-            max_bytes,
-            content_len,
-            cancel,
-            deadline,
-            on_progress,
-            move || req_agent.shutdown(),
-        );
-    }
-    Err(FetchError::Policy("too many redirects".into()))
-}
-
-/// Streams an HTTPS URL into `writer` while enforcing allowlist, redirect validation, byte cap, and cancellation.
-pub fn fetch_to_writer<W, F>(
-    agent: &ureq::Agent,
-    initial_url: &str,
-    policy: HostPolicy<'_>,
-    max_bytes: u64,
-    cancel: &AtomicBool,
-    writer: &mut W,
-    on_progress: F,
-) -> Result<u64, FetchError>
-where
-    W: Write,
-    F: FnMut(u64, Option<u64>),
-{
-    let current = validate_download_url(initial_url, policy).map_err(FetchError::Policy)?;
-    fetch_to_writer_with_url(
-        agent,
-        current,
-        max_bytes,
-        cancel,
-        writer,
-        on_progress,
-        |cur, loc| validate_redirect_hop(cur, loc, policy),
-    )
-}
-
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory that always cleans itself up on Drop.
-struct StagingDir {
-    path: PathBuf,
-}
-
-impl StagingDir {
-    fn create(parent: &Path, prefix: &str) -> Result<Self, String> {
-        fs::create_dir_all(parent).map_err(|e| format!("create parent dir: {e}"))?;
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!(".{prefix}-{}-{nanos}-{seq:x}", std::process::id()));
-        fs::create_dir_all(&path).map_err(|e| format!("create staging dir: {e}"))?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for StagingDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-/// Atomically replaces `dst` with `src` (both must reside on the same volume/directory).
-pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create target parent: {e}"))?;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-        unsafe extern "system" {
-            fn MoveFileExW(
-                lp_existing_file_name: *const u16,
-                lp_new_file_name: *const u16,
-                dw_flags: u32,
-            ) -> i32;
-        }
-        let mut src_w: Vec<u16> = src.as_os_str().encode_wide().collect();
-        src_w.push(0);
-        let mut dst_w: Vec<u16> = dst.as_os_str().encode_wide().collect();
-        dst_w.push(0);
-        let mut last_err: Option<io::Error> = None;
-        for attempt in 0..4u32 {
-            // SAFETY: Both pointers are valid null-terminated UTF-16 strings for the call duration.
-            let ok = unsafe {
-                MoveFileExW(
-                    src_w.as_ptr(),
-                    dst_w.as_ptr(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            };
-            if ok != 0 {
-                return Ok(());
-            }
-            let err = io::Error::last_os_error();
-            let transient = matches!(err.raw_os_error(), Some(5 | 32));
-            last_err = Some(err);
-            if !transient || attempt == 3 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15 * (1u64 << attempt)));
-        }
-        Err(format!(
-            "atomic replace failed: {}",
-            last_err.unwrap_or_else(|| io::Error::other("unknown error"))
-        ))
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(src, dst).map_err(|e| format!("atomic replace failed: {e}"))
-    }
-}
-
-/// Writes to a collision-safe sibling temp file using `write_fn`, fsyncs, and atomically replaces `dst`.
-/// On any write or replace error, removes the temp file and leaves any existing `dst` untouched.
-pub(crate) fn write_atomic_with<F>(dst: &Path, write_fn: F) -> Result<(), String>
-where
-    F: FnOnce(&mut File) -> io::Result<()>,
-{
-    let parent = dst
-        .parent()
-        .ok_or_else(|| "target path has no parent".to_string())?;
-    fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}-{nanos}-{seq:x}",
-        dst.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
-        std::process::id()
-    ));
-    let write_res = (|| -> io::Result<()> {
-        let mut f = File::create(&tmp)?;
-        write_fn(&mut f)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("write temp file: {e}"));
-    }
-    if let Err(e) = atomic_replace_file(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
-}
-
-/// Writes `bytes` to a sibling temp file and atomically replaces `dst`.
-pub fn write_atomic_bytes(dst: &Path, bytes: &[u8]) -> Result<(), String> {
-    write_atomic_with(dst, |f| f.write_all(bytes))
-}
-
 fn read_pipe_bounded<R: Read + Send + 'static>(
     mut reader: R,
     max_total_bytes: usize,
@@ -1533,7 +949,40 @@ fn run_raidbots_data_download(
     tx: &Sender<EngineMsg>,
     ctx: &eframe::egui::Context,
 ) {
-    let agent = build_http_agent();
+    let agent = build_default_http_agent();
+    run_raidbots_data_download_with(
+        root,
+        cancel,
+        tx,
+        ctx,
+        |url, expected_path, writer, on_progress| {
+            fetch_to_writer(
+                &agent,
+                url,
+                UrlPolicy::RaidbotsStatic(expected_path),
+                FetchOptions::raidbots(MAX_RAIDBOTS_STATIC_BYTES),
+                cancel,
+                writer,
+                on_progress,
+            )
+        },
+    );
+}
+
+fn run_raidbots_data_download_with<F>(
+    root: &Path,
+    cancel: &AtomicBool,
+    tx: &Sender<EngineMsg>,
+    ctx: &eframe::egui::Context,
+    mut fetch_file: F,
+) where
+    F: FnMut(
+        &str,
+        &'static str,
+        &mut File,
+        &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<u64, FetchError>,
+{
     let rb_dir = root.join("shared").join("raidbots");
     let staging = match StagingDir::create(&rb_dir, "rb-stage") {
         Ok(s) => s,
@@ -1559,9 +1008,9 @@ fn run_raidbots_data_download(
             "Downloading Raidbots equippable-items.json…",
         ),
     ];
-    let mut staged_paths = Vec::new();
+    let mut batch_ops = Vec::new();
     for (url, expected_path, fname, label) in files {
-        let staged_file = staging.path.join(fname);
+        let staged_file = staging.path().join(fname);
         let mut f = match File::create(&staged_file) {
             Ok(f) => f,
             Err(e) => {
@@ -1573,20 +1022,13 @@ fn run_raidbots_data_download(
             }
         };
         let mut last_tick = std::time::Instant::now() - Duration::from_secs(1);
-        let res = fetch_to_writer(
-            &agent,
-            url,
-            HostPolicy::RaidbotsStatic(expected_path),
-            MAX_RAIDBOTS_STATIC_BYTES,
-            cancel,
-            &mut f,
-            |done, total| {
-                if last_tick.elapsed() >= Duration::from_millis(80) || Some(done) == total {
-                    last_tick = std::time::Instant::now();
-                    send_progress(tx, ctx, label, done, total);
-                }
-            },
-        );
+        let mut progress_cb = |done: u64, total: Option<u64>| {
+            if last_tick.elapsed() >= Duration::from_millis(80) || Some(done) == total {
+                last_tick = std::time::Instant::now();
+                send_progress(tx, ctx, label, done, total);
+            }
+        };
+        let res = fetch_file(url, expected_path, &mut f, &mut progress_cb);
         drop(f);
         match res {
             Ok(_) => {}
@@ -1624,162 +1066,31 @@ fn run_raidbots_data_download(
             });
             return;
         }
-        staged_paths.push((staged_file, rb_dir.join(fname)));
+        batch_ops.push(BatchOp::ReplaceFile {
+            src: staged_file,
+            dst: rb_dir.join(fname),
+        });
     }
-    for (src, dst) in staged_paths {
-        if let Err(e) = atomic_replace_file(&src, &dst) {
-            let _ = tx.send(EngineMsg::Failed {
-                message: copy::ERR_DOWNLOAD_INTERRUPTED.into(),
-                details: format!("install {}: {e}", dst.display()),
-            });
-            return;
-        }
+    if cancel.load(Ordering::Relaxed) {
+        let _ = tx.send(EngineMsg::Cancelled);
+        return;
+    }
+    if let Err(e) = commit_batch(&batch_ops) {
+        let _ = tx.send(EngineMsg::Failed {
+            message: copy::ERR_DOWNLOAD_INTERRUPTED.into(),
+            details: e,
+        });
+        return;
     }
     let _ = tx.send(EngineMsg::DownloadDone {
-        raidbots_date: crate::app::ymd(SystemTime::now()),
+        raidbots_date: ymd(SystemTime::now()),
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn strict_https_allowlist_rejects_all_http_and_non_raidbots_hosts() {
-        // Valid Raidbots HTTPS endpoints
-        assert!(
-            validate_download_url(RAIDBOTS_EQUIPPABLE_URL, HostPolicy::StrictRaidbotsHttps).is_ok()
-        );
-        assert!(
-            validate_download_url(
-                RAIDBOTS_INSTANCES_URL,
-                HostPolicy::RaidbotsStatic(RAIDBOTS_INSTANCES_PATH)
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_download_url(
-                "https://raidbots.com/simbot/report/abc1234567/data.json",
-                HostPolicy::StrictRaidbotsHttps
-            )
-            .is_ok()
-        );
-
-        // Zero-http:// guarantee: reject HTTP everywhere, including Raidbots and downloads.simulationcraft.org
-        for bad_url in [
-            "http://www.raidbots.com/static/data/live/instances.json",
-            "http://www.raidbots.com/static/data/live/equippable-items.json",
-            "http://raidbots.com/simbot/report/abc1234567/data.json",
-            "http://downloads.simulationcraft.org/nightly/",
-            "http://downloads.simulationcraft.org/nightly/simc-1210-win64.7z",
-            "https://downloads.simulationcraft.org/nightly/",
-            "https://www.simulationcraft.org/download.html",
-            "https://evil.example.com/static/data/live/instances.json",
-            "https://127.0.0.1/simbot/report/abc1234567/data.json",
-            "https://user:pass@www.raidbots.com/static/data/live/instances.json",
-            "https://www.raidbots.com:8443/static/data/live/instances.json",
-            "https://www.raidbots.com/static/../secret.json",
-        ] {
-            assert!(
-                validate_download_url(bad_url, HostPolicy::StrictRaidbotsHttps).is_err(),
-                "expected strict HTTPS rejection for '{bad_url}'"
-            );
-            assert!(
-                validate_download_url(
-                    bad_url,
-                    HostPolicy::RaidbotsStatic(RAIDBOTS_INSTANCES_PATH)
-                )
-                .is_err(),
-                "expected RaidbotsStatic rejection for '{bad_url}'"
-            );
-            assert!(
-                validate_download_url(bad_url, HostPolicy::RaidbotsReport("abc1234567")).is_err(),
-                "expected RaidbotsReport rejection for '{bad_url}'"
-            );
-        }
-    }
-
-    #[test]
-    fn raidbots_redirect_hops_enforce_exact_endpoint_allowlist() {
-        let report_url =
-            Url::parse("https://www.raidbots.com/simbot/report/aBcDe1234567/data.json").unwrap();
-        let report_policy = HostPolicy::RaidbotsReport("aBcDe1234567");
-
-        // Allowed: www <-> apex redirect preserving the exact report data.json path
-        assert!(
-            validate_redirect_hop(
-                &report_url,
-                "https://raidbots.com/simbot/report/aBcDe1234567/data.json",
-                report_policy
-            )
-            .is_ok()
-        );
-
-        // Rejected: disallowed paths, query strings, fragments, different report, cross-host, HTTP
-        for bad_loc in [
-            "https://www.raidbots.com/other",
-            "/other",
-            "https://www.raidbots.com/simbot/report/aBcDe1234567/data.json?foo=bar",
-            "?foo=bar",
-            "https://www.raidbots.com/simbot/report/aBcDe1234567/data.json#frag",
-            "#frag",
-            "https://www.raidbots.com/simbot/report/other1234567/data.json",
-            "https://www.raidbots.com/static/data/live/instances.json",
-            "https://evil.example.com/simbot/report/aBcDe1234567/data.json",
-            "http://www.raidbots.com/simbot/report/aBcDe1234567/data.json",
-            "http://downloads.simulationcraft.org/nightly/",
-            "https://www.raidbots.com/simbot/report/short/data.json",
-            "https://www.raidbots.com/simbot/report/bad_id!12345/data.json",
-        ] {
-            assert!(
-                validate_redirect_hop(&report_url, bad_loc, report_policy).is_err(),
-                "expected redirect rejection for '{bad_loc}'"
-            );
-        }
-
-        // Static endpoint policy: pinned to the exact static JSON path
-        let inst_url = Url::parse(RAIDBOTS_INSTANCES_URL).unwrap();
-        let inst_policy = HostPolicy::RaidbotsStatic(RAIDBOTS_INSTANCES_PATH);
-        assert!(
-            validate_redirect_hop(
-                &inst_url,
-                "https://raidbots.com/static/data/live/instances.json",
-                inst_policy
-            )
-            .is_ok()
-        );
-        assert!(validate_redirect_hop(&inst_url, RAIDBOTS_EQUIPPABLE_URL, inst_policy).is_err());
-        assert!(
-            validate_redirect_hop(&inst_url, "/static/data/live/other.json", inst_policy).is_err()
-        );
-        assert!(
-            validate_redirect_hop(&inst_url, "/static/data/live/instances.json?v=1", inst_policy)
-                .is_err()
-        );
-
-        // General StrictRaidbotsHttps also rejects arbitrary paths, queries, and fragments
-        assert!(
-            validate_download_url(
-                "https://www.raidbots.com/other",
-                HostPolicy::StrictRaidbotsHttps
-            )
-            .is_err()
-        );
-        assert!(
-            validate_download_url(
-                "https://www.raidbots.com/static/data/live/instances.json?x=1",
-                HostPolicy::StrictRaidbotsHttps
-            )
-            .is_err()
-        );
-        assert!(
-            validate_download_url(
-                "https://www.raidbots.com/static/data/live/instances.json#top",
-                HostPolicy::StrictRaidbotsHttps
-            )
-            .is_err()
-        );
-    }
+    use std::io;
 
     #[test]
     fn windows_simc_candidates_follow_exact_order_and_exclude_downloads() {
@@ -2041,12 +1352,14 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), b"second");
 
         // Raidbots data readiness requires both files
-        assert!(!raidbots_data_ready(&base));
+        assert!(!probe_raidbots_data(&base).0);
         let rb = base.join("shared").join("raidbots");
         write_atomic_bytes(&rb.join("rb_instances.json"), b"[]").unwrap();
-        assert!(!raidbots_data_ready(&base));
+        assert!(!probe_raidbots_data(&base).0);
         write_atomic_bytes(&rb.join("rb_equippable-items.json"), b"[]").unwrap();
-        assert!(raidbots_data_ready(&base));
+        let (ready, date) = probe_raidbots_data(&base);
+        assert!(ready);
+        assert!(date.is_some());
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2323,229 +1636,62 @@ mod tests {
     }
 
     #[test]
-    fn b1_write_atomic_bytes_concurrent_and_leftover_tmp_ignored_by_discover() {
+    fn f3b_raidbots_install_rolls_back_first_file_when_second_replace_fails() {
+        use std::io::Write;
+
         let base = std::env::temp_dir().join(format!(
-            "nem_sim_coach_b1_atomic_concurrent_{}",
+            "nem_sim_coach_f3b_rb_rollback_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
+        let rb_dir = base.join("shared").join("raidbots");
+        fs::create_dir_all(&rb_dir).unwrap();
 
-        // Target path is an existing directory -> returns Err cleanly without leaving .tmp files.
-        let dir_target = base.join("is_a_dir");
-        fs::create_dir_all(&dir_target).unwrap();
-        assert!(write_atomic_bytes(&dir_target, b"hello").is_err());
-        let leftover_tmps: Vec<_> = fs::read_dir(&base)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
-            .collect();
-        assert!(leftover_tmps.is_empty(), "leftover tmp files: {leftover_tmps:?}");
+        // Pre-existing valid rb_instances.json, plus an obstructing directory at
+        // rb_equippable-items.json so the second commit_batch replace fails after the first succeeds.
+        let inst_dst = rb_dir.join("rb_instances.json");
+        let eq_dst = rb_dir.join("rb_equippable-items.json");
+        fs::write(&inst_dst, b"[{\"id\":1,\"name\":\"OldInstance\"}]").unwrap();
+        fs::create_dir_all(eq_dst.join("blocker")).unwrap();
 
-        // Leftover .tmp-* and .run-stage-* files must not crash or pollute engine::runs::discover.
-        let out_dir = base.join("rogue").join("sub_test").join("sims").join("out");
-        fs::create_dir_all(&out_dir).unwrap();
-        fs::write(out_dir.join(".scan_1t.json.tmp-999-123"), b"{corrupt").unwrap();
-        let stale_stage = base.join("rogue").join("sub_test").join("sims").join(".run-stage-999-1");
-        fs::create_dir_all(&stale_stage).unwrap();
-        fs::write(stale_stage.join("partial_1t.json"), b"{corrupt").unwrap();
-        let valid_json = r#"{"version":"1210-01","sim":{"options":{"fight_style":"Patchwerk","desired_targets":1},"players":[{"name":"Nem","specialization":"Subtlety Rogue","collected_data":{"dps":{"mean":100000.0,"mean_std_dev":50.0}}}]}}"#;
-        fs::write(out_dir.join("scan_1t.json"), valid_json).unwrap();
-        let chars = engine::runs::discover(&base);
-        assert_eq!(chars.len(), 1);
-        assert_eq!(chars[0].runs.len(), 1);
-        assert_eq!(chars[0].runs[0].id, "scan");
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn b1_write_atomic_with_storage_full_preserves_existing_file_and_cleans_tmp() {
-        let base = std::env::temp_dir().join(format!(
-            "nem_sim_coach_b1_storage_full_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
-        let dst = base.join("settings.json");
-        write_atomic_bytes(&dst, br#"{"setup_banner_dismissed":true}"#).unwrap();
-
-        let err = write_atomic_with(&dst, |f| {
-            f.write_all(b"{\"partial\":")?;
-            Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                "simulated disk full",
-            ))
-        })
-        .unwrap_err();
-        assert!(err.contains("simulated disk full"), "unexpected error: {err}");
-
-        // Existing target file must remain 100% intact.
-        assert_eq!(
-            fs::read_to_string(&dst).unwrap(),
-            r#"{"setup_banner_dismissed":true}"#
-        );
-        // Zero leftover .tmp-* files in directory.
-        let leftover: Vec<_> = fs::read_dir(&base)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
-            .collect();
-        assert!(leftover.is_empty(), "leftover tmp files: {leftover:?}");
-
-        // Concurrent same-directory atomic writes must not collide on temp names.
-        let mut handles = Vec::new();
-        for i in 0..8 {
-            let p = base.join(format!("concurrent_{i}.dat"));
-            handles.push(std::thread::spawn(move || {
-                for j in 0..10 {
-                    write_atomic_bytes(&p, format!("val-{i}-{j}").as_bytes()).unwrap();
-                }
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
-        let leftover2: Vec<_> = fs::read_dir(&base)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
-            .collect();
-        assert!(leftover2.is_empty(), "leftover tmp files after concurrent writes: {leftover2:?}");
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn f1_build_http_agent_succeeds_after_4s_response_header_delay() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 1024];
-            let _ = stream.read(&mut req_buf);
-            // Delay 4s before sending HTTP response headers to verify build_http_agent()
-            // preserves its 30s header wait (would fail if timeout_per_read=2s were set).
-            std::thread::sleep(Duration::from_secs(4));
-            let body = b"{\"ok\":true}";
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.write_all(body);
-            let _ = stream.flush();
-        });
-
-        let agent = build_http_agent();
-        let url = Url::parse(&format!("http://{addr}/slow-headers")).unwrap();
         let cancel = AtomicBool::new(false);
-        let mut out = Vec::new();
-        let n = fetch_to_writer_with_url(
-            &agent,
-            url,
-            1024,
+        let (tx, rx) = channel();
+        let ctx = eframe::egui::Context::default();
+        run_raidbots_data_download_with(
+            &base,
             &cancel,
-            &mut out,
-            |_, _| {},
-            |_, _| Err("unexpected redirect".into()),
-        )
-        .expect("4s response-header delay must succeed under build_http_agent()");
-        assert_eq!(n, 11);
-        assert_eq!(out, b"{\"ok\":true}");
-        let _ = server.join();
-    }
+            &tx,
+            &ctx,
+            |_url, expected_path, writer, on_progress| {
+                let payload: &[u8] = if expected_path == RAIDBOTS_INSTANCES_PATH {
+                    b"[{\"id\":2,\"name\":\"NewInstance\"}]"
+                } else {
+                    b"[{\"id\":100,\"name\":\"NewItem\"}]"
+                };
+                writer
+                    .write_all(payload)
+                    .map_err(|e| FetchError::Io(e.to_string()))?;
+                on_progress(payload.len() as u64, Some(payload.len() as u64));
+                Ok(payload.len() as u64)
+            },
+        );
 
-    #[test]
-    fn f4a_fetch_to_writer_cancels_stalled_body_well_under_3_5s() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (peer_closed_tx, peer_closed_rx) = channel::<(Instant, io::Result<usize>)>();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 1024];
-            let _ = stream.read(&mut req_buf);
-            // Send headers + partial body immediately, then keep the server socket open and
-            // wait up to 2s to observe whether client cancel closes/resets the TCP socket.
-            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\npartial";
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
-            stream
-                .set_read_timeout(Some(Duration::from_millis(2500)))
-                .unwrap();
-            let mut probe = [0u8; 16];
-            let read_res = stream.read(&mut probe);
-            let _ = peer_closed_tx.send((Instant::now(), read_res));
-        });
-
-        struct ScopedReaderCounter;
-        impl Drop for ScopedReaderCounter {
-            fn drop(&mut self) {
-                TEST_ACTIVE_STREAM_READERS.with(|cell| {
-                    *cell.borrow_mut() = None;
-                });
+        let mut failed = false;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, EngineMsg::Failed { .. }) {
+                failed = true;
             }
         }
-        let active_readers = Arc::new(AtomicUsize::new(0));
-        TEST_ACTIVE_STREAM_READERS.with(|cell| {
-            *cell.borrow_mut() = Some(active_readers.clone());
-        });
-        let _counter_scope = ScopedReaderCounter;
-
-        let agent = build_http_agent();
-        let url = Url::parse(&format!("http://{addr}/stalled-body")).unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (cancel_at_tx, cancel_at_rx) = channel::<Instant>();
-        let cancel_trigger = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            let _ = cancel_at_tx.send(Instant::now());
-            cancel_trigger.store(true, Ordering::Relaxed);
-        });
-
-        let t0 = Instant::now();
-        let mut out = Vec::new();
-        let err = fetch_to_writer_with_url(
-            &agent,
-            url,
-            4096,
-            &cancel,
-            &mut out,
-            |_, _| {},
-            |_, _| Err("unexpected redirect".into()),
-        )
-        .unwrap_err();
-        let elapsed = t0.elapsed();
-        let leaked_threads_on_return = active_readers.load(Ordering::Acquire);
         assert!(
-            matches!(err, FetchError::Cancelled),
-            "expected FetchError::Cancelled, got: {err:?}"
+            failed,
+            "Raidbots install must emit EngineMsg::Failed when second file replace fails"
         );
-        assert!(
-            elapsed < Duration::from_millis(3500),
-            "cancel on stalled body took too long: {elapsed:?}"
-        );
-
-        let cancel_at = cancel_at_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        let (observed_at, peer_read) = peer_closed_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("mock server probe must finish within 3s");
-        let close_delay = observed_at.saturating_duration_since(cancel_at);
-        let socket_closed = match &peer_read {
-            Ok(0) => true,
-            Ok(_) => false,
-            Err(e) => !matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock),
-        };
-        let _ = server.join();
-
         assert_eq!(
-            leaked_threads_on_return, 0,
-            "reader thread was still alive when fetch_to_writer returned (active={leaked_threads_on_return}; peer_read={peer_read:?}, close_delay={close_delay:?})"
+            fs::read(&inst_dst).unwrap(),
+            b"[{\"id\":1,\"name\":\"OldInstance\"}]",
+            "transactional commit_batch must roll back rb_instances.json when rb_equippable-items.json install fails"
         );
-        assert!(
-            socket_closed && close_delay < Duration::from_secs(2),
-            "mock server TCP socket did not observe EOF/reset within 2s after cancel: peer_read={peer_read:?}, close_delay={close_delay:?}"
-        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

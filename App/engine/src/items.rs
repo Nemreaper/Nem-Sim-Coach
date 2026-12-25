@@ -170,158 +170,18 @@ impl ItemDb {
         Ok(ItemDb { by_id, base: None })
     }
 
-    /// Reads `rb_instances.json` and `rb_equippable-items.json` (about 50 MB).
-    /// Only current-season sources are labelled; the rest keep the name.
-    pub fn from_raidbots(dir: &Path) -> Result<ItemDb, String> {
-        use crate::json_scan::Scanner;
-
-        #[derive(Deserialize)]
-        struct Inst {
-            id: i64,
-            name: String,
-            #[serde(default, rename = "type")]
-            kind: String,
-            #[serde(default)]
-            encounters: Vec<Enc>,
-        }
-        #[derive(Deserialize)]
-        struct Enc {
-            id: i64,
-            name: String,
-        }
-        #[derive(Deserialize)]
-        struct Src {
-            #[serde(rename = "instanceId", default)]
-            instance: i64,
-            #[serde(rename = "encounterId", default)]
-            encounter: i64,
-        }
-
-        let inst_bytes = std::fs::read(dir.join("rb_instances.json")).map_err(|e| e.to_string())?;
-        let insts: Vec<Inst> = serde_json::from_slice(&inst_bytes).map_err(|e| e.to_string())?;
-        let mut inst_kind: HashMap<i64, (String, bool, bool)> = HashMap::with_capacity(insts.len());
-        let mut enc_name: HashMap<(i64, i64), String> = HashMap::new();
-        for i in &insts {
-            let is_raid = i.kind.contains("raid");
-            let is_delve = i.name.to_lowercase().contains("delve");
-            inst_kind.insert(i.id, (i.name.clone(), is_raid, is_delve));
-            for e in &i.encounters {
-                enc_name.insert((i.id, e.id), e.name.clone());
-            }
-        }
-
-        let bytes =
-            std::fs::read(dir.join("rb_equippable-items.json")).map_err(|e| e.to_string())?;
-        let mut entries: Vec<(u32, ItemInfo)> =
-            Vec::with_capacity((bytes.len() / 460).min(131_072));
-        let mut strictly_sorted = true;
-        let mut prev_id: Option<u32> = None;
-        let mut sc = Scanner::new(&bytes);
-
-        sc.read_array(|_, s| {
-            let mut id: Option<u32> = None;
-            let mut name: Option<String> = None;
-            let mut sources: Vec<Src> = Vec::new();
-            let mut has_set_id = false;
-
-            s.read_object(|key, s| match key {
-                b"id" => {
-                    id = Some(s.read_u32()?);
-                    Ok(())
-                }
-                b"name" => {
-                    name = Some(s.read_string()?);
-                    Ok(())
-                }
-                b"sources" => {
-                    let sl = s.capture_value()?;
-                    sources = serde_json::from_slice(sl).map_err(|e| e.to_string())?;
-                    Ok(())
-                }
-                b"itemSetId" => {
-                    s.skip_ws();
-                    if s.peek() == Some(b'n') {
-                        s.skip_value()?;
-                        has_set_id = false;
-                    } else {
-                        let _ = s.read_u32()?;
-                        has_set_id = true;
-                    }
-                    Ok(())
-                }
-                _ => s.skip_value(),
-            })?;
-
-            let id = id.ok_or("missing field `id`")?;
-            let name = name.ok_or("missing field `name`")?;
-            let mut info = ItemInfo {
-                name,
-                kind: if has_set_id {
-                    SourceKind::Tier
-                } else {
-                    SourceKind::Other
-                },
-                instance: None,
-                boss: None,
-            };
-            for src in &sources {
-                if src.instance == -1 {
-                    // Season M+ pool: the encounter id is the dungeon's instance id.
-                    let dungeon = enc_name.get(&(-1, src.encounter)).cloned();
-                    let boss = sources
-                        .iter()
-                        .find(|x| x.instance == src.encounter)
-                        .and_then(|x| enc_name.get(&(x.instance, x.encounter)).cloned());
-                    info.kind = SourceKind::Dungeon;
-                    info.instance = dungeon;
-                    info.boss = boss;
-                    break;
-                }
-                let Some((iname, is_raid, is_delve)) = inst_kind.get(&src.instance) else {
-                    continue;
-                };
-                if *is_raid {
-                    info.kind = SourceKind::Raid;
-                    info.instance = Some(iname.clone());
-                    info.boss = enc_name.get(&(src.instance, src.encounter)).cloned();
-                    break;
-                }
-                if *is_delve {
-                    info.kind = SourceKind::Delves;
-                    info.instance = Some("Delves".to_string());
-                    break;
-                }
-            }
-            if let Some(prev) = prev_id
-                && id <= prev
-            {
-                strictly_sorted = false;
-            }
-            prev_id = Some(id);
-            entries.push((id, info));
-            Ok(())
-        })?;
-        sc.expect_eof()?;
-
-        if !strictly_sorted {
-            entries.sort_by_key(|(id, _)| *id);
-            let mut deduped: Vec<(u32, ItemInfo)> = Vec::with_capacity(entries.len());
-            for entry in entries {
-                if let Some(last) = deduped.last_mut()
-                    && last.0 == entry.0
-                {
-                    *last = entry;
-                } else {
-                    deduped.push(entry);
-                }
-            }
-            entries = deduped;
-        }
-
-        Ok(ItemDb {
+    pub(crate) fn from_sorted_base(entries: Vec<(u32, ItemInfo)>) -> ItemDb {
+        ItemDb {
             by_id: HashMap::new(),
             base: Some(Arc::new(entries)),
-        })
+        }
+    }
+
+    /// Reads `rb_instances.json` and `rb_equippable-items.json` via the unified single-pass
+    /// `RaidbotsCatalog` parser. Only active-season sources are labelled; World Bosses and prior
+    /// seasons keep their item name without seasonal source tags.
+    pub fn from_raidbots(dir: &Path) -> Result<ItemDb, String> {
+        crate::raidbots_catalog::RaidbotsCatalog::from_dir(dir).map(|c| c.item_db().clone())
     }
 }
 

@@ -166,29 +166,7 @@ pub fn infer_tag(fight_style: &str, targets: u32) -> Tag {
 /// Extracts a lowercase WoW class folder slug (e.g. `"rogue"`, `"deathknight"`) from a
 /// SimC specialization string like `"Subtlety Rogue"` or `"Unholy Death Knight"`.
 pub fn infer_class_slug(spec: &str) -> Option<&'static str> {
-    let s = spec.trim().to_ascii_lowercase();
-    for (suffix, slug) in [
-        ("death knight", "deathknight"),
-        ("deathknight", "deathknight"),
-        ("demon hunter", "demonhunter"),
-        ("demonhunter", "demonhunter"),
-        ("hunter", "hunter"),
-        ("rogue", "rogue"),
-        ("shaman", "shaman"),
-        ("druid", "druid"),
-        ("warlock", "warlock"),
-        ("mage", "mage"),
-        ("priest", "priest"),
-        ("monk", "monk"),
-        ("paladin", "paladin"),
-        ("warrior", "warrior"),
-        ("evoker", "evoker"),
-    ] {
-        if s.ends_with(suffix) {
-            return Some(slug);
-        }
-    }
-    None
+    crate::wow::class_from_spec_text(spec).map(|c| c.token)
 }
 
 #[derive(Deserialize, Default)]

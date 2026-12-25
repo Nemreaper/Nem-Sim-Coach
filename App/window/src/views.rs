@@ -7,6 +7,7 @@ use eframe::egui::{self, Align2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use engine::items::SourceKind;
 use engine::rank::{self, Focus, Origin, Report, Row, RunKind};
 use engine::simc_json::Tag;
+use engine::wow::{slot_group, slot_label};
 
 const ROW_H: f32 = 50.0;
 const HEAD_H: f32 = 48.0;
@@ -14,24 +15,6 @@ const COLS_H: f32 = 32.0;
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
-}
-
-fn slot_label(s: &str) -> String {
-    match s {
-        "finger" => "Ring".into(),
-        "finger1" => "Ring 1".into(),
-        "finger2" => "Ring 2".into(),
-        "trinket1" => "Trinket 1".into(),
-        "trinket2" => "Trinket 2".into(),
-        "main_hand" => "Main hand".into(),
-        "off_hand" => "Off hand".into(),
-        s => {
-            let mut c = s.chars();
-            c.next()
-                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
-                .unwrap_or_default()
-        }
-    }
 }
 
 fn focus_caption(rep: &Report, focus: Focus) -> String {
@@ -1143,10 +1126,6 @@ fn source_match(r: &Row, f: &str) -> bool {
         ),
         _ => true,
     }
-}
-
-fn slot_group(s: &str) -> &str {
-    s.trim_end_matches(['1', '2'])
 }
 
 pub fn upgrades(app: &mut App, ui: &mut Ui, body: Rect) {

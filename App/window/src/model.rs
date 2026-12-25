@@ -1,6 +1,7 @@
 //! Background loader: finds characters and runs, builds reports, and re-reads a run when its
 //! files change. The window never touches the disk itself.
 use engine::items::ItemDb;
+use engine::raidbots_catalog::RaidbotsCatalog;
 use engine::rank::{self, Context, Focus, Inputs, Report, RunKind};
 use engine::runs::{self, Run};
 use engine::simc_json::{Stage, Tag, read_stage};
@@ -83,13 +84,73 @@ pub enum Msg {
     Status(String),
 }
 
+type RbDirStamp = (Option<FileStamp>, FileStamp);
+
+#[derive(Default)]
+struct SharedCatalogState {
+    loading: bool,
+    stamp: Option<RbDirStamp>,
+    catalog: Option<Arc<RaidbotsCatalog>>,
+}
+
+/// RAII guard ensuring `SharedCatalogState::loading` is always cleared and waiters notified,
+/// even if catalog parsing unwinds via panic.
+struct LoadingGuard<'a> {
+    shared: &'a (Mutex<SharedCatalogState>, Condvar),
+    active: bool,
+}
+
+impl<'a> LoadingGuard<'a> {
+    fn new(shared: &'a (Mutex<SharedCatalogState>, Condvar)) -> Self {
+        Self {
+            shared,
+            active: true,
+        }
+    }
+
+    fn finish_with(
+        mut self,
+        stamp: Option<RbDirStamp>,
+        catalog: Option<Arc<RaidbotsCatalog>>,
+    ) {
+        let (lock, cvar) = self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.loading = false;
+        if let Some(st) = stamp {
+            g.stamp = Some(st);
+        }
+        if let Some(cat) = catalog {
+            g.catalog = Some(cat);
+        }
+        cvar.notify_all();
+        self.active = false;
+    }
+}
+
+impl Drop for LoadingGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let (lock, cvar) = self.shared;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.loading = false;
+            cvar.notify_all();
+        }
+    }
+}
+
+fn rb_dir_stamp(rb_dir: &Path) -> Option<RbDirStamp> {
+    let equip = optional_file_stamp(&rb_dir.join("rb_equippable-items.json"))?;
+    let inst = optional_file_stamp(&rb_dir.join("rb_instances.json"));
+    Some((inst, equip))
+}
+
 /// Immediate reload wake handle so completed sims, Raidbots imports, and newly downloaded
-/// Raidbots item data refresh without polling lag, plus read access to the loader's shared
-/// Raidbots `ItemDb` so importers avoid re-parsing the 53 MB JSON.
+/// Raidbots item data refresh without polling lag, plus synchronized ownership of the single
+/// parsed `Arc<RaidbotsCatalog>` shared across the model loader, local sim runner, and importers.
 #[derive(Clone)]
 pub struct ReloadHandle {
     state: Arc<(Mutex<(bool, bool)>, Condvar)>,
-    shared_raidbots: Arc<Mutex<Option<Arc<ItemDb>>>>,
+    shared_catalog: Arc<(Mutex<SharedCatalogState>, Condvar)>,
 }
 
 impl ReloadHandle {
@@ -104,12 +165,90 @@ impl ReloadHandle {
         }
     }
 
-    /// Returns a cheap `Arc` clone of the background loader's Raidbots `ItemDb`, if loaded.
-    pub fn raidbots_db(&self) -> Option<Arc<ItemDb>> {
-        self.shared_raidbots
-            .lock()
+    /// Returns a cheap `Arc` clone of the shared `RaidbotsCatalog`, if already loaded.
+    pub fn raidbots_catalog(&self) -> Option<Arc<RaidbotsCatalog>> {
+        let (lock, _) = &*self.shared_catalog;
+        lock.lock()
             .ok()
-            .and_then(|g| g.as_ref().map(Arc::clone))
+            .and_then(|g| g.catalog.as_ref().map(Arc::clone))
+    }
+
+    /// Load-or-wait helper intended for background worker threads (e.g. `sim_runner`).
+    ///
+    /// - Returns `Ok(None)` immediately when Raidbots files are absent from disk.
+    /// - If the model loader (or another worker) is currently parsing the 53 MB catalog, waits on
+    ///   the condvar (checking `is_cancelled` every 50 ms) instead of double-parsing or skipping
+    ///   Top Gear unique-equipped / embellishment limits.
+    /// - Detects on-disk `(mtime, len)` changes on both Raidbots JSONs and reloads once when stale.
+    pub fn wait_or_load_catalog<F>(
+        &self,
+        root: &Path,
+        is_cancelled: F,
+    ) -> Result<Option<Arc<RaidbotsCatalog>>, String>
+    where
+        F: Fn() -> bool,
+    {
+        let rb_dir = root.join("shared").join("raidbots");
+        let Some(disk_stamp) = rb_dir_stamp(&rb_dir) else {
+            return Ok(None);
+        };
+        let (lock, cvar) = &*self.shared_catalog;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if is_cancelled() {
+                return Err("cancelled".into());
+            }
+            if guard.loading {
+                let res = cvar.wait_timeout(guard, Duration::from_millis(50));
+                guard = match res {
+                    Ok((g, _)) => g,
+                    Err(poisoned) => poisoned.into_inner().0,
+                };
+                continue;
+            }
+            if guard.stamp == Some(disk_stamp)
+                && let Some(ref cat) = guard.catalog
+            {
+                return Ok(Some(Arc::clone(cat)));
+            }
+            // Claim loading slot so concurrent callers wait instead of double-parsing.
+            guard.loading = true;
+            drop(guard);
+            let load_guard = LoadingGuard::new(self.shared_catalog.as_ref());
+
+            match RaidbotsCatalog::from_dir_resilient(&rb_dir).map(Arc::new) {
+                Ok(cat) => {
+                    load_guard.finish_with(Some(disk_stamp), Some(Arc::clone(&cat)));
+                    return Ok(Some(cat));
+                }
+                Err(e) => {
+                    load_guard.finish_with(None, None);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        Self {
+            state: Arc::new((Mutex::new((false, false)), Condvar::new())),
+            shared_catalog: Arc::new((Mutex::new(SharedCatalogState::default()), Condvar::new())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_loading_for_test(&self, loading: bool, stamp: Option<RbDirStamp>, catalog: Option<Arc<RaidbotsCatalog>>) {
+        let (lock, cvar) = &*self.shared_catalog;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.loading = loading;
+        if stamp.is_some() {
+            g.stamp = stamp;
+        }
+        if catalog.is_some() {
+            g.catalog = catalog;
+        }
+        cvar.notify_all();
     }
 }
 
@@ -117,12 +256,12 @@ impl ReloadHandle {
 pub fn start(root: PathBuf, ctx: eframe::egui::Context) -> (Receiver<Msg>, ReloadHandle) {
     let (tx, rx) = channel();
     let state = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    let shared_raidbots = Arc::new(Mutex::new(None));
+    let shared_catalog = Arc::new((Mutex::new(SharedCatalogState::default()), Condvar::new()));
     let handle = ReloadHandle {
         state: state.clone(),
-        shared_raidbots: shared_raidbots.clone(),
+        shared_catalog: shared_catalog.clone(),
     };
-    std::thread::spawn(move || run_loop(root, tx, ctx, state, shared_raidbots));
+    std::thread::spawn(move || run_loop(root, tx, ctx, state, shared_catalog));
     (rx, handle)
 }
 
@@ -169,6 +308,8 @@ struct ReportStamp {
     candidates: Option<FileStamp>,
 }
 
+type StagesCacheEntry = (Vec<(Tag, FileStamp)>, BTreeMap<Tag, Stage>, Vec<String>);
+
 #[derive(Default)]
 struct LoaderState {
     // <class>/<char> -> (candidates.json stamp, merged ItemDb)
@@ -178,10 +319,11 @@ struct LoaderState {
     // Input directories whose last `.simc` load had an I/O read error (retried next poll).
     failed_inputs_dirs: HashSet<PathBuf>,
     raidbots: Option<Arc<ItemDb>>,
+    raidbots_full: bool,
     // (<class>/<char>, run_id) -> (full stamp, shared Arc<RunData>)
     cache: HashMap<(String, String), (ReportStamp, Arc<RunData>)>,
     // (<class>/<char>, run_id) -> (stages-only stamp, parsed stages, stage errors)
-    stages_cache: HashMap<(String, String), (Vec<(Tag, FileStamp)>, BTreeMap<Tag, Stage>, Vec<String>)>,
+    stages_cache: HashMap<(String, String), StagesCacheEntry>,
     inputs_cache: HashMap<PathBuf, (Vec<(String, FileStamp)>, Inputs)>,
     last_keys: BTreeMap<(String, String), ReportStamp>,
     has_emitted: bool,
@@ -192,9 +334,10 @@ struct LoaderState {
 }
 
 impl LoaderState {
-    fn apply_raidbots_db(&mut self, rb: Arc<ItemDb>) {
+    fn apply_raidbots_db(&mut self, rb: Arc<ItemDb>, full_ready: bool) {
         self.db_by_char.clear();
         self.raidbots = Some(rb);
+        self.raidbots_full = full_ready;
         self.cache.clear();
     }
 
@@ -431,7 +574,7 @@ impl LoaderState {
         self.has_emitted = true;
         Some(Snapshot {
             chars: out,
-            raidbots: self.raidbots.is_some(),
+            raidbots: self.raidbots_full,
         })
     }
 }
@@ -441,31 +584,78 @@ fn load_raidbots_into(
     root: &Path,
     tx: &Sender<Msg>,
     ctx: &eframe::egui::Context,
-    shared_raidbots: &Arc<Mutex<Option<Arc<ItemDb>>>>,
-) -> bool {
+    shared_catalog: &Arc<(Mutex<SharedCatalogState>, Condvar)>,
+) -> Option<RbDirStamp> {
+    load_raidbots_into_with(
+        loader,
+        root,
+        tx,
+        ctx,
+        shared_catalog,
+        RaidbotsCatalog::from_dir_resilient,
+    )
+}
+
+fn load_raidbots_into_with<F>(
+    loader: &mut LoaderState,
+    root: &Path,
+    tx: &Sender<Msg>,
+    ctx: &eframe::egui::Context,
+    shared_catalog: &Arc<(Mutex<SharedCatalogState>, Condvar)>,
+    parse_catalog: F,
+) -> Option<RbDirStamp>
+where
+    F: FnOnce(&Path) -> Result<RaidbotsCatalog, String>,
+{
     let dir = root.join("shared").join("raidbots");
-    if !(dir.join("rb_equippable-items.json").is_file() && dir.join("rb_instances.json").is_file())
+    let disk_stamp = rb_dir_stamp(&dir)?;
+    let (lock, cvar) = &**shared_catalog;
+
+    // If another worker (e.g. sim thread) already parsed this exact file stamp, reuse its Arc!
     {
-        return false;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while g.loading {
+            g = match cvar.wait(g) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        if g.stamp == Some(disk_stamp)
+            && let Some(ref cat) = g.catalog
+        {
+            loader.apply_raidbots_db(Arc::new(cat.item_db().clone()), cat.has_instances());
+            return Some(disk_stamp);
+        }
+        g.loading = true;
     }
+    let load_guard = LoadingGuard::new(shared_catalog.as_ref());
+
     let _ = tx.send(Msg::Status("Reading Raidbots item data…".into()));
     ctx.request_repaint();
-    match ItemDb::from_raidbots(&dir) {
-        Ok(rb) => {
-            let rb_arc = Arc::new(rb);
-            if let Ok(mut g) = shared_raidbots.lock() {
-                *g = Some(Arc::clone(&rb_arc));
+    let res = parse_catalog(&dir).map(Arc::new);
+
+    match res {
+        Ok(cat_arc) => {
+            let full_ready = cat_arc.has_instances();
+            let inst_err = cat_arc.instances_error().map(str::to_owned);
+            load_guard.finish_with(Some(disk_stamp), Some(Arc::clone(&cat_arc)));
+            loader.apply_raidbots_db(Arc::new(cat_arc.item_db().clone()), full_ready);
+            if let Some(err) = inst_err {
+                let _ = tx.send(Msg::Status(format!(
+                    "Raidbots instance data unavailable ({err}); Top Gear item rules active"
+                )));
+            } else {
+                let _ = tx.send(Msg::Status(String::new()));
             }
-            loader.apply_raidbots_db(rb_arc);
-            let _ = tx.send(Msg::Status(String::new()));
-            true
+            Some(disk_stamp)
         }
         Err(e) => {
+            load_guard.finish_with(None, None);
             let _ = tx.send(Msg::Status(format!(
                 "Raidbots data not read ({e}); item names come from candidates.json"
             )));
             ctx.request_repaint();
-            false
+            None
         }
     }
 }
@@ -475,21 +665,32 @@ fn run_loop(
     tx: Sender<Msg>,
     ctx: eframe::egui::Context,
     wake: Arc<(Mutex<(bool, bool)>, Condvar)>,
-    shared_raidbots: Arc<Mutex<Option<Arc<ItemDb>>>>,
+    shared_catalog: Arc<(Mutex<SharedCatalogState>, Condvar)>,
 ) {
     // Sweep orphaned `.run-stage-<dead-pid>-*` directories from previous crashes off the UI thread.
-    let _ = crate::sim_runner::sweep_stale_staging_dirs(&root);
+    let _ = crate::atomic_fs::sweep_stale_staging_dirs(&root);
 
     let mut loader = LoaderState::default();
-    let mut raidbots_tried = false;
+    let mut loaded_rb_stamp: Option<RbDirStamp> = None;
+    let mut failed_rb_stamp: Option<RbDirStamp> = None;
     let mut force_emit = false;
+    let rb_dir = root.join("shared").join("raidbots");
+
     loop {
-        // After the initial fast startup snapshot, load refreshed Raidbots data BEFORE polling so
-        // reports are rebuilt once instead of twice (and `stages_cache`/`inputs_cache` stay warm).
-        if !raidbots_tried && loader.has_emitted {
-            raidbots_tried = true;
-            if load_raidbots_into(&mut loader, &root, &tx, &ctx, &shared_raidbots) {
+        // After the initial fast startup snapshot, detect new or modified Raidbots JSON files
+        // by `(mtime, len)` BEFORE polling so reports rebuild once with warm caches.
+        let disk_rb_stamp = rb_dir_stamp(&rb_dir);
+        let should_load_rb = loader.has_emitted
+            && disk_rb_stamp.is_some()
+            && disk_rb_stamp != loaded_rb_stamp
+            && disk_rb_stamp != failed_rb_stamp;
+        if should_load_rb {
+            if let Some(st) = load_raidbots_into(&mut loader, &root, &tx, &ctx, &shared_catalog) {
+                loaded_rb_stamp = Some(st);
+                failed_rb_stamp = None;
                 force_emit = true;
+            } else {
+                failed_rb_stamp = disk_rb_stamp;
             }
         }
         if let Some(snap) = loader.poll_once(&root, force_emit) {
@@ -497,11 +698,18 @@ fn run_loop(
             ctx.request_repaint();
         }
         force_emit = false;
-        if !raidbots_tried {
-            raidbots_tried = true;
-            if load_raidbots_into(&mut loader, &root, &tx, &ctx, &shared_raidbots) {
+        let disk_rb_stamp_post = rb_dir_stamp(&rb_dir);
+        if disk_rb_stamp_post.is_some()
+            && disk_rb_stamp_post != loaded_rb_stamp
+            && disk_rb_stamp_post != failed_rb_stamp
+        {
+            if let Some(st) = load_raidbots_into(&mut loader, &root, &tx, &ctx, &shared_catalog) {
+                loaded_rb_stamp = Some(st);
+                failed_rb_stamp = None;
                 force_emit = true;
                 continue;
+            } else {
+                failed_rb_stamp = disk_rb_stamp_post;
             }
         }
         let (lock, cvar) = &*wake;
@@ -523,7 +731,8 @@ fn run_loop(
                 force_emit = true;
             }
             if reload_rb {
-                raidbots_tried = false;
+                loaded_rb_stamp = None;
+                failed_rb_stamp = None;
             }
         }
     }
@@ -965,7 +1174,7 @@ mod tests {
                 boss: None,
             },
         );
-        loader.apply_raidbots_db(Arc::new(rb));
+        loader.apply_raidbots_db(Arc::new(rb), true);
 
         let snap2 = loader.poll_once(&root, true).expect("pass 2 with raidbots");
         assert!(snap2.raidbots);
@@ -1108,7 +1317,7 @@ mod tests {
         assert_eq!(loader.report_build_count, 3);
 
         // Raidbots refresh rebuilds reports once each while keeping stages_cache warm (0 re-parses).
-        loader.apply_raidbots_db(Arc::new(ItemDb::default()));
+        loader.apply_raidbots_db(Arc::new(ItemDb::default()), true);
         let snap3 = loader.poll_once(&root, true).expect("snap3");
         assert!(snap3.raidbots);
         assert_eq!(
@@ -1116,6 +1325,122 @@ mod tests {
             "Raidbots refresh must NOT re-parse cached stages"
         );
         assert_eq!(loader.report_build_count, 5);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f3c_production_loader_claims_loading_slot_deduplicates_concurrent_waiter_and_recovers_from_panic()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = std::env::temp_dir().join(format!(
+            "nem_sim_coach_f3c_loader_slot_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let rb_dir = root.join("shared").join("raidbots");
+        std::fs::create_dir_all(&rb_dir).unwrap();
+        std::fs::write(rb_dir.join("rb_instances.json"), b"[]").unwrap();
+        std::fs::write(
+            rb_dir.join("rb_equippable-items.json"),
+            br#"[{"id":158366,"name":"Loader Test Ring","itemClass":4,"itemSubClass":0,"inventoryType":11}]"#,
+        )
+        .unwrap();
+
+        let reload = ReloadHandle::new_for_test();
+        let shared = reload.shared_catalog.clone();
+        let (entered_tx, entered_rx) = channel::<()>();
+        let (release_tx, release_rx) = channel::<()>();
+        let parse_calls = Arc::new(AtomicUsize::new(0));
+        let parse_calls_loader = parse_calls.clone();
+        let root_loader = root.clone();
+        let shared_loader = shared.clone();
+
+        let loader_thread = std::thread::spawn(move || {
+            let mut loader = LoaderState::default();
+            let (tx, _rx) = channel::<Msg>();
+            let ctx = eframe::egui::Context::default();
+            load_raidbots_into_with(&mut loader, &root_loader, &tx, &ctx, &shared_loader, |dir| {
+                parse_calls_loader.fetch_add(1, Ordering::SeqCst);
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                RaidbotsCatalog::from_dir_resilient(dir)
+            })
+        });
+
+        // Wait until production loader is actively inside the parse critical section.
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("loader must enter parse callback");
+        assert!(
+            shared.0.lock().unwrap().loading,
+            "production loader must claim shared_catalog.loading = true before parsing"
+        );
+
+        // Concurrent caller on ReloadHandle must wait on `loading == true` instead of double-parsing.
+        let (waiter_done_tx, waiter_done_rx) = channel::<Arc<RaidbotsCatalog>>();
+        let reload_waiter = reload.clone();
+        let root_waiter = root.clone();
+        let waiter_thread = std::thread::spawn(move || {
+            let cat = reload_waiter
+                .wait_or_load_catalog(&root_waiter, || false)
+                .unwrap()
+                .expect("catalog expected");
+            let _ = waiter_done_tx.send(cat);
+        });
+
+        assert!(
+            waiter_done_rx
+                .recv_timeout(Duration::from_millis(120))
+                .is_err(),
+            "concurrent wait_or_load_catalog must block while production loader holds loading=true"
+        );
+
+        let _ = release_tx.send(());
+        let stamp = loader_thread.join().unwrap();
+        assert!(stamp.is_some());
+        let waiter_cat = waiter_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter must wake once loader completes");
+        let _ = waiter_thread.join();
+
+        assert!(!shared.0.lock().unwrap().loading);
+        assert_eq!(
+            parse_calls.load(Ordering::SeqCst),
+            1,
+            "catalog must be parsed exactly once across loader + concurrent waiter"
+        );
+        let cached_cat = reload.raidbots_catalog().expect("shared catalog populated");
+        assert!(Arc::ptr_eq(&cached_cat, &waiter_cat));
+
+        // Panic during parse must clear `loading` via LoadingGuard Drop so subsequent calls never wedge.
+        let reload_panic = ReloadHandle::new_for_test();
+        let shared_panic = reload_panic.shared_catalog.clone();
+        let root_panic = root.clone();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut loader = LoaderState::default();
+            let (tx, _rx) = channel::<Msg>();
+            let ctx = eframe::egui::Context::default();
+            let _ = load_raidbots_into_with(
+                &mut loader,
+                &root_panic,
+                &tx,
+                &ctx,
+                &shared_panic,
+                |_| -> Result<RaidbotsCatalog, String> { panic!("simulated parser panic") },
+            );
+        }));
+        assert!(panic_res.is_err());
+        assert!(
+            !reload_panic.shared_catalog.0.lock().unwrap().loading,
+            "LoadingGuard Drop must clear loading=false after a panic"
+        );
+        let recovered = reload_panic
+            .wait_or_load_catalog(&root, || false)
+            .unwrap()
+            .expect("subsequent load must succeed without wedging");
+        assert!(recovered.item_meta(158366).is_some());
 
         let _ = std::fs::remove_dir_all(&root);
     }

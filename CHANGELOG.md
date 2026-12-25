@@ -2,6 +2,21 @@
 
 All notable changes to **Nem Sim Coach** are documented in this file.
 
+## [0.7.3] - 2026-12-24
+
+### Architecture & Engine
+- Extracted SimulationCraft profile parsing (`engine::simc_profile`) and profile/stage protocol generation (`engine::protocol`) out of the desktop runner into the core engine crate, decoupling `sim_runner` from `eframe::egui`.
+- Consolidated WoW class/spec metadata, canonical slot labels, FNV-1a hashing (`engine::wow`), and unified `.simc` item-line parsing (`engine::simc_input`) into a single source of truth shared across ranking, KeystoneLoot, JSON2 parsing, theme colors, and imports.
+- Unified Raidbots static data parsing into a single-pass `engine::raidbots_catalog::RaidbotsCatalog` artifact with load-or-wait synchronization, file-mtime reload detection, and resilient `rb_equippable-items.json` item-metadata loading so Top Gear still enforces uniqueness and max-1 category rules when `rb_instances.json` is missing or unreadable.
+
+### Reliability & Hardening
+- Extracted `atomic_fs` with transactional backup-and-restore `commit_batch` rollback across Raidbots static installs, local sim publishing, and report imports.
+- Unified hardened HTTPS transport, strict allowlist and redirect validation, dynamic package-version `User-Agent`, rapid (~100 ms) header and body cancellation against FIN-ignoring stalled peers, restored 2.0 s updater header-stall timeouts, and native shell-free URL opening (`ShellExecuteW`/`open`/`xdg-open`) in `net_http`.
+- Added panic-safe `LoadingGuard` RAII cleanup for shared Raidbots catalog loading.
+
+### Performance & Desktop State
+- Extracted headless `WorkspaceState`, generic `JobSlot` background worker polling across all five workers, and a unified throttled `ReadinessProbe` eliminating all remaining uncached UI-thread filesystem `stat()` calls while keeping pre-launch `simc` verification uncached.
+
 ## [0.7.2] - 2026-12-24
 
 ### Accuracy & Engine

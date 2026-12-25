@@ -1,19 +1,98 @@
-//! Reads `.simc` input text: item lines (`head=,id=...`) and profileset definitions.
+//! Reads `.simc` input text: unified item-line parsing (`head=,id=...`) and profileset definitions.
 use std::collections::BTreeMap;
 
 /// One item as SimC writes it.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ItemSpec {
     pub slot: String,
     pub id: u32,
     pub bonus_ids: Vec<u32>,
     pub ilevel: Option<u32>,
     pub enchant: Option<u32>,
+    pub enchant_token: Option<String>,
     pub gems: Vec<u32>,
+    pub gems_token: Option<String>,
     pub crafted_stats: Vec<u32>,
+    pub crafting_quality: Option<u32>,
+    pub drop_level: Option<u32>,
+    pub context: Option<u32>,
+    pub content_tuning: Option<u32>,
+    pub redirected_base_stats: Option<u32>,
     pub embellishment: Option<String>,
+    /// True iff the parsed line satisfied the strict allowlist rules (no forbidden characters,
+    /// no whitespace-smuggled attributes, and all numeric fields valid).
+    pub strict_valid: bool,
     /// The text after `slot=`.
     pub raw: String,
+}
+
+impl ItemSpec {
+    /// Regenerates the canonical SimC value after `<slot>=` strictly from typed allowlisted fields.
+    pub fn to_simc_value(&self) -> String {
+        let mut out = format!(",id={}", self.id);
+        if !self.bonus_ids.is_empty() {
+            out.push_str(",bonus_id=");
+            out.push_str(&join_u32(&self.bonus_ids));
+        }
+        if let Some(v) = self.enchant {
+            out.push_str(&format!(",enchant_id={v}"));
+        }
+        if let Some(ref v) = self.enchant_token {
+            out.push_str(&format!(",enchant={v}"));
+        }
+        if !self.gems.is_empty() {
+            out.push_str(",gem_id=");
+            out.push_str(&join_u32(&self.gems));
+        }
+        if let Some(ref v) = self.gems_token {
+            out.push_str(&format!(",gems={v}"));
+        }
+        if let Some(v) = self.ilevel {
+            out.push_str(&format!(",ilevel={v}"));
+        }
+        if !self.crafted_stats.is_empty() {
+            out.push_str(",crafted_stats=");
+            out.push_str(&join_u32(&self.crafted_stats));
+        }
+        if let Some(v) = self.crafting_quality {
+            out.push_str(&format!(",crafting_quality={v}"));
+        }
+        if let Some(v) = self.drop_level {
+            out.push_str(&format!(",drop_level={v}"));
+        }
+        if let Some(v) = self.context {
+            out.push_str(&format!(",context={v}"));
+        }
+        if let Some(v) = self.content_tuning {
+            out.push_str(&format!(",content_tuning={v}"));
+        }
+        if let Some(v) = self.redirected_base_stats {
+            out.push_str(&format!(",redirected_base_stats={v}"));
+        }
+        if let Some(ref v) = self.embellishment {
+            out.push_str(&format!(",embellishment={v}"));
+        }
+        out
+    }
+
+    /// Regenerates `<slot>=<canonical value>` strictly from typed allowlisted fields.
+    pub fn to_simc_line(&self) -> String {
+        format!("{}={}", self.slot, self.to_simc_value())
+    }
+
+    /// Returns `true` when this item carries an active embellishment (ignoring explicit `none`).
+    pub fn has_active_embellishment(&self) -> bool {
+        self.embellishment
+            .as_deref()
+            .is_some_and(|e| !e.eq_ignore_ascii_case("none"))
+    }
+}
+
+pub(crate) fn join_u32(vals: &[u32]) -> String {
+    vals.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Canonical slot name: SimC accepts both singular and plural forms.
@@ -53,45 +132,257 @@ pub fn is_slot(s: &str) -> bool {
     SLOTS.contains(&norm_slot(s).as_str())
 }
 
-fn nums(v: &str) -> Vec<u32> {
+pub fn is_profile_slot(slot: &str) -> bool {
+    is_slot(slot) || matches!(slot, "shirt" | "tabard")
+}
+
+pub(crate) fn has_forbidden_simc_chars(s: &str) -> bool {
+    s.contains("$(")
+        || s.contains("${")
+        || s.contains('\0')
+        || s.contains('"')
+        || s.contains('\\')
+        || s.chars().any(|c| c.is_control())
+}
+
+fn nums_lenient(v: &str) -> Vec<u32> {
     v.split(['/', ':'])
         .filter_map(|x| x.trim().parse().ok())
         .collect()
 }
 
-/// Parses `head=,id=1,bonus_id=2/3,...`. Returns None for non-item lines.
-pub fn parse_item_line(line: &str) -> Option<ItemSpec> {
-    let (slot, rest) = line.split_once('=')?;
-    let slot = slot.trim();
-    if !is_slot(slot) {
+fn parse_u32_slash_list_strict(raw: &str) -> Option<Vec<u32>> {
+    if raw.is_empty() {
         return None;
     }
+    let mut out = Vec::new();
+    for seg in raw.split(['/', ':']) {
+        if seg.is_empty() {
+            return None;
+        }
+        out.push(seg.parse::<u32>().ok()?);
+    }
+    Some(out)
+}
+
+fn is_valid_embellishment(v: &str) -> bool {
+    (1..=64).contains(&v.len())
+        && v.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        && !v.contains("..")
+}
+
+fn is_valid_enchant_token(v: &str) -> bool {
+    (1..=64).contains(&v.len())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+}
+
+fn is_valid_gems_token(v: &str) -> bool {
+    (1..=128).contains(&v.len())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'/' | b':'))
+        && !v.contains("..")
+}
+
+/// Single unified item-line parser backing both lenient `.simc` reading (`parse_item_line`)
+/// and strict allowlist validation (`parse_strict_item_line` / `ValidatedItem`).
+fn parse_item_line_inner(line: &str, strict: bool, allow_cosmetic_slots: bool) -> Option<ItemSpec> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut strict_valid = !has_forbidden_simc_chars(trimmed);
+    if strict && !strict_valid {
+        return None;
+    }
+    let (raw_slot, rest) = trimmed.split_once('=')?;
+    let raw_slot = raw_slot.trim();
+    if raw_slot.chars().any(char::is_whitespace) {
+        strict_valid = false;
+        if strict {
+            return None;
+        }
+    }
+    let slot = norm_slot(&raw_slot.to_ascii_lowercase());
+    let slot_ok = if allow_cosmetic_slots {
+        is_profile_slot(&slot)
+    } else {
+        is_slot(&slot)
+    };
+    if !slot_ok || rest.trim().is_empty() {
+        return None;
+    }
+
     let mut it = ItemSpec {
-        slot: norm_slot(slot),
+        slot,
         raw: rest.trim().to_string(),
         ..Default::default()
     };
-    for part in rest.split(',') {
+
+    for (idx, raw_part) in rest.split(',').enumerate() {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
         let Some((k, v)) = part.split_once('=') else {
+            // Position 0 may be an optional item name token before the first comma (e.g.
+            // `neck=Item Name,id=251142,...`). Reject any later segment containing whitespace.
+            if idx != 0 && part.chars().any(char::is_whitespace) {
+                strict_valid = false;
+                if strict {
+                    return None;
+                }
+            }
             continue;
         };
-        match k.trim() {
-            "id" => it.id = v.trim().parse().ok()?,
-            "bonus_id" => it.bonus_ids = nums(v),
-            "ilevel" => it.ilevel = v.trim().parse().ok(),
-            "enchant_id" => it.enchant = v.trim().parse().ok(),
-            "gem_id" => it.gems = nums(v),
-            "crafted_stats" => it.crafted_stats = nums(v),
-            "embellishment" => {
-                let tok = v.trim();
-                if !tok.is_empty() {
-                    it.embellishment = Some(tok.to_string());
+        if k.chars().any(char::is_whitespace) || v.chars().any(char::is_whitespace) {
+            strict_valid = false;
+            if strict {
+                return None;
+            }
+        }
+        let k_trim = k.trim();
+        let v_trim = v.trim();
+        if v_trim.is_empty() {
+            continue;
+        }
+        match k_trim.to_ascii_lowercase().as_str() {
+            "id" => {
+                if let Ok(n) = v_trim.parse::<u32>() {
+                    it.id = n;
+                } else {
+                    return None;
                 }
+            }
+            "bonus_id" => match parse_u32_slash_list_strict(v_trim) {
+                Some(list) => it.bonus_ids = list,
+                None => {
+                    strict_valid = false;
+                    if strict {
+                        return None;
+                    }
+                    it.bonus_ids = nums_lenient(v_trim);
+                }
+            },
+            "enchant_id" => match v_trim.parse::<u32>() {
+                Ok(n) => it.enchant = Some(n),
+                Err(_) => {
+                    strict_valid = false;
+                    if strict {
+                        return None;
+                    }
+                }
+            },
+            "gem_id" => match parse_u32_slash_list_strict(v_trim) {
+                Some(list) => it.gems = list,
+                None => {
+                    strict_valid = false;
+                    if strict {
+                        return None;
+                    }
+                    it.gems = nums_lenient(v_trim);
+                }
+            },
+            "ilevel" => match v_trim.parse::<u32>() {
+                Ok(n) => it.ilevel = Some(n),
+                Err(_) => {
+                    strict_valid = false;
+                    if strict {
+                        return None;
+                    }
+                }
+            },
+            "crafted_stats" => match parse_u32_slash_list_strict(v_trim) {
+                Some(list) => it.crafted_stats = list,
+                None => {
+                    strict_valid = false;
+                    if strict {
+                        return None;
+                    }
+                    it.crafted_stats = nums_lenient(v_trim);
+                }
+            },
+            "crafting_quality" => match v_trim.parse::<u32>() {
+                Ok(n) => it.crafting_quality = Some(n),
+                Err(_) => {
+                    strict_valid = false;
+                    if strict {
+                        return None;
+                    }
+                }
+            },
+            "drop_level" => match v_trim.parse::<u32>() {
+                Ok(n) => it.drop_level = Some(n),
+                Err(_) => {
+                    strict_valid = false;
+                    if strict {
+                        return None;
+                    }
+                }
+            },
+            "context" => match v_trim.parse::<u32>() {
+                Ok(n) => it.context = Some(n),
+                Err(_) => {
+                    strict_valid = false;
+                    if strict {
+                        return None;
+                    }
+                }
+            },
+            "content_tuning" => match v_trim.parse::<u32>() {
+                Ok(n) => it.content_tuning = Some(n),
+                Err(_) => {
+                    strict_valid = false;
+                    if strict {
+                        return None;
+                    }
+                }
+            },
+            "redirected_base_stats" => match v_trim.parse::<u32>() {
+                Ok(n) => it.redirected_base_stats = Some(n),
+                Err(_) => {
+                    strict_valid = false;
+                    if strict {
+                        return None;
+                    }
+                }
+            },
+            "embellishment" => {
+                if is_valid_embellishment(v_trim) {
+                    it.embellishment = Some(v_trim.to_string());
+                }
+            }
+            "enchant" => {
+                if is_valid_enchant_token(v_trim) {
+                    it.enchant_token = Some(v_trim.to_string());
+                }
+            }
+            "gems" if is_valid_gems_token(v_trim) => {
+                it.gems_token = Some(v_trim.to_string());
             }
             _ => {}
         }
     }
-    (it.id != 0).then_some(it)
+    if it.id == 0 {
+        return None;
+    }
+    it.strict_valid = strict_valid;
+    Some(it)
+}
+
+/// Parses `head=,id=1,bonus_id=2/3,...` for combat gear slots, populating all typed fields and
+/// setting `strict_valid` according to the strict allowlist rules. Returns `None` for non-item lines.
+pub fn parse_item_line(line: &str) -> Option<ItemSpec> {
+    parse_item_line_inner(line, false, false)
+}
+
+/// Strictly parses one `/simc` gear slot line (including `shirt` / `tabard`) into an allowlisted
+/// `ItemSpec` with canonical `raw` regenerated from typed fields.
+pub fn parse_strict_item_line(line: &str) -> Option<ItemSpec> {
+    let mut it = parse_item_line_inner(line, true, true)?;
+    it.raw = it.to_simc_value();
+    Some(it)
 }
 
 /// Everything a profileset changes against the baseline.
@@ -220,8 +511,29 @@ mod tests {
         assert_eq!(it.enchant, Some(7967));
         assert_eq!(it.gems, vec![240900]);
         assert_eq!(it.ilevel, Some(334));
+        assert!(it.strict_valid);
+        assert_eq!(
+            it.to_simc_line(),
+            "finger1=,id=158366,bonus_id=6652/12854/13668,enchant_id=7967,gem_id=240900,ilevel=334"
+        );
         assert!(parse_item_line("talents=ABC").is_none());
         assert_eq!(parse_item_line("shoulders=,id=5").unwrap().slot, "shoulder");
+
+        // Named item + whitespace around commas stays strictly valid and regenerates cleanly.
+        let named = parse_item_line(
+            "neck=Pendant of Malefic Fury, id=251142, ilevel=341, embellishment=arcanoweave_lining",
+        )
+        .unwrap();
+        assert!(named.strict_valid);
+        assert_eq!(
+            named.to_simc_line(),
+            "neck=,id=251142,ilevel=341,embellishment=arcanoweave_lining"
+        );
+
+        // Smuggled attribute inside position-0 token flips strict_valid=false.
+        let smuggled = parse_item_line("head=Bad html=evil.html,id=12345").unwrap();
+        assert!(!smuggled.strict_valid);
+        assert!(parse_strict_item_line("head=Bad html=evil.html,id=12345").is_none());
     }
 
     #[test]
