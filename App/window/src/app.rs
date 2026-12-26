@@ -1,7 +1,7 @@
 //! Desktop window shell: top bar, right rail, toast overlay, screenshot driver, and page dispatch.
 //! Headless workspace state, readiness probes, and job slots live in [`crate::app_state`].
-pub use crate::app_state::{Args, Tab, cols, focus_delta, focus_tag, row_tag, spec_color};
 use crate::app_state::WorkspaceState;
+pub use crate::app_state::{Args, Tab, cols, focus_delta, focus_tag, row_tag, spec_color};
 pub use crate::atomic_fs::ymd;
 use crate::draw::*;
 use crate::engine_mgr;
@@ -13,7 +13,8 @@ use engine::rank::{self, Focus, Report};
 use engine::simc_json::Tag;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const RAIL_W: f32 = 316.0;
 pub const TOP_H: f32 = 60.0;
@@ -22,7 +23,7 @@ pub const PAD: f32 = 20.0;
 struct Shot {
     path: PathBuf,
     requested: bool,
-    done: Arc<Mutex<bool>>,
+    done: Arc<AtomicBool>,
 }
 
 pub struct App {
@@ -52,7 +53,7 @@ impl App {
         let shot = args.shot.clone().map(|path| Shot {
             path,
             requested: false,
-            done: Arc::new(Mutex::new(false)),
+            done: Arc::new(AtomicBool::new(false)),
         });
         let state = WorkspaceState::start_desktop(&cc.egui_ctx, args);
         App {
@@ -186,8 +187,10 @@ impl eframe::App for App {
             .frame(Frame::new().fill(BG))
             .show(ui, |ui| {
                 let full = ui.max_rect();
-                let rail =
-                    Rect::from_min_max(pos2(full.right() - RAIL_W, full.top()), full.right_bottom());
+                let rail = Rect::from_min_max(
+                    pos2(full.right() - RAIL_W, full.top()),
+                    full.right_bottom(),
+                );
                 let main = Rect::from_min_max(full.min, pos2(rail.left(), full.bottom()));
                 at(ui, rail, |ui| self.rail(ui, rail));
                 let top = Rect::from_min_size(main.min, vec2(main.width(), TOP_H));
@@ -215,8 +218,9 @@ impl eframe::App for App {
                         pos2(main.left() + PAD, body_top),
                         pos2(main.right() - PAD, main.bottom() - PAD),
                     );
-                    let banner_h =
-                        at(ui, banner_bounds, |ui| sim_view::draw_setup_banner(self, ui));
+                    let banner_h = at(ui, banner_bounds, |ui| {
+                        sim_view::draw_setup_banner(self, ui)
+                    });
                     if banner_h > 0.0 {
                         body_top += banner_h + 10.0;
                     }
@@ -296,8 +300,11 @@ impl App {
                 tab_width(&p, t.label())
             };
             let tr = Rect::from_min_size(pos2(x, y0), vec2(w, 34.0));
-            let resp = tab(ui, tr, t.label(), self.tab == t, t.label())
-                .on_hover_text(format!("{} (Ctrl+{})", t.label(), idx + 1));
+            let resp = tab(ui, tr, t.label(), self.tab == t, t.label()).on_hover_text(format!(
+                "{} (Ctrl+{})",
+                t.label(),
+                idx + 1
+            ));
             if resp.clicked() {
                 self.tab = t;
             }
@@ -324,12 +331,14 @@ impl App {
         };
         let label_g = p.layout_no_wrap(status_label.to_owned(), monob(11.5), dot_col);
         let pill_w = label_g.size().x + 26.0;
-        let pill_r = Rect::from_min_size(
-            pos2(r.right() - PAD - pill_w, y0 + 4.0),
-            vec2(pill_w, 26.0),
-        );
+        let pill_r =
+            Rect::from_min_size(pos2(r.right() - PAD - pill_w, y0 + 4.0), vec2(pill_w, 26.0));
         let status_resp = ui
-            .interact(pill_r, ui.scope_id().with("engine-dot"), egui::Sense::click())
+            .interact(
+                pill_r,
+                ui.scope_id().with("engine-dot"),
+                egui::Sense::click(),
+            )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(if engine_ok {
                 "SimulationCraft & Raidbots item data ready — click to manage"
@@ -339,7 +348,11 @@ impl App {
         p.rect_filled(
             pill_r,
             4.0,
-            if status_resp.hovered() { SURFACE2 } else { WELL },
+            if status_resp.hovered() {
+                SURFACE2
+            } else {
+                WELL
+            },
         );
         p.rect_stroke(
             pill_r,
@@ -352,7 +365,10 @@ impl App {
         }
         p.circle_filled(pos2(pill_r.left() + 10.0, pill_r.center().y), 3.5, dot_col);
         p.galley(
-            pos2(pill_r.left() + 18.0, pill_r.center().y - label_g.size().y / 2.0),
+            pos2(
+                pill_r.left() + 18.0,
+                pill_r.center().y - label_g.size().y / 2.0,
+            ),
             label_g,
             dot_col,
         );
@@ -375,10 +391,13 @@ impl App {
             self.set_focus([Focus::MPlus, Focus::Raid, Focus::Both][i]);
         }
         let update_pill = self.updater.top_bar_pill_text();
-        let rank_by_w = p.layout_no_wrap("RANK BY".to_owned(), semi(12.0), INK2).size().x;
-        let up_pill_w = update_pill.as_ref().map(|t| {
-            p.layout_no_wrap(t.clone(), semi(12.5), ORANGE_HI).size().x + 28.0
-        });
+        let rank_by_w = p
+            .layout_no_wrap("RANK BY".to_owned(), semi(12.0), INK2)
+            .size()
+            .x;
+        let up_pill_w = update_pill
+            .as_ref()
+            .map(|t| p.layout_no_wrap(t.clone(), semi(12.5), ORANGE_HI).size().x + 28.0);
         let show_rank_by = !compact
             && match up_pill_w {
                 Some(uw) => x + 8.0 + uw + 8.0 + rank_by_w + 10.0 <= sr.left(),
@@ -398,10 +417,7 @@ impl App {
             right_anchor = lbl_r.left();
         }
         if let (Some(up_text), Some(uw)) = (update_pill, up_pill_w) {
-            let up_r = Rect::from_min_size(
-                pos2(right_anchor - 8.0 - uw, y0 + 4.0),
-                vec2(uw, 26.0),
-            );
+            let up_r = Rect::from_min_size(pos2(right_anchor - 8.0 - uw, y0 + 4.0), vec2(uw, 26.0));
             let up_resp = ui
                 .interact(
                     up_r,
@@ -421,12 +437,7 @@ impl App {
                 ORANGE
             };
             p.rect_filled(up_r, 5.0, fill);
-            p.rect_stroke(
-                up_r,
-                5.0,
-                Stroke::new(1.0, stroke_col),
-                StrokeKind::Inside,
-            );
+            p.rect_stroke(up_r, 5.0, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
             if up_resp.has_focus() {
                 focus_ring(&p, up_r, 5.0);
             }
@@ -470,9 +481,9 @@ impl App {
             [pos2(r.left(), top_div), pos2(r.right(), top_div)],
             Stroke::new(1.0, BORDER),
         );
-        if self.cur().is_none() {
+        let Some((name, spec)) = self.cur().map(|c| (c.name(), c.spec())) else {
             return;
-        }
+        };
 
         let scroll_bounds =
             Rect::from_min_max(pos2(r.left() + 1.0, top_div + 1.0), r.right_bottom());
@@ -488,10 +499,6 @@ impl App {
                     let pad = 20.0;
                     let w = (avail_w - 2.0 * pad).max(200.0);
 
-                    let (name, spec) = {
-                        let c = self.cur().unwrap();
-                        (c.name(), c.spec())
-                    };
                     let ilvl = self.gear().map(|g| g.report.ilevel).unwrap_or(0.0);
                     let names: Vec<String> = self.chars.iter().map(|c| c.name()).collect();
                     let p_meas = ui.painter().clone();
@@ -503,10 +510,7 @@ impl App {
                         let mut cx = 0.0f32;
                         let mut cy = 0.0f32;
                         for (i, n) in names.iter().enumerate() {
-                            let cw = (p_meas
-                                .layout_no_wrap(n.clone(), semi(12.0), INK2)
-                                .size()
-                                .x
+                            let cw = (p_meas.layout_no_wrap(n.clone(), semi(12.0), INK2).size().x
                                 + 16.0)
                                 .min(w);
                             if cx > 0.0 && cx + cw > w {
@@ -519,10 +523,7 @@ impl App {
                         chips_h = cy + 32.0;
                     }
 
-                    let baselines_n = self
-                        .gear()
-                        .map(|g| g.report.baselines.len())
-                        .unwrap_or(0);
+                    let baselines_n = self.gear().map(|g| g.report.baselines.len()).unwrap_or(0);
                     let tal_run = self.talents().cloned();
                     let (verdict, detail) =
                         talent_verdict(tal_run.as_ref().map(|t| &t.report), false);
@@ -774,7 +775,8 @@ impl App {
                         INK2,
                         100.0,
                     );
-                    let btn = Rect::from_min_size(pos2(ksl_in_left, y + 38.0), vec2(ksl_in_w, 44.0));
+                    let btn =
+                        Rect::from_min_size(pos2(ksl_in_left, y + 38.0), vec2(ksl_in_w, 44.0));
                     let enabled = ksl.is_ok();
                     let resp = ui
                         .interact(btn, ui.scope_id().with("copy-ksl"), egui::Sense::click())
@@ -864,12 +866,8 @@ impl App {
                     heading(&p, pos2(x, y), "ACTIVE RUN", ORANGE);
                     y += 26.0;
                     if let Some(g) = self.gear() {
-                        let line = format!(
-                            "{} · {} · {} sets",
-                            g.run.id,
-                            ymd(g.run.modified),
-                            g.sets()
-                        );
+                        let line =
+                            format!("{} · {} · {} sets", g.run.id, ymd(g.run.modified), g.sets());
                         text_at(&p, pos2(x, y), Align2::LEFT_TOP, &line, semi(14.0), INK, w);
                         y += 26.0;
                         for t in Tag::ALL {
@@ -970,11 +968,11 @@ impl App {
             let c2 = ctx.clone();
             ctx.request_screenshot(move |img| {
                 save_png(&path, &img);
-                *done.lock().unwrap() = true;
+                done.store(true, Ordering::Release);
                 c2.request_repaint();
             });
         }
-        if *s.done.lock().unwrap() {
+        if s.done.load(Ordering::Acquire) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         ctx.request_repaint();
@@ -989,8 +987,9 @@ pub fn talent_verdict(rep: Option<&Report>, on_talents_page: bool) -> (String, S
             "Sim your saved loadouts as profilesets to compare them here.".into(),
         );
     };
-    if let Some(b) = rank::best_talents(rep) {
-        let s = b.score.unwrap();
+    if let Some(b) = rank::best_talents(rep)
+        && let Some(s) = b.score
+    {
         let tradeoff = if rep.focus == Focus::Both {
             let mplus_tag = [Tag::Route, Tag::Slice, Tag::T5, Tag::T8, Tag::T3, Tag::T2]
                 .into_iter()
@@ -1072,14 +1071,266 @@ mod layout_tests {
     use super::*;
     use crate::model::CharData;
     use crate::updater::{ReleaseInfo, SemVer, UpdatePhase};
+    use engine::rank::{Delta, Origin, Row, RunKind};
+    use std::collections::BTreeMap;
+
+    impl App {
+        pub(crate) fn for_test() -> App {
+            App {
+                state: WorkspaceState::default(),
+                toast: None,
+                shot: None,
+                frames: 0,
+            }
+        }
+    }
 
     fn for_layout_test() -> App {
-        App {
-            state: WorkspaceState::default(),
-            toast: None,
-            shot: None,
-            frames: 0,
+        App::for_test()
+    }
+
+    fn talent_row(title: &str, score: Option<Delta>, deltas: &[(Tag, Delta)]) -> Row {
+        Row {
+            name: title.to_string(),
+            title: title.to_string(),
+            subtitle: String::new(),
+            slot: None,
+            items: Vec::new(),
+            info: None,
+            origin: Origin::Talent,
+            talents: Some("C4P_TEST_TALENT".into()),
+            deltas: deltas.iter().copied().collect(),
+            score,
+            mapped: true,
+            replaces: None,
+            item_id: None,
         }
+    }
+
+    fn talent_report(focus: Focus, rows: Vec<Row>) -> Report {
+        Report {
+            run_id: "talents".into(),
+            kind: RunKind::Talents,
+            player: "Nemreaper".into(),
+            spec: "Subtlety".into(),
+            talents: "C4P_BASE".into(),
+            ilevel: 334.0,
+            baselines: BTreeMap::new(),
+            scale_factors: BTreeMap::new(),
+            equipped: Vec::new(),
+            rows,
+            focus,
+            stage_errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn talent_verdict_covers_none_keep_switch_and_tradeoff_branches() {
+        let (v, d) = talent_verdict(None, false);
+        assert_eq!(v, "No talent sim yet");
+        assert!(d.contains("profilesets"));
+
+        // Keep current build when no candidate has a real positive gain.
+        let keep_rep = talent_report(
+            Focus::MPlus,
+            vec![
+                talent_row(
+                    "Build A",
+                    Some(Delta {
+                        pct: 0.04,
+                        err: 0.05,
+                        dps: 120.0,
+                    }),
+                    &[],
+                ),
+                talent_row(
+                    "Build B",
+                    Some(Delta {
+                        pct: -0.80,
+                        err: 0.05,
+                        dps: -2400.0,
+                    }),
+                    &[],
+                ),
+            ],
+        );
+        let (v, d) = talent_verdict(Some(&keep_rep), false);
+        assert_eq!(v, "Keep current build");
+        assert!(d.contains("2 builds tested"));
+        assert!(d.contains("for M+"));
+        assert!(d.contains("1 are within noise"));
+
+        // Winner on M+ focus: off-page vs on-page detail copy.
+        let win_mplus = talent_report(
+            Focus::MPlus,
+            vec![talent_row(
+                "Trickster Cleave",
+                Some(Delta {
+                    pct: 1.45,
+                    err: 0.08,
+                    dps: 4500.0,
+                }),
+                &[(
+                    Tag::Route,
+                    Delta {
+                        pct: 1.45,
+                        err: 0.08,
+                        dps: 4500.0,
+                    },
+                )],
+            )],
+        );
+        let (v, d_rail) = talent_verdict(Some(&win_mplus), false);
+        assert_eq!(v, "Switch to Trickster Cleave");
+        assert!(d_rail.contains("+1.45% for M+ focus"));
+        assert!(d_rail.contains("Copy it on the Talents page."));
+        assert!(!d_rail.contains("Trade-off:"));
+
+        let (_, d_page) = talent_verdict(Some(&win_mplus), true);
+        assert!(d_page.contains("+1.45% for M+ focus"));
+        assert!(!d_page.contains("Copy it on the Talents page."));
+
+        // Focus::Both with zero significant losses emits no trade-off sentence.
+        let both_clean = talent_report(
+            Focus::Both,
+            vec![talent_row(
+                "Balanced Build",
+                Some(Delta {
+                    pct: 1.10,
+                    err: 0.05,
+                    dps: 3200.0,
+                }),
+                &[
+                    (
+                        Tag::Route,
+                        Delta {
+                            pct: 2.25,
+                            err: 0.06,
+                            dps: 6500.0,
+                        },
+                    ),
+                    (
+                        Tag::T1,
+                        Delta {
+                            pct: -0.05,
+                            err: 0.05,
+                            dps: -100.0,
+                        },
+                    ),
+                ],
+            )],
+        );
+        let (_, d_clean) = talent_verdict(Some(&both_clean), true);
+        assert!(!d_clean.contains("Trade-off:"));
+
+        // Focus::Both with significant 1T trade-off.
+        let both_t1_loss = talent_report(
+            Focus::Both,
+            vec![talent_row(
+                "AoE Specialist",
+                Some(Delta {
+                    pct: 1.50,
+                    err: 0.06,
+                    dps: 4100.0,
+                }),
+                &[
+                    (
+                        Tag::Route,
+                        Delta {
+                            pct: 3.60,
+                            err: 0.06,
+                            dps: 9900.0,
+                        },
+                    ),
+                    (
+                        Tag::T1,
+                        Delta {
+                            pct: -0.60,
+                            err: 0.06,
+                            dps: -1700.0,
+                        },
+                    ),
+                ],
+            )],
+        );
+        let (_, d_t1) = talent_verdict(Some(&both_t1_loss), true);
+        assert!(
+            d_t1.contains("Trade-off: −0.60% on 1 Target."),
+            "unexpected detail: {d_t1}"
+        );
+
+        // Focus::Both with significant M+ trade-off (falls back to T5 when Route/Slice absent).
+        let both_mplus_loss = talent_report(
+            Focus::Both,
+            vec![talent_row(
+                "ST Specialist",
+                Some(Delta {
+                    pct: 1.20,
+                    err: 0.05,
+                    dps: 3400.0,
+                }),
+                &[
+                    (
+                        Tag::T5,
+                        Delta {
+                            pct: -0.75,
+                            err: 0.06,
+                            dps: -2100.0,
+                        },
+                    ),
+                    (
+                        Tag::T1,
+                        Delta {
+                            pct: 3.15,
+                            err: 0.05,
+                            dps: 8900.0,
+                        },
+                    ),
+                ],
+            )],
+        );
+        let (_, d_mp) = talent_verdict(Some(&both_mplus_loss), false);
+        assert!(
+            d_mp.contains("Trade-off: −0.75% on 5 Target."),
+            "unexpected detail: {d_mp}"
+        );
+        assert!(d_mp.contains("Copy it on the Talents page."));
+
+        // Focus::Both with both M+ and 1T significant losses formats comma-joined trade-offs.
+        let both_dual_loss = talent_report(
+            Focus::Both,
+            vec![talent_row(
+                "Synthetic Tradeoff",
+                Some(Delta {
+                    pct: 0.80,
+                    err: 0.05,
+                    dps: 2000.0,
+                }),
+                &[
+                    (
+                        Tag::Slice,
+                        Delta {
+                            pct: -0.40,
+                            err: 0.05,
+                            dps: -1000.0,
+                        },
+                    ),
+                    (
+                        Tag::T1,
+                        Delta {
+                            pct: -0.35,
+                            err: 0.05,
+                            dps: -900.0,
+                        },
+                    ),
+                ],
+            )],
+        );
+        let (_, d_dual) = talent_verdict(Some(&both_dual_loss), true);
+        assert!(
+            d_dual.contains("Trade-off: −0.40% on Dungeon Slice, −0.35% on 1 Target."),
+            "unexpected detail: {d_dual}"
+        );
     }
 
     fn measure_drawer_height(phase: UpdatePhase) -> f32 {

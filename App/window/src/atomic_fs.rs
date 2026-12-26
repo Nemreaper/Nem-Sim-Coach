@@ -74,6 +74,8 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
         use std::os::windows::ffi::OsStrExt;
         const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
         const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        // SAFETY: Standard Win32 `kernel32` `MoveFileExW` ABI (null-terminated UTF-16 path
+        // pointers and bitmask flags).
         unsafe extern "system" {
             fn MoveFileExW(
                 lp_existing_file_name: *const u16,
@@ -223,12 +225,13 @@ pub fn commit_batch(ops: &[BatchOp]) -> Result<(), String> {
                 return Err(e);
             }
         };
-        let res = match op {
-            BatchOp::WriteBytes { dst, bytes } => write_atomic_bytes(dst, bytes)
-                .map_err(|e| format!("write {}: {e}", dst.display())),
-            BatchOp::ReplaceFile { src, dst } => atomic_replace_file(src, dst)
-                .map_err(|e| format!("install {}: {e}", dst.display())),
-        };
+        let res =
+            match op {
+                BatchOp::WriteBytes { dst, bytes } => write_atomic_bytes(dst, bytes)
+                    .map_err(|e| format!("write {}: {e}", dst.display())),
+                BatchOp::ReplaceFile { src, dst } => atomic_replace_file(src, dst)
+                    .map_err(|e| format!("install {}: {e}", dst.display())),
+            };
         if let Err(e) = res {
             // `dst` itself was not replaced; remove its unused backup before rolling back prior ops.
             if let Some(bak_path) = bak {
@@ -255,6 +258,8 @@ pub(crate) fn is_process_alive(pid: u32) -> bool {
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_INVALID_PARAMETER: i32 = 87;
 
+    // SAFETY: Standard Win32 `kernel32` process query and handle APIs (`OpenProcess`,
+    // `GetExitCodeProcess`, `CloseHandle`).
     unsafe extern "system" {
         fn OpenProcess(
             dw_desired_access: u32,
@@ -284,23 +289,31 @@ pub(crate) fn is_process_alive(pid: u32) -> bool {
     unsafe {
         CloseHandle(h);
     }
-    if ok == 0 {
-        true
-    } else {
-        code == STILL_ACTIVE
+    if ok == 0 { true } else { code == STILL_ACTIVE }
+}
+
+#[cfg(any(unix, test))]
+fn validate_posix_pid(pid: u32) -> Option<i32> {
+    let raw_pid = i32::try_from(pid).ok()?;
+    if raw_pid <= 0 {
+        return None;
     }
+    Some(raw_pid)
 }
 
 #[cfg(unix)]
 pub(crate) fn is_process_alive(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
+    let Some(raw_pid) = validate_posix_pid(pid) else {
         return false;
-    }
+    };
+    // SAFETY: Standard POSIX `kill(2)` C ABI taking `pid_t` (`i32`) and signal (`i32`).
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    // SAFETY: signal 0 performs only an existence/permission check without signaling the process.
-    let rc = unsafe { kill(pid as i32, 0) };
+    // SAFETY: `raw_pid` is validated by `validate_posix_pid` to be strictly positive
+    // (`1..=i32::MAX`), so `kill(raw_pid, 0)` probes only a single process without ever
+    // targeting process group `0` or `-1` and sends no signal.
+    let rc = unsafe { kill(raw_pid, 0) };
     if rc == 0 {
         return true;
     }
@@ -380,7 +393,10 @@ mod tests {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
-        assert!(leftover_tmps.is_empty(), "leftover tmp files: {leftover_tmps:?}");
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover tmp files: {leftover_tmps:?}"
+        );
 
         let out_dir = base.join("rogue").join("sub_test").join("sims").join("out");
         fs::create_dir_all(&out_dir).unwrap();
@@ -422,7 +438,10 @@ mod tests {
             ))
         })
         .unwrap_err();
-        assert!(err.contains("simulated disk full"), "unexpected error: {err}");
+        assert!(
+            err.contains("simulated disk full"),
+            "unexpected error: {err}"
+        );
 
         assert_eq!(
             fs::read_to_string(&dst).unwrap(),
@@ -462,10 +481,8 @@ mod tests {
 
     #[test]
     fn p1_8_sweep_stale_staging_dirs_cleans_dead_pids_and_keeps_live_pids() {
-        let root = std::env::temp_dir().join(format!(
-            "nem_sim_coach_p1_8_sweep_{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("nem_sim_coach_p1_8_sweep_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let sims_dir = root.join("rogue").join("subtlety_nem").join("sims");
         fs::create_dir_all(&sims_dir).unwrap();
@@ -532,7 +549,10 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains("install"));
-        assert!(!dst1.exists(), "fresh file 1 must be removed on batch rollback");
+        assert!(
+            !dst1.exists(),
+            "fresh file 1 must be removed on batch rollback"
+        );
         assert!(!dst2.exists());
         drop(stage1);
 
@@ -579,7 +599,10 @@ mod tests {
                 n.contains(".bak-") || n.contains(".tmp-")
             })
             .collect();
-        assert!(leftovers.is_empty(), "leftover backup/tmp files: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "leftover backup/tmp files: {leftovers:?}"
+        );
 
         // 3. Successful two-file overwrite replaces both atomically and leaves zero .bak files.
         let stage3 = StagingDir::create(&base, "rb-stage").unwrap();
@@ -605,9 +628,25 @@ mod tests {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().contains(".bak-"))
             .collect();
-        assert!(leftovers_ok.is_empty(), "leftover .bak files after success: {leftovers_ok:?}");
+        assert!(
+            leftovers_ok.is_empty(),
+            "leftover .bak files after success: {leftovers_ok:?}"
+        );
 
         assert_eq!(ymd(UNIX_EPOCH), "1970-01-01");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn posix_pid_validation_and_process_alive_reject_zero_and_overflow_boundaries() {
+        assert_eq!(validate_posix_pid(0), None);
+        assert_eq!(validate_posix_pid(1), Some(1));
+        assert_eq!(validate_posix_pid(i32::MAX as u32), Some(i32::MAX));
+        assert_eq!(validate_posix_pid((i32::MAX as u32) + 1), None);
+        assert_eq!(validate_posix_pid(u32::MAX), None);
+
+        assert!(!is_process_alive(0));
+        assert!(!is_process_alive((i32::MAX as u32) + 1));
+        assert!(!is_process_alive(u32::MAX));
     }
 }

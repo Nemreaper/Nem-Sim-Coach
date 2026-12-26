@@ -459,3 +459,226 @@ pub fn row_click(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::D
 pub fn hline(p: &Painter, x0: f32, x1: f32, y: f32) {
     p.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(1.0, ROW_LINE));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_fit_ticks_and_x_handle_narrow_wide_and_extreme_ranges() {
+        let narrow = Axis::fit([(0.8, 0.1), (-0.2, 0.1)].into_iter());
+        assert!(narrow.lo < 0.0 && narrow.hi > 0.8);
+        assert!(narrow.ticks().contains(&0.0));
+
+        let medium = Axis::fit([(4.5, 0.2), (-2.0, 0.2)].into_iter());
+        let med_ticks = medium.ticks();
+        assert!(med_ticks.contains(&0.0));
+        assert!(
+            med_ticks
+                .windows(2)
+                .all(|w| (w[1] - w[0] - 2.0).abs() < 1e-6)
+        );
+
+        let wide = Axis::fit([(40.0, 0.5), (-30.0, 0.5)].into_iter());
+        assert!(
+            (wide.hi - 25.0).abs() < 1e-6,
+            "extreme positive gains should clamp at +25%"
+        );
+        assert!(
+            (wide.lo - (-5.0)).abs() < 1e-6,
+            "extreme negative losses should soft-clamp at -5%"
+        );
+        let wide_ticks = wide.ticks();
+        assert!(
+            wide_ticks
+                .windows(2)
+                .all(|w| (w[1] - w[0] - 5.0).abs() < 1e-6)
+        );
+
+        let rect = Rect::from_min_size(pos2(100.0, 0.0), vec2(200.0, 16.0));
+        assert_eq!(wide.x(rect, wide.lo - 10.0), rect.left());
+        assert_eq!(wide.x(rect, wide.hi + 10.0), rect.right());
+    }
+
+    #[test]
+    fn gain_text_thousands_and_gain_color_format_and_classify_correctly() {
+        assert_eq!(gain_text(1.25), "+1.25%");
+        assert_eq!(gain_text(-0.42), "−0.42%");
+        assert_eq!(thousands(0.0), "0");
+        assert_eq!(thousands(999.0), "999");
+        assert_eq!(thousands(1234.6), "1,235");
+        assert_eq!(thousands(1_234_567.0), "1,234,567");
+        assert_eq!(thousands(-42_500.0), "−42,500");
+
+        assert_eq!(gain_color(2.0, true), MUTED);
+        assert_eq!(gain_color(2.0, false), WIN);
+        assert_eq!(gain_color(-1.0, false), LOSS);
+        assert_eq!(gain_color(0.0, false), LOSS);
+    }
+
+    #[test]
+    fn headless_draw_primitives_render_without_panics() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(BG))
+                .show(ui, |ui| {
+                    let p = ui.painter().clone();
+                    card(
+                        &p,
+                        Rect::from_min_size(pos2(10.0, 10.0), vec2(300.0, 120.0)),
+                    );
+                    hot_card(
+                        &p,
+                        Rect::from_min_size(pos2(320.0, 10.0), vec2(300.0, 120.0)),
+                    );
+                    focus_ring(
+                        &p,
+                        Rect::from_min_size(pos2(16.0, 16.0), vec2(80.0, 24.0)),
+                        4.0,
+                    );
+                    heading(&p, pos2(20.0, 20.0), "SECTION", ORANGE);
+                    caption(&p, pos2(20.0, 44.0), Align2::LEFT_CENTER, "COLUMN");
+                    text_at(
+                        &p,
+                        pos2(20.0, 64.0),
+                        Align2::LEFT_CENTER,
+                        "Very long item title that must ellipsize cleanly",
+                        semi(14.0),
+                        INK,
+                        90.0,
+                    );
+                    let para_h = paragraph(
+                        &p,
+                        pos2(20.0, 80.0),
+                        240.0,
+                        &[("Gain ", body(13.0), INK2), ("+1.23%", monob(13.0), WIN)],
+                    );
+                    assert!(para_h > 0.0);
+
+                    pill(
+                        &p,
+                        pos2(340.0, 30.0),
+                        Align2::LEFT_CENTER,
+                        "IN BAGS",
+                        WIN,
+                        false,
+                    );
+                    pill(
+                        &p,
+                        pos2(440.0, 30.0),
+                        Align2::LEFT_CENTER,
+                        "NOISE",
+                        MUTED,
+                        true,
+                    );
+                    badge(&p, pos2(340.0, 60.0), "#1 ACTION");
+                    mark(&p, pos2(580.0, 50.0), 12.0);
+                    hline(&p, 10.0, 600.0, 150.0);
+
+                    let tw = tab_width(&p, "Overview");
+                    assert!(tw > 28.0);
+                    let _ = tab(
+                        ui,
+                        Rect::from_min_size(pos2(10.0, 160.0), vec2(tw, 32.0)),
+                        "Overview",
+                        true,
+                        "ov",
+                    );
+                    let _ = tab(
+                        ui,
+                        Rect::from_min_size(pos2(20.0 + tw, 160.0), vec2(tw, 32.0)),
+                        "Upgrades",
+                        false,
+                        "up",
+                    );
+
+                    let seg_items = ["M+", "Raid", "Both"];
+                    let sw = segmented_width(&p, &seg_items);
+                    assert!(sw >= 132.0);
+                    let clicked = segmented(
+                        ui,
+                        Rect::from_min_size(pos2(10.0, 204.0), vec2(sw, 28.0)),
+                        &seg_items,
+                        0,
+                        "seg",
+                    );
+                    assert_eq!(clicked, None);
+
+                    assert!(!checkbox(ui, pos2(24.0, 254.0), true, "cb_on"));
+                    assert!(!checkbox(ui, pos2(52.0, 254.0), false, "cb_off"));
+
+                    let axis = Axis::fit([(2.5, 0.1), (-1.2, 0.1)].into_iter());
+                    let wr = Rect::from_min_size(pos2(10.0, 290.0), vec2(180.0, 16.0));
+                    whisker_ticks(&p, wr, axis, 276.0);
+                    whisker(&p, wr, axis, 1.5, 0.3, WIN, false);
+                    whisker(
+                        &p,
+                        wr.translate(vec2(0.0, 24.0)),
+                        axis,
+                        0.2,
+                        0.12,
+                        MUTED,
+                        true,
+                    );
+                    whisker(
+                        &p,
+                        wr.translate(vec2(0.0, 48.0)),
+                        axis,
+                        0.1,
+                        0.01,
+                        WIN,
+                        false,
+                    );
+                    whisker(
+                        &p,
+                        wr.translate(vec2(0.0, 72.0)),
+                        axis,
+                        -20.0,
+                        0.1,
+                        LOSS,
+                        false,
+                    );
+                    whisker(
+                        &p,
+                        wr.translate(vec2(0.0, 96.0)),
+                        axis,
+                        30.0,
+                        0.1,
+                        WIN,
+                        false,
+                    );
+
+                    let _ = row_hover(
+                        ui,
+                        Rect::from_min_size(pos2(10.0, 420.0), vec2(300.0, 36.0)),
+                        "rh",
+                    );
+                    let _ = row_click(
+                        ui,
+                        Rect::from_min_size(pos2(10.0, 460.0), vec2(300.0, 36.0)),
+                        "rc",
+                    );
+                    let inner_val = at(
+                        ui,
+                        Rect::from_min_size(pos2(10.0, 504.0), vec2(200.0, 40.0)),
+                        |ui| {
+                            ui.label("inside at");
+                            42
+                        },
+                    );
+                    assert_eq!(inner_val, 42);
+                });
+        });
+        assert!(
+            !out.shapes.is_empty(),
+            "expected draw primitives to emit shapes"
+        );
+        out.textures_delta.clear();
+    }
+}

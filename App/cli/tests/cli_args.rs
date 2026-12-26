@@ -63,10 +63,16 @@ impl Drop for TempFixture {
 
 #[test]
 fn help_long_flag_exits_zero() {
-    let out = simcoach().arg("--help").output().expect("run simcoach --help");
+    let out = simcoach()
+        .arg("--help")
+        .output()
+        .expect("run simcoach --help");
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("usage: simcoach report"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("usage: simcoach report"),
+        "stdout: {stdout}"
+    );
     assert!(
         out.stderr.is_empty(),
         "stderr: {}",
@@ -79,7 +85,10 @@ fn help_short_flag_exits_zero() {
     let out = simcoach().arg("-h").output().expect("run simcoach -h");
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("usage: simcoach report"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("usage: simcoach report"),
+        "stdout: {stdout}"
+    );
     assert!(
         out.stderr.is_empty(),
         "stderr: {}",
@@ -96,7 +105,10 @@ fn report_subcommand_help_exits_zero() {
             .expect("run simcoach report help");
         assert_eq!(out.status.code(), Some(0), "flag={flag}");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("usage: simcoach report"), "stdout: {stdout}");
+        assert!(
+            stdout.contains("usage: simcoach report"),
+            "stdout: {stdout}"
+        );
         assert!(
             out.stderr.is_empty(),
             "stderr: {}",
@@ -113,18 +125,25 @@ fn invalid_flag_exits_nonzero() {
         .expect("run simcoach --bogus");
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("unknown option '--bogus'"), "stderr: {stderr}");
-    assert!(stderr.contains("usage: simcoach report"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("unknown option '--bogus'"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("usage: simcoach report"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
 fn no_args_exits_nonzero() {
-    let out = simcoach()
-        .output()
-        .expect("run simcoach with no args");
+    let out = simcoach().output().expect("run simcoach with no args");
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("usage: simcoach report"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("usage: simcoach report"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -135,7 +154,10 @@ fn missing_report_args_exits_nonzero() {
         .expect("run simcoach report");
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("usage: simcoach report"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("usage: simcoach report"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -149,8 +171,14 @@ fn report_unknown_flag_exits_two() {
         .expect("run simcoach report --bogus");
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("unknown option '--bogus'"), "stderr: {stderr}");
-    assert!(stderr.contains("usage: simcoach report"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("unknown option '--bogus'"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("usage: simcoach report"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -168,7 +196,10 @@ fn report_missing_raidbots_value_exits_two() {
         stderr.contains("missing value for '--raidbots'"),
         "stderr: {stderr}"
     );
-    assert!(stderr.contains("usage: simcoach report"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("usage: simcoach report"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -186,7 +217,10 @@ fn report_raidbots_followed_by_flag_exits_two() {
         stderr.contains("missing value for '--raidbots'"),
         "stderr: {stderr}"
     );
-    assert!(stderr.contains("usage: simcoach report"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("usage: simcoach report"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -200,8 +234,14 @@ fn report_invalid_focus_and_extra_positional_exit_two() {
         .expect("run simcoach report badfocus");
     assert_eq!(bad_focus.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&bad_focus.stderr);
-    assert!(stderr.contains("invalid focus 'badfocus'"), "stderr: {stderr}");
-    assert!(stderr.contains("usage: simcoach report"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("invalid focus 'badfocus'"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("usage: simcoach report"),
+        "stderr: {stderr}"
+    );
 
     let extra = simcoach()
         .arg("report")
@@ -211,8 +251,14 @@ fn report_invalid_focus_and_extra_positional_exit_two() {
         .expect("run simcoach report extra positional");
     assert_eq!(extra.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&extra.stderr);
-    assert!(stderr.contains("unexpected argument 'extra'"), "stderr: {stderr}");
-    assert!(stderr.contains("usage: simcoach report"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("unexpected argument 'extra'"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("usage: simcoach report"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -226,8 +272,14 @@ fn unknown_subcommand_with_flag_exits_two() {
         .expect("run simcoach discover --bogus");
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("unknown command 'discover'"), "stderr: {stderr}");
-    assert!(stderr.contains("usage: simcoach report"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("unknown command 'discover'"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("usage: simcoach report"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]

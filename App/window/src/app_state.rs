@@ -3,8 +3,8 @@
 //! `simc_binary_fresh()` unthrottled), selection/focus/KSL/farm caches, and coordination commands.
 use crate::draw::gain_text;
 use crate::engine_mgr::{
-    self, AppSettings, DataState, DetectedSimc, EngineJobHandle, EngineMsg, SimcJobHandle,
-    SimcMsg, SimcState, StartupSimcOutcome, copy,
+    self, AppSettings, DataState, DetectedSimc, EngineJobHandle, EngineMsg, SimcJobHandle, SimcMsg,
+    SimcState, StartupSimcOutcome, copy,
 };
 use crate::model::{self, CharData, Msg, ReloadHandle, RunData};
 use crate::raidbots_import::{self, ImportJobHandle, ImportMsg};
@@ -538,9 +538,7 @@ impl WorkspaceState {
     /// Returns the detected `simc` binary path using the ~1 s throttled readiness probe.
     pub fn simc_binary(&self) -> Option<PathBuf> {
         let path = &self.detected_simc.as_ref()?.path;
-        self.readiness
-            .probe_simc(path, false)
-            .then(|| path.clone())
+        self.readiness.probe_simc(path, false).then(|| path.clone())
     }
 
     /// Intentionally uncached pre-launch existence check so starting a sim always verifies the
@@ -558,9 +556,7 @@ impl WorkspaceState {
     /// the ~1 s throttled readiness probe (zero uncached UI-thread `stat()` calls).
     pub fn pending_simc_candidate_ready(&self) -> Option<PathBuf> {
         let path = self.pending_simc_candidate.as_ref()?;
-        self.readiness
-            .probe_candidate(path)
-            .then(|| path.clone())
+        self.readiness.probe_candidate(path).then(|| path.clone())
     }
 
     /// Returns whether Raidbots static files are available, using the ~1 s throttled readiness
@@ -627,7 +623,9 @@ impl WorkspaceState {
         if self.data_job.is_active() {
             return;
         }
-        let Some(root) = self.root.clone() else { return };
+        let Some(root) = self.root.clone() else {
+            return;
+        };
         self.sim_ui.setup_error = None;
         self.sim_ui.download_progress = Some(DownloadProgress {
             stage: copy::STATUS_DOWNLOADING.into(),
@@ -718,7 +716,9 @@ impl WorkspaceState {
             });
             return;
         }
-        let Some(root) = self.root.clone() else { return };
+        let Some(root) = self.root.clone() else {
+            return;
+        };
         let effective_stages =
             engine::protocol::normalize_stages_for_class(&parsed.class_token, &self.sim_ui.stages);
         self.sim_ui.local_error = None;
@@ -744,10 +744,9 @@ impl WorkspaceState {
             reload: self.reload.clone(),
         };
         let wake_ctx = ctx.clone();
-        self.sim_job
-            .set(sim_runner::start_local_sim(req, move || {
-                wake_ctx.request_repaint();
-            }));
+        self.sim_job.set(sim_runner::start_local_sim(req, move || {
+            wake_ctx.request_repaint();
+        }));
     }
 
     pub fn cancel_local_sim(&mut self) {
@@ -767,32 +766,44 @@ impl WorkspaceState {
         if self.import_job.is_active() {
             return;
         }
-        let Some(root) = self.root.clone() else { return };
-        let shared_catalog = self.reload.as_ref().and_then(ReloadHandle::raidbots_catalog);
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let shared_catalog = self
+            .reload
+            .as_ref()
+            .and_then(ReloadHandle::raidbots_catalog);
         self.sim_ui.import_error = None;
         self.sim_ui.importing_url = true;
-        self.import_job.set(raidbots_import::start_raidbots_url_import(
-            self.sim_ui.raidbots_url.clone(),
-            root,
-            shared_catalog,
-            ctx.clone(),
-        ));
+        self.import_job
+            .set(raidbots_import::start_raidbots_url_import(
+                self.sim_ui.raidbots_url.clone(),
+                root,
+                shared_catalog,
+                ctx.clone(),
+            ));
     }
 
     pub fn start_local_json_import_path(&mut self, path: PathBuf, ctx: &egui::Context) {
         if self.import_job.is_active() {
             return;
         }
-        let Some(root) = self.root.clone() else { return };
-        let shared_catalog = self.reload.as_ref().and_then(ReloadHandle::raidbots_catalog);
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let shared_catalog = self
+            .reload
+            .as_ref()
+            .and_then(ReloadHandle::raidbots_catalog);
         self.sim_ui.import_error = None;
         self.sim_ui.importing_local = true;
-        self.import_job.set(raidbots_import::start_local_json_import(
-            path,
-            root,
-            shared_catalog,
-            ctx.clone(),
-        ));
+        self.import_job
+            .set(raidbots_import::start_local_json_import(
+                path,
+                root,
+                shared_catalog,
+                ctx.clone(),
+            ));
     }
 
     pub fn check_for_updates_manual(&mut self, ctx: &egui::Context) {
@@ -815,8 +826,7 @@ impl WorkspaceState {
                             .and_then(|k| self.chars.iter().position(|c| c.key == k))
                             .unwrap_or(0);
                         self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
-                        self.targets
-                            .retain(|k, _| self.manual_targets.contains(k));
+                        self.targets.retain(|k, _| self.manual_targets.contains(k));
                         self.ksl_cache = None;
                         self.farm_cache = None;
                         self.readiness.invalidate_raidbots();
@@ -1201,7 +1211,10 @@ impl WorkspaceState {
                 .rev()
                 .collect();
             let toast_msg = if tail.is_empty() {
-                format!("Sim ready — {}{top_gain_txt}\n{}", pending.player, warn.summary)
+                format!(
+                    "Sim ready — {}{top_gain_txt}\n{}",
+                    pending.player, warn.summary
+                )
             } else {
                 format!(
                     "Sim ready — {}{top_gain_txt}\n{}\n{}",
@@ -1978,8 +1991,7 @@ mod tests {
     }
 
     #[test]
-    fn p2_4_and_p2_5_refocus_farm_cache_and_zero_uncached_stats_across_all_three_readiness_paths()
-    {
+    fn p2_4_and_p2_5_refocus_farm_cache_and_zero_uncached_stats_across_all_three_readiness_paths() {
         use engine::items::{ItemDb, ItemInfo, SourceKind};
         use engine::rank::{Context, Inputs};
         use engine::runs::Run;
@@ -2078,7 +2090,10 @@ mod tests {
         // Set a deterministic historical mtime so we can detect any uncached stat bypass below.
         let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_736_942_400); // 2025-01-15
         {
-            let f = std::fs::OpenOptions::new().write(true).open(&eq_path).unwrap();
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&eq_path)
+                .unwrap();
             f.set_modified(old_time).unwrap();
         }
 
@@ -2120,7 +2135,10 @@ mod tests {
         // of hitting `fs::metadata` directly on the UI thread!
         let new_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_315_200); // 2026-06-01
         {
-            let f = std::fs::OpenOptions::new().write(true).open(&eq_path).unwrap();
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&eq_path)
+                .unwrap();
             f.set_modified(new_time).unwrap();
         }
         assert_eq!(

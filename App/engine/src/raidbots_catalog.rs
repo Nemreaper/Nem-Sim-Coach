@@ -84,9 +84,7 @@ fn parse_instances(inst_bytes: &[u8]) -> Result<InstanceIndex, String> {
         insts
             .iter()
             .filter(|i| {
-                i.id < 0
-                    && i.kind.contains("raid")
-                    && parse_season_number(&i.name) == Some(max_s)
+                i.id < 0 && i.kind.contains("raid") && parse_season_number(&i.name) == Some(max_s)
             })
             .flat_map(|i| i.encounters.iter().map(|e| e.id))
             .collect()
@@ -516,9 +514,7 @@ impl RaidbotsCatalog {
             {
                 let (source_label, boss_label) = match src {
                     ActiveSource::Dungeon { drop_boss, .. } => ("M+".to_string(), drop_boss),
-                    ActiveSource::Raid { raid_name, boss } => {
-                        (raid_name, boss.unwrap_or_default())
-                    }
+                    ActiveSource::Raid { raid_name, boss } => (raid_name, boss.unwrap_or_default()),
                     ActiveSource::Delve { delve_name } => (delve_name, String::new()),
                 };
                 let socket_count = if socket_info_count > 0 {
@@ -737,15 +733,30 @@ mod tests {
         let catalog = RaidbotsCatalog::from_bytes(insts, items).unwrap();
 
         // 1. ItemDb projection applies the exact same active-season + World Boss exclusion!
-        assert_eq!(catalog.item_db().get(820001).unwrap().kind, SourceKind::Other);
-        assert_eq!(catalog.item_db().get(820002).unwrap().kind, SourceKind::Other);
-        assert_eq!(catalog.item_db().get(820003).unwrap().kind, SourceKind::Raid);
+        assert_eq!(
+            catalog.item_db().get(820001).unwrap().kind,
+            SourceKind::Other
+        );
+        assert_eq!(
+            catalog.item_db().get(820002).unwrap().kind,
+            SourceKind::Other
+        );
+        assert_eq!(
+            catalog.item_db().get(820003).unwrap().kind,
+            SourceKind::Raid
+        );
         assert_eq!(
             catalog.item_db().get(820003).unwrap().instance.as_deref(),
             Some("The Venomous Abyss")
         );
-        assert_eq!(catalog.item_db().get(820004).unwrap().kind, SourceKind::Other);
-        assert_eq!(catalog.item_db().get(820005).unwrap().kind, SourceKind::Delves);
+        assert_eq!(
+            catalog.item_db().get(820004).unwrap().kind,
+            SourceKind::Other
+        );
+        assert_eq!(
+            catalog.item_db().get(820005).unwrap().kind,
+            SourceKind::Delves
+        );
 
         // 2. ItemMeta projection is populated in the exact same scan.
         let meta = catalog.item_meta(820003).unwrap();
@@ -815,7 +826,11 @@ mod tests {
         )
         .unwrap();
         let dr_prot = generate_droptimizer(&catalog, &prot, Some(334));
-        assert!(dr_prot.simc_body.contains("+=off_hand=,id=500001,ilevel=334"));
+        assert!(
+            dr_prot
+                .simc_body
+                .contains("+=off_hand=,id=500001,ilevel=334")
+        );
         assert!(!dr_prot.simc_body.contains("id=500002"));
 
         let mage = parse_simc_text(
@@ -823,9 +838,17 @@ mod tests {
         )
         .unwrap();
         let dr_mage = generate_droptimizer(&catalog, &mage, Some(334));
-        assert!(dr_mage.simc_body.contains("+=off_hand=,id=500002,ilevel=334"));
+        assert!(
+            dr_mage
+                .simc_body
+                .contains("+=off_hand=,id=500002,ilevel=334")
+        );
         assert!(!dr_mage.simc_body.contains("id=500001"));
-        assert!(dr_mage.simc_body.contains("+=main_hand=,id=500005,ilevel=334\n"));
+        assert!(
+            dr_mage
+                .simc_body
+                .contains("+=main_hand=,id=500005,ilevel=334\n")
+        );
         assert!(
             dr_mage
                 .simc_body
@@ -837,9 +860,21 @@ mod tests {
         )
         .unwrap();
         let dr_rogue = generate_droptimizer(&catalog, &rogue, Some(334));
-        assert!(dr_rogue.simc_body.contains("+=main_hand=,id=500003,ilevel=334"));
-        assert!(dr_rogue.simc_body.contains("+=off_hand=,id=500003,ilevel=334"));
-        assert!(dr_rogue.simc_body.contains("+=off_hand=,id=500004,ilevel=334"));
+        assert!(
+            dr_rogue
+                .simc_body
+                .contains("+=main_hand=,id=500003,ilevel=334")
+        );
+        assert!(
+            dr_rogue
+                .simc_body
+                .contains("+=off_hand=,id=500003,ilevel=334")
+        );
+        assert!(
+            dr_rogue
+                .simc_body
+                .contains("+=off_hand=,id=500004,ilevel=334")
+        );
         assert!(!dr_rogue.simc_body.contains("+=main_hand=,id=500004"));
 
         let arms = parse_simc_text(
@@ -847,11 +882,15 @@ mod tests {
         )
         .unwrap();
         let dr_arms = generate_droptimizer(&catalog, &arms, Some(334));
-        assert!(dr_arms.simc_body.contains("+=main_hand=,id=500006,ilevel=334\n"));
         assert!(
             dr_arms
                 .simc_body
-                .contains("profileset.\"drop_main_hand_500006_Titan_Greatsword\"+=off_hand=empty\n")
+                .contains("+=main_hand=,id=500006,ilevel=334\n")
+        );
+        assert!(
+            dr_arms.simc_body.contains(
+                "profileset.\"drop_main_hand_500006_Titan_Greatsword\"+=off_hand=empty\n"
+            )
         );
         assert!(!dr_arms.simc_body.contains("+=off_hand=,id=500006"));
 
@@ -860,8 +899,16 @@ mod tests {
         )
         .unwrap();
         let dr_fury = generate_droptimizer(&catalog, &fury, Some(334));
-        assert!(dr_fury.simc_body.contains("+=main_hand=,id=500006,ilevel=334\n"));
-        assert!(dr_fury.simc_body.contains("+=off_hand=,id=500006,ilevel=334\n"));
+        assert!(
+            dr_fury
+                .simc_body
+                .contains("+=main_hand=,id=500006,ilevel=334\n")
+        );
+        assert!(
+            dr_fury
+                .simc_body
+                .contains("+=off_hand=,id=500006,ilevel=334\n")
+        );
         assert!(!dr_fury.simc_body.contains("off_hand=empty"));
     }
 
@@ -888,7 +935,11 @@ mod tests {
         .unwrap();
         let dr_mage = generate_droptimizer(&catalog, &staff_mage, Some(334));
         assert!(!dr_mage.simc_body.contains("+=off_hand=,id=251191"));
-        assert!(dr_mage.simc_body.contains("+=main_hand=,id=600002,ilevel=334\n"));
+        assert!(
+            dr_mage
+                .simc_body
+                .contains("+=main_hand=,id=600002,ilevel=334\n")
+        );
 
         let ww_2h = parse_simc_text(
             "monk=\"Punchy\"\nlevel=90\nspec=windwalker\nmain_hand=,id=600004,ilevel=330\n",
@@ -899,7 +950,11 @@ mod tests {
             !dr_ww.simc_body.contains("+=off_hand=,id=")
                 && !dr_ww.meta.iter().any(|m| m.slot == "off_hand")
         );
-        assert!(dr_ww.simc_body.contains("+=main_hand=,id=600005,ilevel=334"));
+        assert!(
+            dr_ww
+                .simc_body
+                .contains("+=main_hand=,id=600005,ilevel=334")
+        );
 
         let dk_2h = parse_simc_text(
             "deathknight=\"Arthas\"\nlevel=90\nspec=frost\nmain_hand=,id=600006,ilevel=330\n",
@@ -910,8 +965,16 @@ mod tests {
             !dr_dk.simc_body.contains("+=off_hand=,id=")
                 && !dr_dk.meta.iter().any(|m| m.slot == "off_hand")
         );
-        assert!(dr_dk.simc_body.contains("+=main_hand=,id=600007,ilevel=334"));
-        assert!(dr_dk.simc_body.contains("+=main_hand=,id=600006,ilevel=334"));
+        assert!(
+            dr_dk
+                .simc_body
+                .contains("+=main_hand=,id=600007,ilevel=334")
+        );
+        assert!(
+            dr_dk
+                .simc_body
+                .contains("+=main_hand=,id=600006,ilevel=334")
+        );
 
         let unknown_mh_mage = parse_simc_text(
             "mage=\"Crafted\"\nlevel=90\nspec=frost\nmain_hand=,id=999999,ilevel=330\n",
@@ -928,37 +991,65 @@ mod tests {
         )
         .unwrap();
         let dr_dk_dw = generate_droptimizer(&catalog, &dk_dw, Some(334));
-        assert!(dr_dk_dw.simc_body.contains("+=main_hand=,id=600007,ilevel=334"));
-        assert!(dr_dk_dw.simc_body.contains("+=off_hand=,id=600007,ilevel=334"));
+        assert!(
+            dr_dk_dw
+                .simc_body
+                .contains("+=main_hand=,id=600007,ilevel=334")
+        );
+        assert!(
+            dr_dk_dw
+                .simc_body
+                .contains("+=off_hand=,id=600007,ilevel=334")
+        );
 
         let dk_confirmed_1h = parse_simc_text(
             "deathknight=\"OneHandDK\"\nlevel=90\nspec=frost\nmain_hand=,id=600007,ilevel=330\n",
         )
         .unwrap();
         let dr_dk_1h = generate_droptimizer(&catalog, &dk_confirmed_1h, Some(334));
-        assert!(dr_dk_1h.simc_body.contains("+=off_hand=,id=600007,ilevel=334"));
+        assert!(
+            dr_dk_1h
+                .simc_body
+                .contains("+=off_hand=,id=600007,ilevel=334")
+        );
 
         let caster_1h_oh = parse_simc_text(
             "mage=\"WandMage\"\nlevel=90\nspec=frost\nmain_hand=,id=999995,ilevel=330\noff_hand=,id=999994,ilevel=330\n",
         )
         .unwrap();
         let dr_caster_oh = generate_droptimizer(&catalog, &caster_1h_oh, Some(334));
-        assert!(dr_caster_oh.simc_body.contains("+=off_hand=,id=251191,ilevel=334"));
+        assert!(
+            dr_caster_oh
+                .simc_body
+                .contains("+=off_hand=,id=251191,ilevel=334")
+        );
 
         let prot = parse_simc_text(
             "warrior=\"Tank\"\nlevel=90\nspec=protection\nmain_hand=,id=999993,ilevel=330\noff_hand=,id=999992,ilevel=330\n",
         )
         .unwrap();
         let dr_prot = generate_droptimizer(&catalog, &prot, Some(334));
-        assert!(dr_prot.simc_body.contains("+=off_hand=,id=600001,ilevel=334"));
+        assert!(
+            dr_prot
+                .simc_body
+                .contains("+=off_hand=,id=600001,ilevel=334")
+        );
 
         let fury_2h_no_oh = parse_simc_text(
             "warrior=\"Fury\"\nlevel=90\nspec=fury\nmain_hand=,id=600006,ilevel=330\n",
         )
         .unwrap();
         let dr_fury = generate_droptimizer(&catalog, &fury_2h_no_oh, Some(334));
-        assert!(dr_fury.simc_body.contains("+=main_hand=,id=600006,ilevel=334"));
-        assert!(dr_fury.simc_body.contains("+=off_hand=,id=600006,ilevel=334"));
+        assert!(
+            dr_fury
+                .simc_body
+                .contains("+=main_hand=,id=600006,ilevel=334")
+        );
+        assert!(
+            dr_fury
+                .simc_body
+                .contains("+=off_hand=,id=600006,ilevel=334")
+        );
         assert!(!dr_fury.simc_body.contains("off_hand=empty"));
     }
 
@@ -988,10 +1079,20 @@ mod tests {
         )
         .unwrap();
         let dr_surv = generate_droptimizer(&catalog, &surv, Some(334));
-        for want in ["id=268213", "id=810001", "id=810002", "id=810003", "id=810004"] {
+        for want in [
+            "id=268213",
+            "id=810001",
+            "id=810002",
+            "id=810003",
+            "id=810004",
+        ] {
             assert!(dr_surv.simc_body.contains(want));
         }
-        assert!(dr_surv.simc_body.contains("+=off_hand=,id=810004,ilevel=334"));
+        assert!(
+            dr_surv
+                .simc_body
+                .contains("+=off_hand=,id=810004,ilevel=334")
+        );
         for banned in ["id=810005", "id=810006", "id=810007"] {
             assert!(!dr_surv.simc_body.contains(banned));
         }
@@ -1001,8 +1102,16 @@ mod tests {
         )
         .unwrap();
         let dr_dev = generate_droptimizer(&catalog, &dev, Some(334));
-        assert!(dr_dev.simc_body.contains("+=main_hand=,id=271092,ilevel=334"));
-        assert!(dr_dev.simc_body.contains("+=off_hand=,id=271092,ilevel=334"));
+        assert!(
+            dr_dev
+                .simc_body
+                .contains("+=main_hand=,id=271092,ilevel=334")
+        );
+        assert!(
+            dr_dev
+                .simc_body
+                .contains("+=off_hand=,id=271092,ilevel=334")
+        );
         assert!(!dr_dev.simc_body.contains("id=258045"));
         assert!(!dr_dev.simc_body.contains("id=268282"));
         assert!(dr_dev.simc_body.contains("+=feet=,id=810008,ilevel=298"));
@@ -1021,8 +1130,16 @@ mod tests {
         .unwrap();
         let dr_out = generate_droptimizer(&catalog, &outlaw, Some(334));
         assert!(!dr_out.simc_body.contains("+=main_hand=,id=810004"));
-        assert!(dr_out.simc_body.contains("+=off_hand=,id=810004,ilevel=334"));
-        assert!(dr_out.simc_body.contains("+=main_hand=,id=810003,ilevel=334"));
+        assert!(
+            dr_out
+                .simc_body
+                .contains("+=off_hand=,id=810004,ilevel=334")
+        );
+        assert!(
+            dr_out
+                .simc_body
+                .contains("+=main_hand=,id=810003,ilevel=334")
+        );
 
         // Exercise `droptimizer_candidates` convenience accessor directly.
         assert!(!catalog.droptimizer_candidates(&outlaw).is_empty());

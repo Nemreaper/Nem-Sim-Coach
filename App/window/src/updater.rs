@@ -214,10 +214,17 @@ pub fn open_github_release_url(raw_url: Option<&str>) -> Result<(), String> {
 pub enum UpdatePhase {
     #[default]
     Idle,
-    Checking { manual: bool },
-    UpToDate { version: String },
+    Checking {
+        manual: bool,
+    },
+    UpToDate {
+        version: String,
+    },
     Available(ReleaseInfo),
-    Error { message: String, details: Option<String> },
+    Error {
+        message: String,
+        details: Option<String>,
+    },
 }
 
 pub enum UpdaterMsg {
@@ -571,7 +578,8 @@ mod tests {
     }
 
     #[test]
-    fn b1_parse_github_release_handles_empty_truncated_invalid_utf8_missing_tag_and_overflow_semver() {
+    fn b1_parse_github_release_handles_empty_truncated_invalid_utf8_missing_tag_and_overflow_semver()
+     {
         assert!(parse_github_release(b"", "0.7.0").is_err());
         assert!(parse_github_release(b"{\"tag_name\":\"v0.8.0\"", "0.7.0").is_err());
         assert!(parse_github_release(&[0xFF, 0xFE, 0x00], "0.7.0").is_err());

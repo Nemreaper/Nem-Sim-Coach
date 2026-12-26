@@ -118,46 +118,246 @@ pub struct WowSpec {
 
 /// All 40 World of Warcraft specializations and their Blizzard/SimC spec IDs.
 pub const WOW_SPECS: [WowSpec; 40] = [
-    WowSpec { spec_id: 250, class_token: "deathknight", spec_token: "blood", full_display: "Blood Death Knight" },
-    WowSpec { spec_id: 251, class_token: "deathknight", spec_token: "frost", full_display: "Frost Death Knight" },
-    WowSpec { spec_id: 252, class_token: "deathknight", spec_token: "unholy", full_display: "Unholy Death Knight" },
-    WowSpec { spec_id: 577, class_token: "demonhunter", spec_token: "havoc", full_display: "Havoc Demon Hunter" },
-    WowSpec { spec_id: 581, class_token: "demonhunter", spec_token: "vengeance", full_display: "Vengeance Demon Hunter" },
-    WowSpec { spec_id: 1480, class_token: "demonhunter", spec_token: "devourer", full_display: "Devourer Demon Hunter" },
-    WowSpec { spec_id: 102, class_token: "druid", spec_token: "balance", full_display: "Balance Druid" },
-    WowSpec { spec_id: 103, class_token: "druid", spec_token: "feral", full_display: "Feral Druid" },
-    WowSpec { spec_id: 104, class_token: "druid", spec_token: "guardian", full_display: "Guardian Druid" },
-    WowSpec { spec_id: 105, class_token: "druid", spec_token: "restoration", full_display: "Restoration Druid" },
-    WowSpec { spec_id: 1467, class_token: "evoker", spec_token: "devastation", full_display: "Devastation Evoker" },
-    WowSpec { spec_id: 1468, class_token: "evoker", spec_token: "preservation", full_display: "Preservation Evoker" },
-    WowSpec { spec_id: 1473, class_token: "evoker", spec_token: "augmentation", full_display: "Augmentation Evoker" },
-    WowSpec { spec_id: 253, class_token: "hunter", spec_token: "beast_mastery", full_display: "Beast Mastery Hunter" },
-    WowSpec { spec_id: 254, class_token: "hunter", spec_token: "marksmanship", full_display: "Marksmanship Hunter" },
-    WowSpec { spec_id: 255, class_token: "hunter", spec_token: "survival", full_display: "Survival Hunter" },
-    WowSpec { spec_id: 62, class_token: "mage", spec_token: "arcane", full_display: "Arcane Mage" },
-    WowSpec { spec_id: 63, class_token: "mage", spec_token: "fire", full_display: "Fire Mage" },
-    WowSpec { spec_id: 64, class_token: "mage", spec_token: "frost", full_display: "Frost Mage" },
-    WowSpec { spec_id: 268, class_token: "monk", spec_token: "brewmaster", full_display: "Brewmaster Monk" },
-    WowSpec { spec_id: 270, class_token: "monk", spec_token: "mistweaver", full_display: "Mistweaver Monk" },
-    WowSpec { spec_id: 269, class_token: "monk", spec_token: "windwalker", full_display: "Windwalker Monk" },
-    WowSpec { spec_id: 65, class_token: "paladin", spec_token: "holy", full_display: "Holy Paladin" },
-    WowSpec { spec_id: 66, class_token: "paladin", spec_token: "protection", full_display: "Protection Paladin" },
-    WowSpec { spec_id: 70, class_token: "paladin", spec_token: "retribution", full_display: "Retribution Paladin" },
-    WowSpec { spec_id: 256, class_token: "priest", spec_token: "discipline", full_display: "Discipline Priest" },
-    WowSpec { spec_id: 257, class_token: "priest", spec_token: "holy", full_display: "Holy Priest" },
-    WowSpec { spec_id: 258, class_token: "priest", spec_token: "shadow", full_display: "Shadow Priest" },
-    WowSpec { spec_id: 259, class_token: "rogue", spec_token: "assassination", full_display: "Assassination Rogue" },
-    WowSpec { spec_id: 260, class_token: "rogue", spec_token: "outlaw", full_display: "Outlaw Rogue" },
-    WowSpec { spec_id: 261, class_token: "rogue", spec_token: "subtlety", full_display: "Subtlety Rogue" },
-    WowSpec { spec_id: 262, class_token: "shaman", spec_token: "elemental", full_display: "Elemental Shaman" },
-    WowSpec { spec_id: 263, class_token: "shaman", spec_token: "enhancement", full_display: "Enhancement Shaman" },
-    WowSpec { spec_id: 264, class_token: "shaman", spec_token: "restoration", full_display: "Restoration Shaman" },
-    WowSpec { spec_id: 265, class_token: "warlock", spec_token: "affliction", full_display: "Affliction Warlock" },
-    WowSpec { spec_id: 266, class_token: "warlock", spec_token: "demonology", full_display: "Demonology Warlock" },
-    WowSpec { spec_id: 267, class_token: "warlock", spec_token: "destruction", full_display: "Destruction Warlock" },
-    WowSpec { spec_id: 71, class_token: "warrior", spec_token: "arms", full_display: "Arms Warrior" },
-    WowSpec { spec_id: 72, class_token: "warrior", spec_token: "fury", full_display: "Fury Warrior" },
-    WowSpec { spec_id: 73, class_token: "warrior", spec_token: "protection", full_display: "Protection Warrior" },
+    WowSpec {
+        spec_id: 250,
+        class_token: "deathknight",
+        spec_token: "blood",
+        full_display: "Blood Death Knight",
+    },
+    WowSpec {
+        spec_id: 251,
+        class_token: "deathknight",
+        spec_token: "frost",
+        full_display: "Frost Death Knight",
+    },
+    WowSpec {
+        spec_id: 252,
+        class_token: "deathknight",
+        spec_token: "unholy",
+        full_display: "Unholy Death Knight",
+    },
+    WowSpec {
+        spec_id: 577,
+        class_token: "demonhunter",
+        spec_token: "havoc",
+        full_display: "Havoc Demon Hunter",
+    },
+    WowSpec {
+        spec_id: 581,
+        class_token: "demonhunter",
+        spec_token: "vengeance",
+        full_display: "Vengeance Demon Hunter",
+    },
+    WowSpec {
+        spec_id: 1480,
+        class_token: "demonhunter",
+        spec_token: "devourer",
+        full_display: "Devourer Demon Hunter",
+    },
+    WowSpec {
+        spec_id: 102,
+        class_token: "druid",
+        spec_token: "balance",
+        full_display: "Balance Druid",
+    },
+    WowSpec {
+        spec_id: 103,
+        class_token: "druid",
+        spec_token: "feral",
+        full_display: "Feral Druid",
+    },
+    WowSpec {
+        spec_id: 104,
+        class_token: "druid",
+        spec_token: "guardian",
+        full_display: "Guardian Druid",
+    },
+    WowSpec {
+        spec_id: 105,
+        class_token: "druid",
+        spec_token: "restoration",
+        full_display: "Restoration Druid",
+    },
+    WowSpec {
+        spec_id: 1467,
+        class_token: "evoker",
+        spec_token: "devastation",
+        full_display: "Devastation Evoker",
+    },
+    WowSpec {
+        spec_id: 1468,
+        class_token: "evoker",
+        spec_token: "preservation",
+        full_display: "Preservation Evoker",
+    },
+    WowSpec {
+        spec_id: 1473,
+        class_token: "evoker",
+        spec_token: "augmentation",
+        full_display: "Augmentation Evoker",
+    },
+    WowSpec {
+        spec_id: 253,
+        class_token: "hunter",
+        spec_token: "beast_mastery",
+        full_display: "Beast Mastery Hunter",
+    },
+    WowSpec {
+        spec_id: 254,
+        class_token: "hunter",
+        spec_token: "marksmanship",
+        full_display: "Marksmanship Hunter",
+    },
+    WowSpec {
+        spec_id: 255,
+        class_token: "hunter",
+        spec_token: "survival",
+        full_display: "Survival Hunter",
+    },
+    WowSpec {
+        spec_id: 62,
+        class_token: "mage",
+        spec_token: "arcane",
+        full_display: "Arcane Mage",
+    },
+    WowSpec {
+        spec_id: 63,
+        class_token: "mage",
+        spec_token: "fire",
+        full_display: "Fire Mage",
+    },
+    WowSpec {
+        spec_id: 64,
+        class_token: "mage",
+        spec_token: "frost",
+        full_display: "Frost Mage",
+    },
+    WowSpec {
+        spec_id: 268,
+        class_token: "monk",
+        spec_token: "brewmaster",
+        full_display: "Brewmaster Monk",
+    },
+    WowSpec {
+        spec_id: 270,
+        class_token: "monk",
+        spec_token: "mistweaver",
+        full_display: "Mistweaver Monk",
+    },
+    WowSpec {
+        spec_id: 269,
+        class_token: "monk",
+        spec_token: "windwalker",
+        full_display: "Windwalker Monk",
+    },
+    WowSpec {
+        spec_id: 65,
+        class_token: "paladin",
+        spec_token: "holy",
+        full_display: "Holy Paladin",
+    },
+    WowSpec {
+        spec_id: 66,
+        class_token: "paladin",
+        spec_token: "protection",
+        full_display: "Protection Paladin",
+    },
+    WowSpec {
+        spec_id: 70,
+        class_token: "paladin",
+        spec_token: "retribution",
+        full_display: "Retribution Paladin",
+    },
+    WowSpec {
+        spec_id: 256,
+        class_token: "priest",
+        spec_token: "discipline",
+        full_display: "Discipline Priest",
+    },
+    WowSpec {
+        spec_id: 257,
+        class_token: "priest",
+        spec_token: "holy",
+        full_display: "Holy Priest",
+    },
+    WowSpec {
+        spec_id: 258,
+        class_token: "priest",
+        spec_token: "shadow",
+        full_display: "Shadow Priest",
+    },
+    WowSpec {
+        spec_id: 259,
+        class_token: "rogue",
+        spec_token: "assassination",
+        full_display: "Assassination Rogue",
+    },
+    WowSpec {
+        spec_id: 260,
+        class_token: "rogue",
+        spec_token: "outlaw",
+        full_display: "Outlaw Rogue",
+    },
+    WowSpec {
+        spec_id: 261,
+        class_token: "rogue",
+        spec_token: "subtlety",
+        full_display: "Subtlety Rogue",
+    },
+    WowSpec {
+        spec_id: 262,
+        class_token: "shaman",
+        spec_token: "elemental",
+        full_display: "Elemental Shaman",
+    },
+    WowSpec {
+        spec_id: 263,
+        class_token: "shaman",
+        spec_token: "enhancement",
+        full_display: "Enhancement Shaman",
+    },
+    WowSpec {
+        spec_id: 264,
+        class_token: "shaman",
+        spec_token: "restoration",
+        full_display: "Restoration Shaman",
+    },
+    WowSpec {
+        spec_id: 265,
+        class_token: "warlock",
+        spec_token: "affliction",
+        full_display: "Affliction Warlock",
+    },
+    WowSpec {
+        spec_id: 266,
+        class_token: "warlock",
+        spec_token: "demonology",
+        full_display: "Demonology Warlock",
+    },
+    WowSpec {
+        spec_id: 267,
+        class_token: "warlock",
+        spec_token: "destruction",
+        full_display: "Destruction Warlock",
+    },
+    WowSpec {
+        spec_id: 71,
+        class_token: "warrior",
+        spec_token: "arms",
+        full_display: "Arms Warrior",
+    },
+    WowSpec {
+        spec_id: 72,
+        class_token: "warrior",
+        spec_token: "fury",
+        full_display: "Fury Warrior",
+    },
+    WowSpec {
+        spec_id: 73,
+        class_token: "warrior",
+        spec_token: "protection",
+        full_display: "Protection Warrior",
+    },
 ];
 
 /// Looks up a WoW class by SimC token or display name (case/space/underscore-insensitive).
@@ -299,8 +499,16 @@ mod tests {
         let mut class_tokens = HashSet::new();
         let mut class_ids = HashSet::new();
         for c in WOW_CLASSES {
-            assert!(class_tokens.insert(c.token), "duplicate class token {}", c.token);
-            assert!(class_ids.insert(c.class_id), "duplicate class id {}", c.class_id);
+            assert!(
+                class_tokens.insert(c.token),
+                "duplicate class token {}",
+                c.token
+            );
+            assert!(
+                class_ids.insert(c.class_id),
+                "duplicate class id {}",
+                c.class_id
+            );
             assert_eq!(lookup_class(c.token), Some(c));
             assert_eq!(lookup_class(c.display), Some(c));
             assert_eq!(lookup_class_by_display(c.display), Some(c));
@@ -308,7 +516,11 @@ mod tests {
 
         let mut spec_ids = HashSet::new();
         for s in WOW_SPECS {
-            assert!(spec_ids.insert(s.spec_id), "duplicate spec id {}", s.spec_id);
+            assert!(
+                spec_ids.insert(s.spec_id),
+                "duplicate spec id {}",
+                s.spec_id
+            );
             assert!(
                 lookup_class(s.class_token).is_some(),
                 "unknown class token {}",

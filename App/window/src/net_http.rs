@@ -1,9 +1,9 @@
 //! Unified hardened HTTPS client, SSRF/redirect URL allowlists, shutdown-based rapid stream
 //! cancellation, dynamic package-version User-Agent, and Defender-safe native URL opening.
 use std::io::{self, Read, Write};
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
-use std::sync::Once;
 use std::time::{Duration, Instant};
 use url::{Host, Url};
 
@@ -17,8 +17,7 @@ pub const RAIDBOTS_EQUIPPABLE_PATH: &str = "/static/data/live/equippable-items.j
 pub const RAIDBOTS_INSTANCES_PATH: &str = "/static/data/live/instances.json";
 pub const RAIDBOTS_EQUIPPABLE_URL: &str =
     "https://www.raidbots.com/static/data/live/equippable-items.json";
-pub const RAIDBOTS_INSTANCES_URL: &str =
-    "https://www.raidbots.com/static/data/live/instances.json";
+pub const RAIDBOTS_INSTANCES_URL: &str = "https://www.raidbots.com/static/data/live/instances.json";
 
 pub const ALLOWED_GITHUB_HOSTS: [&str; 2] = ["api.github.com", "github.com"];
 
@@ -138,7 +137,9 @@ pub fn validate_https_url(raw: &str, policy: UrlPolicy<'_>) -> Result<Url, Strin
             match policy {
                 UrlPolicy::StrictRaidbotsHttps => {
                     if !is_allowed_raidbots_path(path) {
-                        return Err(format!("Raidbots path '{path}' is not in endpoint allowlist"));
+                        return Err(format!(
+                            "Raidbots path '{path}' is not in endpoint allowlist"
+                        ));
                     }
                     Ok(url)
                 }
@@ -608,6 +609,7 @@ pub fn open_https_url(url: &Url) -> Result<(), String> {
 
         const SW_SHOWNORMAL: i32 = 1;
 
+        // SAFETY: Standard Win32 `shell32` `ShellExecuteW` ABI (nullable HWND, UTF-16 verb/target).
         #[link(name = "shell32")]
         unsafe extern "system" {
             fn ShellExecuteW(
@@ -684,7 +686,10 @@ mod tests {
     #[test]
     fn strict_https_allowlist_and_redirect_hops_for_raidbots_and_github() {
         // Dynamic User-Agent tracks CARGO_PKG_VERSION automatically.
-        assert_eq!(USER_AGENT, format!("Nem-Sim-Coach/{}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            USER_AGENT,
+            format!("Nem-Sim-Coach/{}", env!("CARGO_PKG_VERSION"))
+        );
 
         // Valid Raidbots HTTPS endpoints
         assert!(
@@ -724,9 +729,7 @@ mod tests {
                 validate_https_url(bad_url, UrlPolicy::RaidbotsStatic(RAIDBOTS_INSTANCES_PATH))
                     .is_err()
             );
-            assert!(
-                validate_https_url(bad_url, UrlPolicy::RaidbotsReport("abc1234567")).is_err()
-            );
+            assert!(validate_https_url(bad_url, UrlPolicy::RaidbotsReport("abc1234567")).is_err());
         }
 
         // Raidbots redirect hop endpoint pinning

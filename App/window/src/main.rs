@@ -20,10 +20,15 @@ mod views;
 pub const APP_NAME: &str = "Nem Sim Coach";
 
 fn parse_args() -> app::Args {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_args_slice(&args)
+}
+
+fn parse_args_slice(args: &[String]) -> app::Args {
     let mut a = app::Args::default();
-    let mut it = std::env::args().skip(1);
+    let mut it = args.iter();
     while let Some(k) = it.next() {
-        let mut v = || it.next().unwrap_or_default();
+        let mut v = || it.next().cloned().unwrap_or_default();
         match k.as_str() {
             "--root" => a.root = Some(v().into()),
             "--shot" => a.shot = Some(v().into()),
@@ -78,7 +83,72 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::app_icon;
+    use super::{app_icon, parse_args_slice};
+    use std::path::PathBuf;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_args_slice_parses_all_supported_flags() {
+        let a = parse_args_slice(&argv(&[
+            "--root",
+            "workspace_dir",
+            "--shot",
+            "out/frame.png",
+            "--tab",
+            "upgrades",
+            "--char",
+            "rogue/sub",
+            "--run",
+            "scan",
+            "--focus",
+            "both",
+            "--size",
+            "1920x1080",
+        ]));
+        assert_eq!(a.root, Some(PathBuf::from("workspace_dir")));
+        assert_eq!(a.shot, Some(PathBuf::from("out/frame.png")));
+        assert_eq!(a.tab.as_deref(), Some("upgrades"));
+        assert_eq!(a.character.as_deref(), Some("rogue/sub"));
+        assert_eq!(a.run.as_deref(), Some("scan"));
+        assert_eq!(a.focus.as_deref(), Some("both"));
+        assert_eq!(a.size, Some((1920.0, 1080.0)));
+    }
+
+    #[test]
+    fn parse_args_slice_handles_empty_unknown_invalid_size_and_missing_values() {
+        let empty = parse_args_slice(&[]);
+        assert!(empty.root.is_none());
+        assert!(empty.shot.is_none());
+        assert!(empty.tab.is_none());
+        assert!(empty.character.is_none());
+        assert!(empty.run.is_none());
+        assert!(empty.focus.is_none());
+        assert!(empty.size.is_none());
+
+        let unknown_and_repeat = parse_args_slice(&argv(&[
+            "--unknown",
+            "stray",
+            "--focus",
+            "m+",
+            "--focus",
+            "raid",
+            "--size",
+            "1280",
+        ]));
+        assert_eq!(unknown_and_repeat.focus.as_deref(), Some("raid"));
+        assert_eq!(unknown_and_repeat.size, None);
+
+        for bad_size in ["axb", "1280x", "x720", "1280x720x2"] {
+            let parsed = parse_args_slice(&argv(&["--size", bad_size]));
+            assert_eq!(parsed.size, None, "expected None for --size {bad_size}");
+        }
+
+        let trailing = parse_args_slice(&argv(&["--tab"]));
+        assert_eq!(trailing.tab.as_deref(), Some(""));
+    }
 
     #[test]
     fn embedded_icon_is_valid_64x64_rgba() {

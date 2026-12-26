@@ -5,9 +5,7 @@ use crate::engine_mgr::{DataState, SimcState, copy};
 use crate::raidbots_import;
 use crate::theme::*;
 use crate::updater::{self, UpdatePhase};
-use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2,
-};
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2};
 use engine::protocol::{DropTrack, SimType};
 use engine::simc_json::Tag;
 use engine::simc_profile::{self, ParsedSimc, SpecSimSupport};
@@ -221,9 +219,12 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     ui.label(
-                                        RichText::new(format!("v{}", updater::current_app_version()))
-                                            .font(mono(12.0))
-                                            .color(INK2),
+                                        RichText::new(format!(
+                                            "v{}",
+                                            updater::current_app_version()
+                                        ))
+                                        .font(mono(12.0))
+                                        .color(INK2),
                                     );
                                     ui.label(RichText::new("→").font(mono(12.0)).color(MUTED));
                                     ui.label(
@@ -234,11 +235,10 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                                 });
                             });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let x_btn = egui::Button::new(
-                                RichText::new("×").font(semi(15.0)).color(MUTED),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE);
+                            let x_btn =
+                                egui::Button::new(RichText::new("×").font(semi(15.0)).color(MUTED))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE);
                             if ui
                                 .add(x_btn)
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -255,11 +255,7 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         if !release.summary.is_empty() {
-                            ui.label(
-                                RichText::new(&release.summary)
-                                    .font(body(12.5))
-                                    .color(INK2),
-                            );
+                            ui.label(RichText::new(&release.summary).font(body(12.5)).color(INK2));
                         }
                         if info_link_btn(ui, updater::copy::LINK_RELEASE_NOTES).clicked() {
                             app.open_github_release(ui, Some(&release.release_notes_url));
@@ -287,11 +283,10 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                         ui.label(RichText::new(&message).font(semi(13.0)).color(INK));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            let x_btn = egui::Button::new(
-                                RichText::new("×").font(semi(15.0)).color(MUTED),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE);
+                            let x_btn =
+                                egui::Button::new(RichText::new("×").font(semi(15.0)).color(MUTED))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE);
                             if ui
                                 .add(x_btn)
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -339,9 +334,13 @@ pub fn draw_setup_banner(app: &mut App, ui: &mut Ui) -> f32 {
     }
     let pending_candidate = app.pending_simc_candidate_ready();
     let msg = match (simc_missing, pending_candidate.is_some(), data_missing) {
-        (true, true, true) => "SimulationCraft was found locally (unverified) and Raidbots item data isn't installed yet.",
+        (true, true, true) => {
+            "SimulationCraft was found locally (unverified) and Raidbots item data isn't installed yet."
+        }
         (true, true, false) => "SimulationCraft was found locally — click Verify & Use to confirm.",
-        (true, false, true) => "SimulationCraft wasn't found locally and Raidbots item data isn't installed yet.",
+        (true, false, true) => {
+            "SimulationCraft wasn't found locally and Raidbots item data isn't installed yet."
+        }
         (false, _, true) => "Raidbots item data isn't installed yet.",
         (true, false, false) => "SimulationCraft (simc) wasn't found locally.",
         (false, _, false) => return 0.0,
@@ -422,8 +421,8 @@ pub fn draw_sim_page(app: &mut App, ui: &mut Ui, body: egui::Rect) {
 fn draw_engine_setup_card(app: &mut App, ui: &mut Ui) {
     let simc_state = app.simc_component_state();
     let data_state = app.raidbots_component_state();
-    let both_ready = matches!(simc_state, SimcState::Ready { .. })
-        && matches!(data_state, DataState::Ready(_));
+    let both_ready =
+        matches!(simc_state, SimcState::Ready { .. }) && matches!(data_state, DataState::Ready(_));
     let downloading = app.is_downloading();
     let checking = app.sim_ui.checking_simc;
     let expanded = app
@@ -677,15 +676,13 @@ fn draw_simc_setup_row(app: &mut App, ui: &mut Ui, state: &SimcState, min_h: f32
                         Some(custom) => format!("Saved path not found: {}", custom.display()),
                         None => "Install from simulationcraft.org or browse to simc".to_string(),
                     };
-                    ui.label(
-                        RichText::new(sub)
-                            .font(mono(11.5))
-                            .color(if app.settings.custom_simc_path.is_some() {
-                                GOLD
-                            } else {
-                                MUTED
-                            }),
-                    );
+                    ui.label(RichText::new(sub).font(mono(11.5)).color(
+                        if app.settings.custom_simc_path.is_some() {
+                            GOLD
+                        } else {
+                            MUTED
+                        },
+                    ));
                 }
                 SimcState::Checking => {
                     ui.add_space(3.0);
@@ -765,15 +762,13 @@ fn draw_raidbots_setup_row(app: &mut App, ui: &mut Ui, state: &DataState, min_h:
                 Some(d) => format!("rb_equippable-items.json, rb_instances.json · Updated {d}"),
                 None => "rb_equippable-items.json, rb_instances.json".to_string(),
             };
-            ui.label(
-                RichText::new(sub)
-                    .font(mono(11.5))
-                    .color(if matches!(state, DataState::Ready(_)) {
-                        INK2
-                    } else {
-                        MUTED
-                    }),
-            );
+            ui.label(RichText::new(sub).font(mono(11.5)).color(
+                if matches!(state, DataState::Ready(_)) {
+                    INK2
+                } else {
+                    MUTED
+                },
+            ));
 
             ui.add_space(8.0);
             match state {
@@ -860,9 +855,11 @@ fn draw_workspace_card(app: &mut App, ui: &mut Ui, compact_h: bool) {
                         for (t, lbl) in tabs {
                             let active = app.sim_ui.input_tab == t;
                             let btn = egui::Button::new(
-                                RichText::new(lbl)
-                                    .font(semi(13.5))
-                                    .color(if active { BG } else { INK2 }),
+                                RichText::new(lbl).font(semi(13.5)).color(if active {
+                                    BG
+                                } else {
+                                    INK2
+                                }),
                             )
                             .fill(if active { ORANGE } else { Color32::TRANSPARENT })
                             .stroke(Stroke::NONE)
@@ -898,9 +895,7 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if !app.sim_ui.simc_text.is_empty()
-                && subtle_link_btn(ui, "Clear").clicked()
-            {
+            if !app.sim_ui.simc_text.is_empty() && subtle_link_btn(ui, "Clear").clicked() {
                 app.sim_ui.simc_text.clear();
                 app.sim_ui.simc_dirty = false;
                 app.sim_ui.last_parsed_len = 0;
@@ -1065,11 +1060,11 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
         ui.label(RichText::new("SIM TYPE").font(semi(11.5)).color(MUTED));
         for st in SimType::ALL {
             let on = app.sim_ui.sim_type == st;
-            let btn = egui::Button::new(
-                RichText::new(st.label())
-                    .font(semi(12.5))
-                    .color(if on { BG } else { INK2 }),
-            )
+            let btn = egui::Button::new(RichText::new(st.label()).font(semi(12.5)).color(if on {
+                BG
+            } else {
+                INK2
+            }))
             .fill(if on { ORANGE } else { WELL })
             .stroke(Stroke::new(1.0, if on { ORANGE } else { BORDER }))
             .corner_radius(CornerRadius::same(4));
@@ -1099,11 +1094,11 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
             for track in DropTrack::PRESETS {
                 let on = app.sim_ui.drop_track == track;
                 let lbl = format!("{} ({})", track.label(), track.default_ilvl());
-                let btn = egui::Button::new(
-                    RichText::new(lbl)
-                        .font(semi(12.0))
-                        .color(if on { INK } else { INK2 }),
-                )
+                let btn = egui::Button::new(RichText::new(lbl).font(semi(12.0)).color(if on {
+                    INK
+                } else {
+                    INK2
+                }))
                 .fill(if on { ORANGE_BG } else { WELL })
                 .stroke(Stroke::new(1.0, if on { ORANGE } else { BORDER }))
                 .corner_radius(CornerRadius::same(4));
@@ -1147,7 +1142,11 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
                     .font(body(12.0))
                     .color(if matches_preset { INK } else { INK2 }),
             )
-            .fill(if matches_preset { SURFACE2 } else { Color32::TRANSPARENT })
+            .fill(if matches_preset {
+                SURFACE2
+            } else {
+                Color32::TRANSPARENT
+            })
             .stroke(Stroke::new(
                 1.0,
                 if matches_preset { BORDER_HI } else { BORDER },
@@ -1176,11 +1175,11 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
         ];
         for (tag, label) in stage_defs {
             let on = app.sim_ui.stages.contains(&tag);
-            let btn = egui::Button::new(
-                RichText::new(label)
-                    .font(semi(12.5))
-                    .color(if on { INK } else { MUTED }),
-            )
+            let btn = egui::Button::new(RichText::new(label).font(semi(12.5)).color(if on {
+                INK
+            } else {
+                MUTED
+            }))
             .fill(if on { ORANGE_BG } else { WELL })
             .stroke(Stroke::new(1.0, if on { ORANGE } else { BORDER }))
             .corner_radius(CornerRadius::same(4));
@@ -1408,11 +1407,11 @@ fn draw_import_raidbots_tab(app: &mut App, ui: &mut Ui) {
         } else {
             copy::BTN_IMPORT_REPORT
         };
-        let btn = egui::Button::new(
-            RichText::new(lbl)
-                .font(semi(13.5))
-                .color(if !fetching { BG } else { INK2 }),
-        )
+        let btn = egui::Button::new(RichText::new(lbl).font(semi(13.5)).color(if !fetching {
+            BG
+        } else {
+            INK2
+        }))
         .fill(if !fetching { ORANGE } else { SURFACE2 })
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(5))
@@ -1438,8 +1437,10 @@ fn draw_import_raidbots_tab(app: &mut App, ui: &mut Ui) {
 
     ui.add_space(12.0);
     let (sep_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
-    ui.painter()
-        .line_segment([sep_r.left_center(), sep_r.right_center()], Stroke::new(1.0, ROW_LINE));
+    ui.painter().line_segment(
+        [sep_r.left_center(), sep_r.right_center()],
+        Stroke::new(1.0, ROW_LINE),
+    );
     ui.add_space(12.0);
 
     // Local File & Convenience Row
@@ -1627,11 +1628,11 @@ fn draw_progress_bar(ui: &mut Ui, width: f32, height: f32, fraction: Option<f32>
 }
 
 fn primary_btn(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(
-        RichText::new(text)
-            .font(semi(13.0))
-            .color(if enabled { BG } else { INK2 }),
-    )
+    let btn = egui::Button::new(RichText::new(text).font(semi(13.0)).color(if enabled {
+        BG
+    } else {
+        INK2
+    }))
     .fill(if enabled { ORANGE } else { SURFACE2 })
     .stroke(if enabled {
         Stroke::NONE
@@ -1647,11 +1648,11 @@ fn primary_btn(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
 /// Gold-accented action button for warning/setup banners so Blaze Orange stays strictly
 /// reserved for the `#1 ACTION` hero and primary workflow CTAs.
 fn warning_btn(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(
-        RichText::new(text)
-            .font(semi(13.0))
-            .color(if enabled { GOLD } else { MUTED }),
-    )
+    let btn = egui::Button::new(RichText::new(text).font(semi(13.0)).color(if enabled {
+        GOLD
+    } else {
+        MUTED
+    }))
     .fill(if enabled { WELL } else { SURFACE2 })
     .stroke(Stroke::new(
         1.0,
@@ -1672,11 +1673,11 @@ fn secondary_btn(ui: &mut Ui, text: &str) -> egui::Response {
 }
 
 fn secondary_btn_enabled(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(
-        RichText::new(text)
-            .font(semi(12.5))
-            .color(if enabled { INK } else { MUTED }),
-    )
+    let btn = egui::Button::new(RichText::new(text).font(semi(12.5)).color(if enabled {
+        INK
+    } else {
+        MUTED
+    }))
     .fill(SURFACE2)
     .stroke(Stroke::new(1.0, BORDER_HI))
     .corner_radius(CornerRadius::same(4))
@@ -1690,11 +1691,11 @@ fn subtle_outline_btn(ui: &mut Ui, text: &str) -> egui::Response {
 }
 
 fn subtle_outline_btn_enabled(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(
-        RichText::new(text)
-            .font(body(12.5))
-            .color(if enabled { INK2 } else { MUTED }),
-    )
+    let btn = egui::Button::new(RichText::new(text).font(body(12.5)).color(if enabled {
+        INK2
+    } else {
+        MUTED
+    }))
     .fill(SURFACE)
     .stroke(Stroke::new(1.0, BORDER))
     .corner_radius(CornerRadius::same(4))
@@ -1734,6 +1735,221 @@ fn read_system_clipboard() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::updater::{ReleaseInfo, SemVer, UpdatePhase};
+    use eframe::egui::{Rect, pos2};
+
+    fn run_sim_frame(size: (f32, f32), mut draw_fn: impl FnMut(&mut Ui, Rect)) -> usize {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(size.0, size.1))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(BG))
+                .show(ui, |ui| {
+                    let body =
+                        Rect::from_min_size(pos2(20.0, 60.0), vec2(size.0 - 40.0, size.1 - 80.0));
+                    draw_fn(ui, body);
+                });
+        });
+        let shapes = out.shapes.len();
+        out.textures_delta.clear();
+        shapes
+    }
+
+    const SAMPLE_SIMC: &str = "\
+rogue=\"Nemreaper\"
+level=90
+race=night_elf
+spec=subtlety
+talents=C4P_SAMPLE_BASE_TALENTS
+head=,id=271510,ilevel=334
+back=,id=159288,ilevel=328
+finger1=,id=251194,ilevel=334
+# Bag items
+# back=,id=159288,ilevel=334
+# Saved Loadout: Trickster AoE
+# talents=C4P_SAMPLE_AOE_TALENTS
+";
+
+    #[test]
+    fn headless_sim_page_renders_empty_collapsed_and_narrow_setup_states() {
+        let mut app = App::for_test();
+        app.loaded = true;
+
+        // Default expanded setup, wide viewport, empty /simc text.
+        let shapes = run_sim_frame((1280.0, 820.0), |ui, body| {
+            draw_sim_page(&mut app, ui, body);
+        });
+        assert!(shapes > 0);
+
+        // Compact height and narrow single-column setup layout.
+        let shapes_narrow = run_sim_frame((620.0, 600.0), |ui, body| {
+            draw_sim_page(&mut app, ui, body);
+        });
+        assert!(shapes_narrow > 0);
+
+        // Collapsed setup summary bar.
+        app.sim_ui.setup_expanded = Some(false);
+        let shapes_collapsed = run_sim_frame((1100.0, 760.0), |ui, body| {
+            draw_sim_page(&mut app, ui, body);
+        });
+        assert!(shapes_collapsed > 0);
+    }
+
+    #[test]
+    fn headless_sim_page_renders_populated_local_sim_progress_import_and_error_states() {
+        let mut app = App::for_test();
+        app.loaded = true;
+        app.sim_ui.apply_simc_text(SAMPLE_SIMC.into()).unwrap();
+
+        // Exercise all 4 SimType modes with a parsed character profile.
+        for sim_type in SimType::ALL {
+            app.sim_ui.sim_type = sim_type;
+            let shapes = run_sim_frame((1280.0, 840.0), |ui, body| {
+                draw_sim_page(&mut app, ui, body);
+            });
+            assert!(shapes > 0, "expected shapes for SimType::{sim_type:?}");
+        }
+
+        // Active download + active sim progress with expanded and collapsed log tail.
+        app.sim_ui.download_progress = Some(DownloadProgress {
+            stage: "Downloading Raidbots items…".into(),
+            done: 12_500_000,
+            total: Some(50_000_000),
+        });
+        app.sim_ui.sim_progress = Some(SimProgress {
+            stage_idx: 1,
+            stage_total: 3,
+            stage_label: "M+ Route".into(),
+            elapsed_secs: 42,
+            log_tail: vec![
+                "Generating baseline…".into(),
+                "Running 48 profilesets".into(),
+            ],
+        });
+        app.sim_ui.show_log_details = true;
+        assert!(
+            run_sim_frame((1280.0, 840.0), |ui, body| {
+                draw_sim_page(&mut app, ui, body);
+            }) > 0
+        );
+
+        app.sim_ui.download_progress = Some(DownloadProgress {
+            stage: "Extracting…".into(),
+            done: 1024,
+            total: None,
+        });
+        app.sim_ui.show_log_details = false;
+        assert!(
+            run_sim_frame((1280.0, 840.0), |ui, body| {
+                draw_sim_page(&mut app, ui, body);
+            }) > 0
+        );
+
+        // Inline errors across setup, local sim, and Raidbots import tabs.
+        app.sim_ui.download_progress = None;
+        app.sim_ui.sim_progress = None;
+        app.sim_ui.setup_expanded = Some(true);
+        app.sim_ui.setup_error = Some(InlineError {
+            message: "Could not download Raidbots data.".into(),
+            details: Some("HTTP 503".into()),
+            kind: ErrorKind::Download,
+        });
+        app.sim_ui.local_error = Some(InlineError {
+            message: "SimulationCraft exited with code 1.".into(),
+            details: Some("invalid profile line".into()),
+            kind: ErrorKind::SimProcess,
+        });
+        assert!(
+            run_sim_frame((1280.0, 840.0), |ui, body| {
+                draw_sim_page(&mut app, ui, body);
+            }) > 0
+        );
+
+        app.sim_ui.input_tab = InputTab::ImportRaidbots;
+        app.sim_ui.raidbots_url = "https://www.raidbots.com/simbot/report/abc123".into();
+        app.sim_ui.import_error = Some(InlineError {
+            message: "Raidbots report not found.".into(),
+            details: Some("HTTP 404".into()),
+            kind: ErrorKind::RaidbotsFetch,
+        });
+        assert!(
+            run_sim_frame((1280.0, 840.0), |ui, body| {
+                draw_sim_page(&mut app, ui, body);
+            }) > 0
+        );
+
+        app.sim_ui.importing_url = true;
+        app.sim_ui.importing_local = true;
+        assert!(
+            run_sim_frame((1280.0, 840.0), |ui, body| {
+                draw_sim_page(&mut app, ui, body);
+            }) > 0
+        );
+    }
+
+    #[test]
+    fn headless_update_drawer_and_setup_banner_cover_all_phases() {
+        let mut app = App::for_test();
+        let phases = [
+            UpdatePhase::Idle,
+            UpdatePhase::Checking { manual: true },
+            UpdatePhase::UpToDate {
+                version: "0.7.3".into(),
+            },
+            UpdatePhase::Available(ReleaseInfo {
+                version: SemVer::parse_strict("0.8.0").unwrap(),
+                tag: "v0.8.0".into(),
+                summary: "Static CRT and headless test suite.".into(),
+                release_notes_url: "https://github.com/Nemreaper/Nem-Sim-Coach/releases/tag/v0.8.0"
+                    .into(),
+            }),
+            UpdatePhase::Error {
+                message: updater::copy::ERR_CHECK_FAILED.into(),
+                details: Some("network timeout".into()),
+            },
+        ];
+
+        for phase in phases {
+            app.updater.phase = phase;
+            app.updater.drawer_open = true;
+            let mut h = 0.0;
+            run_sim_frame((1100.0, 720.0), |ui, body| {
+                h = at(ui, body, |ui| draw_update_drawer(&mut app, ui));
+            });
+            assert!(h >= 0.0);
+        }
+
+        // Hidden when no characters exist yet.
+        let mut hidden_h = -1.0;
+        run_sim_frame((1100.0, 720.0), |ui, body| {
+            hidden_h = at(ui, body, |ui| draw_setup_banner(&mut app, ui));
+        });
+        assert_eq!(hidden_h, 0.0);
+
+        // Visible once a character is loaded while simc/Raidbots are missing.
+        app.chars.push(crate::model::CharData {
+            key: "rogue/sub".into(),
+            dir: std::path::PathBuf::new(),
+            runs: Vec::new(),
+        });
+        let mut banner_h = 0.0;
+        run_sim_frame((1100.0, 720.0), |ui, body| {
+            banner_h = at(ui, body, |ui| draw_setup_banner(&mut app, ui));
+        });
+        assert!(banner_h > 0.0);
+
+        // Hidden again when dismissed.
+        app.settings.setup_banner_dismissed = true;
+        let mut dismissed_h = -1.0;
+        run_sim_frame((1100.0, 720.0), |ui, body| {
+            dismissed_h = at(ui, body, |ui| draw_setup_banner(&mut app, ui));
+        });
+        assert_eq!(dismissed_h, 0.0);
+    }
 
     #[test]
     fn s14_simc_text_enforces_1_mib_limit_with_clear_error() {
@@ -1764,7 +1980,9 @@ mod tests {
     fn s8_simc_text_is_not_rehashed_on_clean_frames() {
         let mut ui_state = SimUiState::default();
         ui_state
-            .apply_simc_text("rogue=\"Nemreaper\"\nlevel=90\nspec=subtlety\nhead=,id=1,ilevel=334\n".into())
+            .apply_simc_text(
+                "rogue=\"Nemreaper\"\nlevel=90\nspec=subtlety\nhead=,id=1,ilevel=334\n".into(),
+            )
             .unwrap();
         assert_eq!(ui_state.parse_hash_runs, 1);
 

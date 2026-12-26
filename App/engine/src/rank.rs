@@ -181,7 +181,10 @@ impl Report {
                     for (k, &rv) in r_map {
                         avg.entry(k.clone()).or_insert(rv);
                     }
-                    (format!("{} + {}", m_tag.short(), r_tag.short()), sort_map(&avg))
+                    (
+                        format!("{} + {}", m_tag.short(), r_tag.short()),
+                        sort_map(&avg),
+                    )
                 }
                 (Some(t), _) | (_, Some(t)) => {
                     (t.long().to_string(), sort_map(&self.scale_factors[&t]))
@@ -291,7 +294,12 @@ pub fn score_with_stages(deltas: &BTreeMap<Tag, Delta>, stages: RankingStages) -
 }
 
 pub fn score(deltas: &BTreeMap<Tag, Delta>, focus: Focus) -> Option<Delta> {
-    let pick_tag = |f: Focus| focus_tags(f).iter().copied().find(|t| deltas.contains_key(t));
+    let pick_tag = |f: Focus| {
+        focus_tags(f)
+            .iter()
+            .copied()
+            .find(|t| deltas.contains_key(t))
+    };
     let stages = match focus {
         Focus::Both => match (pick_tag(Focus::MPlus), pick_tag(Focus::Raid)) {
             (Some(m), Some(r)) if m != r => RankingStages::Both(m, r),
@@ -575,11 +583,7 @@ pub fn build_from_stages(
         .collect();
     for (tag, b) in &baselines {
         if !b.mean.is_finite() || b.mean <= 0.0 {
-            stage_errors.push(format!(
-                "{}: invalid baseline DPS ({})",
-                tag.long(),
-                b.mean
-            ));
+            stage_errors.push(format!("{}: invalid baseline DPS ({})", tag.long(), b.mean));
         }
     }
     let scale_factors: BTreeMap<Tag, BTreeMap<String, f64>> = stages
@@ -874,12 +878,8 @@ fn make_row(
         info = i;
     } else if items.len() > 1 {
         let lname_combo = name.to_lowercase();
-        let all_trinkets = items
-            .iter()
-            .all(|i| slot_group(&i.slot) == "trinket");
-        let all_rings = items
-            .iter()
-            .all(|i| slot_group(&i.slot) == "finger");
+        let all_trinkets = items.iter().all(|i| slot_group(&i.slot) == "trinket");
+        let all_rings = items.iter().all(|i| slot_group(&i.slot) == "finger");
         title = label.clone().unwrap_or_else(|| {
             if lname_combo.starts_with("owned_pair_") || lname_combo.starts_with("bag_pair_") {
                 if all_trinkets {
@@ -1332,7 +1332,11 @@ mod tests {
         assert_eq!(sw[1].0, "Mastery");
 
         // Gear override row resolved with ItemDb + slot + farm source
-        let gear_row = rep.rows.iter().find(|r| r.name == "ring_swap_raidbots").unwrap();
+        let gear_row = rep
+            .rows
+            .iter()
+            .find(|r| r.name == "ring_swap_raidbots")
+            .unwrap();
         assert!(gear_row.mapped);
         assert_eq!(gear_row.title, "Charged Sandstone Band");
         assert_eq!(gear_row.slot.as_deref(), Some("finger1"));
@@ -1344,7 +1348,11 @@ mod tests {
         assert_eq!(farms[0].name, "Temple");
 
         // Unmapped row preserves upstream mean_stddev uncertainty and flags unavailable detail
-        let unmapped = rep.rows.iter().find(|r| r.name == "unmapped_plain_set").unwrap();
+        let unmapped = rep
+            .rows
+            .iter()
+            .find(|r| r.name == "unmapped_plain_set")
+            .unwrap();
         assert!(!unmapped.mapped);
         assert!(unmapped.subtitle.contains("Unmapped"));
         assert!(unmapped.score.unwrap().err > 0.0);
@@ -1403,7 +1411,12 @@ mod tests {
         );
         assert_eq!(t_rep.kind, RunKind::Talents);
         assert_eq!(t_rep.rows.len(), 2);
-        assert!(t_rep.rows.iter().all(|r| r.origin == Origin::Talent && r.mapped));
+        assert!(
+            t_rep
+                .rows
+                .iter()
+                .all(|r| r.origin == Origin::Talent && r.mapped)
+        );
         assert_eq!(
             t_rep.rows[0].talents.as_deref(),
             Some("CUQA5HmDzx68KWyrW_AOE")
@@ -1466,7 +1479,16 @@ mod tests {
                 meta: None,
                 modified: SystemTime::UNIX_EPOCH,
             };
-            build_from_stages(&run, &stages, &[], &Context { db: &db, inputs: &inputs }, Focus::Raid)
+            build_from_stages(
+                &run,
+                &stages,
+                &[],
+                &Context {
+                    db: &db,
+                    inputs: &inputs,
+                },
+                Focus::Raid,
+            )
         };
 
         let rep_a = make_report("run_a");
@@ -1569,10 +1591,18 @@ mod tests {
         use std::time::SystemTime;
 
         // Non-finite Delta values must always be treated as noise and never real_gain.
-        let nan_d = Delta { pct: f64::NAN, err: 0.1, dps: 0.0 };
+        let nan_d = Delta {
+            pct: f64::NAN,
+            err: 0.1,
+            dps: 0.0,
+        };
         assert!(nan_d.noise());
         assert!(!nan_d.real_gain());
-        let inf_d = Delta { pct: f64::INFINITY, err: 0.1, dps: f64::INFINITY };
+        let inf_d = Delta {
+            pct: f64::INFINITY,
+            err: 0.1,
+            dps: f64::INFINITY,
+        };
         assert!(inf_d.noise());
         assert!(!inf_d.real_gain());
 
@@ -1608,12 +1638,21 @@ mod tests {
             &run,
             &stages,
             &[],
-            &Context { db: &db, inputs: &inputs },
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
             Focus::Raid,
         );
-        assert!(!rep.rows[0].real_gain(), "non-finite delta must not be a real gain");
         assert!(
-            rep.rows[0].deltas.values().all(|d| d.pct.is_finite() && d.err.is_finite()),
+            !rep.rows[0].real_gain(),
+            "non-finite delta must not be a real gain"
+        );
+        assert!(
+            rep.rows[0]
+                .deltas
+                .values()
+                .all(|d| d.pct.is_finite() && d.err.is_finite()),
             "deltas must never contain non-finite floats: {:?}",
             rep.rows[0].deltas
         );

@@ -2,6 +2,12 @@
 
 All notable changes to **Nem Sim Coach** are documented in this file.
 
+## [0.7.4] - 2026-12-25
+
+### Release Hardening & Quality
+- Hardened Windows and macOS release binaries with scrubbed PDB and local paths, fat LTO, and Windows static CRT (`+crt-static`, removing the `VCRUNTIME140.dll` runtime dependency).
+- Added POSIX PID overflow validation (`i32::try_from`), a thread-safe `AtomicBool` screenshot flag, safe `Option` matching, and expanded CLI and headless UI test coverage.
+
 ## [0.7.3] - 2026-12-24
 
 ### Architecture & Engine

@@ -108,11 +108,7 @@ impl<'a> LoadingGuard<'a> {
         }
     }
 
-    fn finish_with(
-        mut self,
-        stamp: Option<RbDirStamp>,
-        catalog: Option<Arc<RaidbotsCatalog>>,
-    ) {
+    fn finish_with(mut self, stamp: Option<RbDirStamp>, catalog: Option<Arc<RaidbotsCatalog>>) {
         let (lock, cvar) = self.shared;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.loading = false;
@@ -238,7 +234,12 @@ impl ReloadHandle {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_loading_for_test(&self, loading: bool, stamp: Option<RbDirStamp>, catalog: Option<Arc<RaidbotsCatalog>>) {
+    pub(crate) fn set_loading_for_test(
+        &self,
+        loading: bool,
+        stamp: Option<RbDirStamp>,
+        catalog: Option<Arc<RaidbotsCatalog>>,
+    ) {
         let (lock, cvar) = &*self.shared_catalog;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.loading = loading;
@@ -275,8 +276,12 @@ fn file_stamp(p: &Path) -> FileStamp {
 
 fn optional_file_stamp(p: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(p).ok()?;
-    meta.is_file()
-        .then(|| (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len()))
+    meta.is_file().then(|| {
+        (
+            meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            meta.len(),
+        )
+    })
 }
 
 fn stages_stamp(run: &Run) -> Vec<(Tag, FileStamp)> {
@@ -405,7 +410,8 @@ impl LoaderState {
 
         // Prune stale cache entries for deleted runs, characters, or directories.
         self.cache.retain(|k, _| current_keys.contains_key(k));
-        self.stages_cache.retain(|k, _| current_keys.contains_key(k));
+        self.stages_cache
+            .retain(|k, _| current_keys.contains_key(k));
         let active_chars: HashSet<&str> = chars.iter().map(|c| c.key.as_str()).collect();
         self.db_by_char
             .retain(|k, _| active_chars.contains(k.as_str()));
@@ -830,7 +836,11 @@ pub fn macos_fallback_roots(home: Option<&OsStr>) -> Vec<PathBuf> {
     out
 }
 
-fn find_root_in(arg: Option<PathBuf>, starts: &[PathBuf], fallbacks: &[PathBuf]) -> Option<PathBuf> {
+fn find_root_in(
+    arg: Option<PathBuf>,
+    starts: &[PathBuf],
+    fallbacks: &[PathBuf],
+) -> Option<PathBuf> {
     if let Some(a) = arg {
         return Some(a);
     }
@@ -966,22 +976,31 @@ mod tests {
 
     #[test]
     fn find_root_checks_explicit_arg_then_ancestors_then_fallbacks() {
-        let base = std::env::temp_dir().join(format!(
-            "nem_sim_coach_root_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("nem_sim_coach_root_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let fallback_root = base.join("Library").join("Application Support").join("NemSimCoach");
+        let fallback_root = base
+            .join("Library")
+            .join("Application Support")
+            .join("NemSimCoach");
         let raidbots_dir = fallback_root.join("shared").join("raidbots");
         std::fs::create_dir_all(&raidbots_dir).unwrap();
 
         let explicit = PathBuf::from("/explicit/root");
         assert_eq!(
-            find_root_in(Some(explicit.clone()), &[], std::slice::from_ref(&fallback_root)),
+            find_root_in(
+                Some(explicit.clone()),
+                &[],
+                std::slice::from_ref(&fallback_root)
+            ),
             Some(explicit)
         );
 
-        let unrelated = base.join("Applications").join("Nem Sim Coach.app").join("Contents").join("MacOS");
+        let unrelated = base
+            .join("Applications")
+            .join("Nem Sim Coach.app")
+            .join("Contents")
+            .join("MacOS");
         assert_eq!(
             find_root_in(None, &[unrelated], std::slice::from_ref(&fallback_root)),
             Some(fallback_root.clone())
@@ -1011,12 +1030,14 @@ mod tests {
 
     #[test]
     fn s9_loader_skips_unchanged_emits_on_delete_and_prunes_cache() {
-        let root = std::env::temp_dir().join(format!(
-            "nem_sim_coach_s9_loader_{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("nem_sim_coach_s9_loader_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let out_dir = root.join("rogue").join("subtlety_nem").join("sims").join("out");
+        let out_dir = root
+            .join("rogue")
+            .join("subtlety_nem")
+            .join("sims")
+            .join("out");
         let run_a = out_dir.join("runa_1t.json");
         let run_b = out_dir.join("runb_1t.json");
         write_sample_stage(&run_a, "Nem", "Subtlety Rogue", 100_000.0);
@@ -1055,13 +1076,23 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         write_sample_stage(
-            &root.join("mage").join("frost_alice").join("sims").join("out").join("scan_1t.json"),
+            &root
+                .join("mage")
+                .join("frost_alice")
+                .join("sims")
+                .join("out")
+                .join("scan_1t.json"),
             "Alice",
             "Frost Mage",
             120_000.0,
         );
         write_sample_stage(
-            &root.join("deathknight").join("frost_alice").join("sims").join("out").join("scan_1t.json"),
+            &root
+                .join("deathknight")
+                .join("frost_alice")
+                .join("sims")
+                .join("out")
+                .join("scan_1t.json"),
             "Alice",
             "Frost Death Knight",
             220_000.0,
@@ -1123,7 +1154,10 @@ mod tests {
         // Overwrite with different-sized content AND restore the exact same mtime.
         // Without file length in the stamp, LoaderState misses this update.
         write_sample_stage(&stage_path, "Nem", "Subtlety Rogue", 123_456_789.0);
-        let f = std::fs::OpenOptions::new().write(true).open(&stage_path).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stage_path)
+            .unwrap();
         f.set_modified(orig_mtime).unwrap();
         drop(f);
 
@@ -1137,7 +1171,9 @@ mod tests {
 
         // Corrupting the stage file must surface stage_errors cleanly without panicking.
         std::fs::write(&stage_path, "{ truncated json").unwrap();
-        let snap3 = loader.poll_once(&root, true).expect("snapshot after corruption");
+        let snap3 = loader
+            .poll_once(&root, true)
+            .expect("snapshot after corruption");
         assert!(!snap3.chars[0].runs[0].report.stage_errors.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1145,10 +1181,8 @@ mod tests {
 
     #[test]
     fn stages_cache_reuses_parsed_stages_across_raidbots_reload_and_prunes_on_delete() {
-        let root = std::env::temp_dir().join(format!(
-            "nem_sim_coach_stages_cache_{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("nem_sim_coach_stages_cache_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let stage_path = root
             .join("rogue")
@@ -1225,7 +1259,11 @@ mod tests {
         .unwrap();
         let simc_path = sims_dir.join("scan.simc");
         let cand_path = sims_dir.join("candidates.json");
-        std::fs::write(&simc_path, "profileset.\"ring_candidate\"+=finger1=,id=158366,ilevel=334\n").unwrap();
+        std::fs::write(
+            &simc_path,
+            "profileset.\"ring_candidate\"+=finger1=,id=158366,ilevel=334\n",
+        )
+        .unwrap();
         std::fs::write(
             &cand_path,
             r#"[{"id":158366,"name":"Ring V1","source":"M+","boss":"Temple / Galvazzt"}]"#,
@@ -1245,7 +1283,10 @@ mod tests {
         let snap2 = loader
             .poll_once(&root, false)
             .expect("candidates.json edit must trigger snapshot");
-        assert_eq!(snap2.chars[0].runs[0].report.rows[0].title, "Ring Version Two");
+        assert_eq!(
+            snap2.chars[0].runs[0].report.rows[0].title,
+            "Ring Version Two"
+        );
 
         // 2. Editing .simc alone triggers reload without touching the stage JSON.
         std::fs::write(
@@ -1261,7 +1302,9 @@ mod tests {
         // 3. Parse error in candidates.json is NEVER cached as empty and recovers automatically.
         std::fs::write(&cand_path, "{ broken json").unwrap();
         let broken_mtime = std::fs::metadata(&cand_path).unwrap().modified().unwrap();
-        let _snap4 = loader.poll_once(&root, false).expect("corrupt candidates snapshot");
+        let _snap4 = loader
+            .poll_once(&root, false)
+            .expect("corrupt candidates snapshot");
         assert!(loader.failed_candidates.contains("rogue/subtlety_nem"));
         assert!(!loader.db_by_char.contains_key("rogue/subtlety_nem"));
         // Still broken -> no redundant snapshot churn.
@@ -1273,14 +1316,20 @@ mod tests {
             r#"[{"id":158367,"name":"Ring Recovered","source":"M+","boss":"Temple / Boss"}]"#,
         )
         .unwrap();
-        let f = std::fs::OpenOptions::new().write(true).open(&cand_path).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cand_path)
+            .unwrap();
         f.set_modified(broken_mtime).unwrap();
         drop(f);
 
         let snap5 = loader
             .poll_once(&root, false)
             .expect("fixing candidates.json must recover from parse failure");
-        assert_eq!(snap5.chars[0].runs[0].report.rows[0].title, "Ring Recovered");
+        assert_eq!(
+            snap5.chars[0].runs[0].report.rows[0].title,
+            "Ring Recovered"
+        );
         assert!(!loader.failed_candidates.contains("rogue/subtlety_nem"));
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1293,7 +1342,11 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        let out_dir = root.join("rogue").join("subtlety_nem").join("sims").join("out");
+        let out_dir = root
+            .join("rogue")
+            .join("subtlety_nem")
+            .join("sims")
+            .join("out");
         let run_a = out_dir.join("runa_1t.json");
         let run_b = out_dir.join("runb_1t.json");
         write_sample_stage(&run_a, "Nem", "Subtlety Rogue", 100_000.0);
@@ -1331,7 +1384,7 @@ mod tests {
 
     #[test]
     fn f3c_production_loader_claims_loading_slot_deduplicates_concurrent_waiter_and_recovers_from_panic()
-    {
+     {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let root = std::env::temp_dir().join(format!(
@@ -1361,12 +1414,19 @@ mod tests {
             let mut loader = LoaderState::default();
             let (tx, _rx) = channel::<Msg>();
             let ctx = eframe::egui::Context::default();
-            load_raidbots_into_with(&mut loader, &root_loader, &tx, &ctx, &shared_loader, |dir| {
-                parse_calls_loader.fetch_add(1, Ordering::SeqCst);
-                let _ = entered_tx.send(());
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
-                RaidbotsCatalog::from_dir_resilient(dir)
-            })
+            load_raidbots_into_with(
+                &mut loader,
+                &root_loader,
+                &tx,
+                &ctx,
+                &shared_loader,
+                |dir| {
+                    parse_calls_loader.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    RaidbotsCatalog::from_dir_resilient(dir)
+                },
+            )
         });
 
         // Wait until production loader is actively inside the parse critical section.

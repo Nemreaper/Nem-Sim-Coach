@@ -648,7 +648,15 @@ pub fn build_top_gear_combo_pass_with_meta(
             break;
         }
         let mut cur = Vec::with_capacity(k);
-        gen_subsets(0, n, k, max_combos, &mut cur, &mut combos, &combo_is_illegal);
+        gen_subsets(
+            0,
+            n,
+            k,
+            max_combos,
+            &mut cur,
+            &mut combos,
+            &combo_is_illegal,
+        );
     }
     if combos.is_empty() {
         return None;
@@ -965,9 +973,18 @@ neck=,id=251142,gem_id=240983
         let tg =
             generate_simc_input_with_meta(&parsed, SimType::TopGear, None, &empty, None).unwrap();
         assert_eq!(tg.profileset_count, 3);
-        assert!(tg.simc_body.contains("profileset.\"bag_back_0_Speakeasy_Shroud\"+=back="));
-        assert!(tg.simc_body.contains("profileset.\"bag_finger1_1_Signet_of_Testing\"+=finger1="));
-        assert!(tg.simc_body.contains("profileset.\"bag_finger2_1_Signet_of_Testing\"+=finger2="));
+        assert!(
+            tg.simc_body
+                .contains("profileset.\"bag_back_0_Speakeasy_Shroud\"+=back=")
+        );
+        assert!(
+            tg.simc_body
+                .contains("profileset.\"bag_finger1_1_Signet_of_Testing\"+=finger1=")
+        );
+        assert!(
+            tg.simc_body
+                .contains("profileset.\"bag_finger2_1_Signet_of_Testing\"+=finger2=")
+        );
         assert!(tg.meta.iter().all(|m| m.owned));
 
         // Droptimizer with caller-supplied pool
@@ -1037,7 +1054,14 @@ neck=,id=251142,gem_id=240983
         assert!(rt_tg.contains(&"route.simc".to_string()));
         assert!(rt_tg.contains(&"profileset_work_threads=2".to_string()));
         assert!(rt_tg.contains(&"target_error=0.3".to_string()));
-        let rt_sw = build_stage_args(inp, Tag::Route, Some(rf), out, SimType::StatWeights, "rogue");
+        let rt_sw = build_stage_args(
+            inp,
+            Tag::Route,
+            Some(rf),
+            out,
+            SimType::StatWeights,
+            "rogue",
+        );
         assert!(rt_sw.contains(&"calculate_scale_factors=1".to_string()));
         assert!(rt_sw.contains(&"iterations=400".to_string()));
     }
@@ -1239,8 +1263,9 @@ off_hand=,id=200006,ilevel=330
         .expect("droptimizer generation should succeed");
 
         assert!(
-            dr.simc_body
-                .contains("profileset.\"drop_head_300001_Plain_Helm\"+=head=,id=300001,ilevel=334\n")
+            dr.simc_body.contains(
+                "profileset.\"drop_head_300001_Plain_Helm\"+=head=,id=300001,ilevel=334\n"
+            )
         );
         assert!(dr.simc_body.contains(
             "profileset.\"drop_chest_300002_Drop_Chest\"+=chest=,id=300002,ilevel=334,enchant_id=7364\n"
@@ -1427,11 +1452,14 @@ trinket2=,id=2002,ilevel=320
              # main_hand=,id=700003,ilevel=334\n",
         )
         .unwrap();
-        let tg_dk =
-            generate_simc_input_with_meta(&dk_dw, SimType::TopGear, None, &item_meta, None)
-                .unwrap();
+        let tg_dk = generate_simc_input_with_meta(&dk_dw, SimType::TopGear, None, &item_meta, None)
+            .unwrap();
         assert_eq!(tg_dk.profileset_count, 1);
-        assert!(tg_dk.simc_body.contains("+=main_hand=,id=700003,ilevel=334\n"));
+        assert!(
+            tg_dk
+                .simc_body
+                .contains("+=main_hand=,id=700003,ilevel=334\n")
+        );
         assert!(
             tg_dk
                 .simc_body
@@ -1504,20 +1532,18 @@ trinket2=,id=2002,ilevel=320
         assert_eq!(pass2.profileset_count, 2);
         assert!(!pass2.simc_body.contains("main_hand_off_hand"));
         assert!(
-            pass2
+            pass2.simc_body.contains(
+                "profileset.\"combo_1_main_hand_chest\"+=main_hand=,id=700006,ilevel=334\n"
+            ) && pass2
                 .simc_body
-                .contains("profileset.\"combo_1_main_hand_chest\"+=main_hand=,id=700006,ilevel=334\n")
-                && pass2
-                    .simc_body
-                    .contains("profileset.\"combo_1_main_hand_chest\"+=off_hand=empty\n")
+                .contains("profileset.\"combo_1_main_hand_chest\"+=off_hand=empty\n")
         );
         assert!(
-            pass2
+            pass2.simc_body.contains(
+                "profileset.\"combo_2_off_hand_chest\"+=off_hand=,id=700007,ilevel=334\n"
+            ) && !pass2
                 .simc_body
-                .contains("profileset.\"combo_2_off_hand_chest\"+=off_hand=,id=700007,ilevel=334\n")
-                && !pass2
-                    .simc_body
-                    .contains("profileset.\"combo_2_off_hand_chest\"+=off_hand=empty\n")
+                .contains("profileset.\"combo_2_off_hand_chest\"+=off_hand=empty\n")
         );
     }
 
@@ -1583,12 +1609,11 @@ trinket2=,id=2002,ilevel=320
         )
         .expect("expected Staff + Chest Pass 2 combo");
         assert!(
-            pass2
+            pass2.simc_body.contains(
+                "profileset.\"combo_1_main_hand_chest\"+=main_hand=,id=159636,ilevel=334\n"
+            ) && pass2
                 .simc_body
-                .contains("profileset.\"combo_1_main_hand_chest\"+=main_hand=,id=159636,ilevel=334\n")
-                && pass2
-                    .simc_body
-                    .contains("profileset.\"combo_1_main_hand_chest\"+=off_hand=empty\n")
+                .contains("profileset.\"combo_1_main_hand_chest\"+=off_hand=empty\n")
         );
 
         let mage_2h = parse_simc_text(
@@ -1634,7 +1659,11 @@ trinket2=,id=2002,ilevel=320
             None,
         )
         .unwrap();
-        assert!(tg_rogue.simc_body.contains("+=back=,id=999301,ilevel=334\n"));
+        assert!(
+            tg_rogue
+                .simc_body
+                .contains("+=back=,id=999301,ilevel=334\n")
+        );
     }
 
     #[test]
@@ -1655,8 +1684,14 @@ trinket2=,id=2002,ilevel=320
         let inp = Path::new("in.simc");
         let out = Path::new("out.json");
         let rf = Path::new("route.simc");
-        let dh_ds =
-            build_stage_args(inp, Tag::Slice, Some(rf), out, SimType::QuickSim, "demonhunter");
+        let dh_ds = build_stage_args(
+            inp,
+            Tag::Slice,
+            Some(rf),
+            out,
+            SimType::QuickSim,
+            "demonhunter",
+        );
         assert!(dh_ds.contains(&"route.simc".to_string()));
         assert!(dh_ds.contains(&"iterations=200".to_string()));
         assert!(!dh_ds.contains(&"fight_style=DungeonSlice".to_string()));
@@ -1748,16 +1783,19 @@ waist=,id=805004,ilevel=320
         )
         .unwrap();
         assert_eq!(valid.embellishment.as_deref(), Some("arcanoweave_lining"));
-        assert!(valid.to_simc_line().contains(",embellishment=arcanoweave_lining"));
+        assert!(
+            valid
+                .to_simc_line()
+                .contains(",embellishment=arcanoweave_lining")
+        );
         assert_eq!(
             valid.to_item_spec().embellishment.as_deref(),
             Some("arcanoweave_lining")
         );
 
-        let bad_emb = parse_validated_item_line(
-            "wrist=,id=251100,embellishment=UPPER_BAD!$,ilevel=334",
-        )
-        .unwrap();
+        let bad_emb =
+            parse_validated_item_line("wrist=,id=251100,embellishment=UPPER_BAD!$,ilevel=334")
+                .unwrap();
         assert_eq!(bad_emb.embellishment, None);
 
         let empty = HashMap::new();
@@ -1774,7 +1812,11 @@ back=,id=800003,ilevel=320
 # head=,id=800005,ilevel=341,embellishment=prismatic_focusing_iris
 "#;
         let parsed = parse_simc_text(profile).unwrap();
-        assert!(parsed.render_simc().contains(",embellishment=arcanoweave_lining"));
+        assert!(
+            parsed
+                .render_simc()
+                .contains(",embellishment=arcanoweave_lining")
+        );
         let tg =
             generate_simc_input_with_meta(&parsed, SimType::TopGear, None, &empty, None).unwrap();
         assert!(!tg.simc_body.contains("id=800004"));
@@ -1923,15 +1965,31 @@ feet=,id=800007,ilevel=320
             Some(&fury_pool),
         )
         .unwrap();
-        assert!(dr_fury.simc_body.contains("+=main_hand=,id=268213,ilevel=334"));
+        assert!(
+            dr_fury
+                .simc_body
+                .contains("+=main_hand=,id=268213,ilevel=334")
+        );
         assert!(!dr_fury.simc_body.contains("+=off_hand=,id=268213"));
-        assert!(dr_fury.simc_body.contains("+=main_hand=,id=268299,ilevel=334"));
-        assert!(dr_fury.simc_body.contains("+=off_hand=,id=268299,ilevel=334"));
+        assert!(
+            dr_fury
+                .simc_body
+                .contains("+=main_hand=,id=268299,ilevel=334")
+        );
+        assert!(
+            dr_fury
+                .simc_body
+                .contains("+=off_hand=,id=268299,ilevel=334")
+        );
 
         let tg_fury =
             generate_simc_input_with_meta(&fury, SimType::TopGear, None, &item_meta, None).unwrap();
         assert!(!tg_fury.simc_body.contains("+=off_hand=,id=268213"));
-        assert!(tg_fury.simc_body.contains("+=main_hand=,id=268299,ilevel=334"));
+        assert!(
+            tg_fury
+                .simc_body
+                .contains("+=main_hand=,id=268299,ilevel=334")
+        );
 
         let sub = parse_simc_text(
             "rogue=\"Nemreaper\"\nlevel=90\nspec=subtlety\n\
@@ -1974,10 +2032,22 @@ feet=,id=800007,ilevel=320
             Some(&sub_pool),
         )
         .unwrap();
-        assert!(dr_sub.simc_body.contains("+=main_hand=,id=271093,ilevel=334"));
+        assert!(
+            dr_sub
+                .simc_body
+                .contains("+=main_hand=,id=271093,ilevel=334")
+        );
         assert!(!dr_sub.simc_body.contains("+=off_hand=,id=271093"));
-        assert!(dr_sub.simc_body.contains("+=main_hand=,id=271099,ilevel=334"));
-        assert!(dr_sub.simc_body.contains("+=off_hand=,id=271099,ilevel=334"));
+        assert!(
+            dr_sub
+                .simc_body
+                .contains("+=main_hand=,id=271099,ilevel=334")
+        );
+        assert!(
+            dr_sub
+                .simc_body
+                .contains("+=off_hand=,id=271099,ilevel=334")
+        );
     }
 
     #[test]
@@ -2052,9 +2122,8 @@ feet=,id=800007,ilevel=320
         assert!(dr.simc_body.contains("+=trinket1=,id=260235,ilevel=334"));
         assert!(!dr.simc_body.contains("+=trinket2=,id=260235"));
 
-        let tg =
-            generate_simc_input_with_meta(&rogue, SimType::TopGear, None, &item_meta, None)
-                .unwrap();
+        let tg = generate_simc_input_with_meta(&rogue, SimType::TopGear, None, &item_meta, None)
+            .unwrap();
         assert!(tg.simc_body.contains("+=trinket1=,id=260235,ilevel=334"));
         assert!(!tg.simc_body.contains("+=trinket2=,id=260235"));
 
@@ -2071,9 +2140,8 @@ feet=,id=800007,ilevel=320
              # back=,id=900004,ilevel=334\n",
         )
         .unwrap();
-        let tg2 =
-            generate_simc_input_with_meta(&rogue2, SimType::TopGear, None, &item_meta, None)
-                .unwrap();
+        let tg2 = generate_simc_input_with_meta(&rogue2, SimType::TopGear, None, &item_meta, None)
+            .unwrap();
         let stage = crate::simc_json::parse_stage(
             r#"{
                 "version": "1210-01",
@@ -2178,9 +2246,18 @@ neck=,id=268265,gem_id=240983/240984,ilevel=328
             Some(&pool),
         )
         .unwrap();
-        assert!(dr.simc_body.contains("+=head=,id=310001,ilevel=334,gem_id=240983\n"));
-        assert!(dr.simc_body.contains("+=wrist=,id=310002,ilevel=334,gem_id=240983\n"));
-        assert!(dr.simc_body.contains("+=waist=,id=310003,ilevel=334,gems=150crit\n"));
+        assert!(
+            dr.simc_body
+                .contains("+=head=,id=310001,ilevel=334,gem_id=240983\n")
+        );
+        assert!(
+            dr.simc_body
+                .contains("+=wrist=,id=310002,ilevel=334,gem_id=240983\n")
+        );
+        assert!(
+            dr.simc_body
+                .contains("+=waist=,id=310003,ilevel=334,gems=150crit\n")
+        );
         assert!(
             dr.simc_body
                 .contains("+=neck=,id=268265,ilevel=334,gem_id=240983/240984\n")
@@ -2252,11 +2329,23 @@ neck=,id=268265,gem_id=240983/240984,ilevel=328
         let input = Path::new(r"C:\Users\José A=B\My Sims\run_1.simc");
         let route = Path::new(r"C:\Users\José A=B\My Sims\route=m+.simc");
         let out = Path::new(r"C:\Users\José A=B\My Sims\out_rt.json");
-        let args =
-            build_stage_args(input, Tag::Route, Some(route), out, SimType::QuickSim, "rogue");
+        let args = build_stage_args(
+            input,
+            Tag::Route,
+            Some(route),
+            out,
+            SimType::QuickSim,
+            "rogue",
+        );
         assert_eq!(args[0], format!("input={}", input.to_string_lossy()));
-        assert!(args.iter().any(|a| a == &format!("input={}", route.to_string_lossy())));
-        assert!(args.iter().any(|a| a == &format!("json2={}", out.to_string_lossy())));
+        assert!(
+            args.iter()
+                .any(|a| a == &format!("input={}", route.to_string_lossy()))
+        );
+        assert!(
+            args.iter()
+                .any(|a| a == &format!("json2={}", out.to_string_lossy()))
+        );
     }
 
     #[test]

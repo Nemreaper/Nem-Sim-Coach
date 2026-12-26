@@ -66,38 +66,26 @@ where
         let b_txt = match fs::read_to_string(base_path) {
             Ok(t) => t,
             Err(e) => {
-                return Pass2MergeResult::Failed(format!(
-                    "read Pass 1 stage {}: {e}",
-                    tag.long()
-                ));
+                return Pass2MergeResult::Failed(format!("read Pass 1 stage {}: {e}", tag.long()));
             }
         };
         let e_txt = match fs::read_to_string(combo_path) {
             Ok(t) => t,
             Err(e) => {
-                return Pass2MergeResult::Failed(format!(
-                    "read Pass 2 stage {}: {e}",
-                    tag.long()
-                ));
+                return Pass2MergeResult::Failed(format!("read Pass 2 stage {}: {e}", tag.long()));
             }
         };
         let merged = match merge_stage_json_profilesets(&b_txt, &e_txt) {
             Ok(m) => m,
             Err(e) => {
-                return Pass2MergeResult::Failed(format!(
-                    "merge Pass 2 stage {}: {e}",
-                    tag.long()
-                ));
+                return Pass2MergeResult::Failed(format!("merge Pass 2 stage {}: {e}", tag.long()));
             }
         };
         if is_cancelled_fn() {
             return Pass2MergeResult::Cancelled;
         }
         if let Err(e) = write_atomic_bytes(&merged_dst, merged.as_bytes()) {
-            return Pass2MergeResult::Failed(format!(
-                "write merged stage {}: {e}",
-                tag.long()
-            ));
+            return Pass2MergeResult::Failed(format!("write merged stage {}: {e}", tag.long()));
         }
         merged_paths.insert(tag, merged_dst);
     }
@@ -213,6 +201,8 @@ pub(crate) mod win_job {
         peak_job_memory_used: usize,
     }
 
+    // SAFETY: Standard Win32 `kernel32` Job Object and handle management APIs (`CreateJobObjectW`,
+    // `SetInformationJobObject`, `AssignProcessToJobObject`, `CloseHandle`).
     unsafe extern "system" {
         fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
         fn SetInformationJobObject(
@@ -415,10 +405,7 @@ impl Drop for SimJobHandle {
     }
 }
 
-pub fn start_local_sim(
-    req: SimRequest,
-    on_update: impl Fn() + Send + 'static,
-) -> SimJobHandle {
+pub fn start_local_sim(req: SimRequest, on_update: impl Fn() + Send + 'static) -> SimJobHandle {
     let (tx, rx) = channel();
     let state = Arc::new(Mutex::new(RunnerChildState::default()));
 
@@ -712,10 +699,7 @@ enum CatalogResolve {
 /// so Top Gear never skips unique-equipped / embellishment limits while the 53 MB catalog loads,
 /// and still enforces `rb_equippable-items.json` item metadata even if `rb_instances.json` is
 /// missing or unparseable.
-fn resolve_catalog_for_sim(
-    req: &SimRequest,
-    state: &Mutex<RunnerChildState>,
-) -> CatalogResolve {
+fn resolve_catalog_for_sim(req: &SimRequest, state: &Mutex<RunnerChildState>) -> CatalogResolve {
     if !matches!(req.sim_type, SimType::TopGear | SimType::Droptimizer) {
         return CatalogResolve::Ready(None);
     }
@@ -899,7 +883,11 @@ fn run_local_sim(
         "Prepared {} run ({} profileset{}, {} stage{})",
         req.sim_type.label(),
         generated.profileset_count,
-        if generated.profileset_count == 1 { "" } else { "s" },
+        if generated.profileset_count == 1 {
+            ""
+        } else {
+            "s"
+        },
         stages.len(),
         if stages.len() == 1 { "" } else { "s" },
     )];
@@ -1009,7 +997,11 @@ fn run_local_sim(
             log_lines.push(format!(
                 "Pass 2: evaluating {} Top Gear multi-slot combination{}",
                 combo_gen.profileset_count,
-                if combo_gen.profileset_count == 1 { "" } else { "s" }
+                if combo_gen.profileset_count == 1 {
+                    ""
+                } else {
+                    "s"
+                }
             ));
             let combo_input = staging_dir.join(format!("{run_id}_combos.simc"));
             if let Err(e) = fs::write(&combo_input, &combo_gen.simc_body) {
@@ -1082,8 +1074,9 @@ fn run_local_sim(
                         || is_cancelled(state),
                     ) {
                         Pass2MergeResult::Merged => {
-                            if let Some(pos) =
-                                combo_gen.simc_body.find("# Nem Sim Coach — Top Gear (Pass 2")
+                            if let Some(pos) = combo_gen
+                                .simc_body
+                                .find("# Nem Sim Coach — Top Gear (Pass 2")
                             {
                                 generated.simc_body.push('\n');
                                 generated.simc_body.push_str(&combo_gen.simc_body[pos..]);
@@ -1240,10 +1233,9 @@ neck=,id=251142,gem_id=240983
 
     #[test]
     fn sim3_run_local_sim_preflight_blocks_healer_before_spawn() {
-        let healer = parse_simc_text(
-            "priest=\"Mercy\"\nlevel=90\nspec=holy\nhead=,id=100,ilevel=330\n",
-        )
-        .unwrap();
+        let healer =
+            parse_simc_text("priest=\"Mercy\"\nlevel=90\nspec=holy\nhead=,id=100,ilevel=330\n")
+                .unwrap();
         let (tx, rx) = channel();
         let state = Arc::new(Mutex::new(RunnerChildState::default()));
         run_local_sim(
@@ -1326,7 +1318,10 @@ neck=,id=251142,gem_id=240983
         // Top Gear sim thread waits for the in-flight catalog load and gets the exact shared Arc!
         let resolved1 = match resolve_catalog_for_sim(&req, &state) {
             CatalogResolve::Ready(Some(cat)) => cat,
-            other => panic!("expected Ready(Some), got {}", matches!(other, CatalogResolve::Ready(None))),
+            other => panic!(
+                "expected Ready(Some), got {}",
+                matches!(other, CatalogResolve::Ready(None))
+            ),
         };
         loader_thread.join().unwrap();
         let from_handle = reload.raidbots_catalog().unwrap();
@@ -1379,7 +1374,11 @@ neck=,id=251142,gem_id=240983
             };
             let handle = start_local_sim(req, || {});
             loop {
-                match handle.rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap() {
+                match handle
+                    .rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap()
+                {
                     SimMsg::Progress { .. } => continue,
                     terminal => return terminal,
                 }
@@ -1447,7 +1446,10 @@ neck=,id=251142,gem_id=240983
                 ],
             )
         } else {
-            (Path::new("sh"), vec!["-c".into(), "sleep 5 & sleep 5".into()])
+            (
+                Path::new("sh"),
+                vec!["-c".into(), "sleep 5 & sleep 5".into()],
+            )
         };
 
         let state = Arc::new(Mutex::new(RunnerChildState::default()));
@@ -1571,13 +1573,10 @@ neck=,id=251142,gem_id=240983
         combos.insert(Tag::T5, c2_t5);
 
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let res = merge_pass2_staged_outputs_cancellable(
-            &stage_dir,
-            "run",
-            &mut staged,
-            &combos,
-            || calls.fetch_add(1, Ordering::Relaxed) >= 2,
-        );
+        let res =
+            merge_pass2_staged_outputs_cancellable(&stage_dir, "run", &mut staged, &combos, || {
+                calls.fetch_add(1, Ordering::Relaxed) >= 2
+            });
         assert_eq!(res, Pass2MergeResult::Cancelled);
         assert_eq!(staged.get(&Tag::T1), Some(&p1_t1));
 

@@ -60,14 +60,8 @@ pub fn overview(app: &mut App, ui: &mut Ui, body: Rect) {
             .filter_map(|r| {
                 let top = rank::best_row(&r.report)?;
                 let pct = top.score?.pct;
-                (pct > shown_best + 0.05).then(|| {
-                    (
-                        r.run.id.clone(),
-                        ymd(r.run.modified),
-                        pct,
-                        r.report.kind,
-                    )
-                })
+                (pct > shown_best + 0.05)
+                    .then(|| (r.run.id.clone(), ymd(r.run.modified), pct, r.report.kind))
             })
             .max_by(|a, b| a.2.total_cmp(&b.2))
     });
@@ -174,7 +168,15 @@ fn stat_weights_bar(ui: &mut Ui, r: Rect, stage_label: &str, weights: &[(String,
         .join("  ·  ");
     let vx = hx + hw + 18.0;
     let vw = (stage_r.left() - vx - 12.0).max(80.0);
-    text_at(p, pos2(vx, cy), Align2::LEFT_CENTER, &summary, mono(13.0), INK, vw);
+    text_at(
+        p,
+        pos2(vx, cy),
+        Align2::LEFT_CENTER,
+        &summary,
+        mono(13.0),
+        INK,
+        vw,
+    );
 }
 
 fn no_gear(ui: &mut Ui, body: Rect) {
@@ -253,19 +255,33 @@ fn hero_card(
         .and_then(|x| x.score)
         .map(|s| s.pct)
         .unwrap_or(f64::NEG_INFINITY);
-    let talent_wins = tal_top.is_some() && tal_pct > gear_pct;
-    let has_action = talent_wins || gear_top.is_some();
+    enum HeroChoice<'a> {
+        Talent {
+            run: &'a crate::model::RunData,
+            row: &'a Row,
+        },
+        Gear {
+            row: &'a Row,
+        },
+    }
 
-    if has_action {
+    let choice = match (tal_run.zip(tal_top), gear_top) {
+        (Some((tr, trow)), _) if tal_pct > gear_pct => {
+            Some(HeroChoice::Talent { run: tr, row: trow })
+        }
+        (_, Some(grow)) => Some(HeroChoice::Gear { row: grow }),
+        _ => None,
+    };
+
+    if choice.is_some() {
         hot_card(&p, r);
     } else {
         card(&p, r);
     }
     let x = r.left() + 20.0;
-    let active_rep = if talent_wins {
-        &tal_run.unwrap().report
-    } else {
-        gear_rep
+    let active_rep = match &choice {
+        Some(HeroChoice::Talent { run, .. }) => &run.report,
+        _ => gear_rep,
     };
     let all_tiles = cols(active_rep);
     let compact = r.width() < 900.0;
@@ -289,7 +305,7 @@ fn hero_card(
     let tiles_w = tiles.len() as f32 * (tile_w + 8.0);
     let text_w = (r.width() - 40.0 - tiles_w - 16.0).max(200.0);
 
-    if !has_action {
+    let Some(choice) = choice else {
         text_at(
             &p,
             pos2(x, r.top() + 22.0),
@@ -329,291 +345,306 @@ fn hero_card(
             )],
         );
         return;
-    }
+    };
 
     let b = badge(&p, pos2(x, r.top() + 18.0), "#1 ACTION");
-    let hero_row: &Row;
     let eyebrow_font = display(if compact { 11.5 } else { 12.5 });
     let eyebrow_spacing = if compact { 0.5 } else { 1.1 };
-    if talent_wins {
-        let tr = tal_run.unwrap();
-        let row = tal_top.unwrap();
-        hero_row = row;
-        let eyebrow = if compact {
-            format!(
-                "TALENTS · {} · {}",
-                tr.run.id.to_uppercase(),
-                ymd(tr.run.modified)
-            )
-        } else {
-            format!(
-                "TALENT SWAP · {} · {}",
-                tr.run.id.to_uppercase(),
-                ymd(tr.run.modified)
-            )
-        };
-        let ey_g = {
-            let mut j = job(&eyebrow, eyebrow_font, ORANGE, eyebrow_spacing);
-            j.wrap.max_width = (text_w - b.width() - 10.0).max(60.0);
-            j.wrap.break_anywhere = true;
-            j.wrap.overflow_character = Some('…');
-            p.layout_job(j)
-        };
-        p.galley(
-            pos2(b.right() + 10.0, b.center().y - ey_g.size().y / 2.0),
-            ey_g,
-            ORANGE,
-        );
-        let title = format!("Switch to {}", row.title);
-        let copy_reserve = if row.talents.is_some() { 108.0 } else { 0.0 };
-        let title_r = text_at(
-            &p,
-            pos2(x, r.top() + 50.0),
-            Align2::LEFT_TOP,
-            &title,
-            display(if compact { 21.5 } else { 26.0 }),
-            INK,
-            (text_w - copy_reserve).max(140.0),
-        );
-        if let Some(ts) = &row.talents {
-            let bx = (title_r.right() + 12.0).min(x + text_w - 96.0);
-            let br = Rect::from_min_size(pos2(bx, title_r.center().y - 13.0), vec2(96.0, 26.0));
-            let resp = ui
-                .interact(
-                    br,
-                    ui.scope_id().with("hero-copy-tal"),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Copy recommended talent import string");
-            p.rect_filled(br, 4.0, if resp.hovered() { ORANGE_HI } else { ORANGE });
-            if resp.has_focus() {
-                focus_ring(&p, br, 4.0);
-            }
-            p.text(
-                br.center(),
-                Align2::CENTER_CENTER,
-                "COPY BUILD",
-                monob(11.5),
-                BG,
-            );
-            if resp.clicked() {
-                *copied_tal = Some((row.title.clone(), ts.clone()));
-            }
-        }
-        // Detail line: clearly separate the talent sim from the gear run (never add gains).
-        let mut parts: Vec<(String, egui::FontId, egui::Color32)> = Vec::new();
-        if let Some(gr) = gear_top {
-            let (_, gtitle) = action_words(gr);
-            let gpct = gr.score.map(|s| gain_text(s.pct)).unwrap_or_default();
-            parts.push((
+    let hero_row: &Row = match choice {
+        HeroChoice::Talent { run: tr, row } => {
+            let eyebrow = if compact {
                 format!(
-                    "Gear run ({} · {}): ",
-                    gear_run.run.id,
-                    ymd(gear_run.run.modified)
-                ),
-                bf(13.5),
-                INK2,
-            ));
-            parts.push((gtitle, semi(13.5), INK));
-            if !gpct.is_empty() {
-                parts.push((format!(" ({gpct})."), monob(13.0), WIN));
-            }
-        } else {
-            parts.push((
-                format!(
-                    "Free in-game loadout switch from {} ({}).",
-                    tr.run.id,
+                    "TALENTS · {} · {}",
+                    tr.run.id.to_uppercase(),
                     ymd(tr.run.modified)
-                ),
-                bf(13.5),
-                INK2,
-            ));
-        }
-        let refs: Vec<(&str, egui::FontId, egui::Color32)> = parts
-            .iter()
-            .map(|(a, b, c)| (a.as_str(), b.clone(), *c))
-            .collect();
-        let dh = paragraph(&p, pos2(x, r.top() + 88.0), text_w, &refs);
-        if let Some((nid, ndate, npct, nkind)) = newer_better {
-            let prefix = if ndate == &ymd(gear_run.run.modified) {
-                "Other run"
+                )
             } else {
-                "Newer run"
-            };
-            let link_txt = format!(
-                "{prefix} {nid} ({ndate}) tested {} — Open →",
-                gain_text(*npct)
-            );
-            let ly = (r.top() + 92.0 + dh).min(r.bottom() - 22.0);
-            let lr = text_at(&p, pos2(x, ly), Align2::LEFT_TOP, &link_txt, semi(12.5), INFO, text_w);
-            let lresp = ui
-                .interact(
-                    lr.expand2(vec2(2.0, 2.0)),
-                    ui.scope_id().with("hero-open-newer"),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Switch to this newer run (separate baseline, not summed)");
-            if lresp.has_focus() {
-                focus_ring(&p, lr, 2.0);
-            }
-            if lresp.clicked() {
-                *open_newer = Some((nid.clone(), *nkind));
-            }
-        }
-    } else {
-        let row = gear_top.unwrap();
-        hero_row = row;
-        let (eyebrow_base, title) = action_words(row);
-        let eyebrow = format!(
-            "{eyebrow_base} · {} · {}",
-            gear_run.run.id.to_uppercase(),
-            ymd(gear_run.run.modified)
-        );
-        let ey_g = {
-            let mut j = job(&eyebrow, eyebrow_font, ORANGE, eyebrow_spacing);
-            j.wrap.max_width = (text_w - b.width() - 10.0).max(60.0);
-            j.wrap.break_anywhere = true;
-            j.wrap.overflow_character = Some('…');
-            p.layout_job(j)
-        };
-        p.galley(
-            pos2(b.right() + 10.0, b.center().y - ey_g.size().y / 2.0),
-            ey_g,
-            ORANGE,
-        );
-        let copy_reserve = if row.talents.is_some() { 108.0 } else { 0.0 };
-        let title_r = text_at(
-            &p,
-            pos2(x, r.top() + 50.0),
-            Align2::LEFT_TOP,
-            &title,
-            display(if compact { 21.5 } else { 26.0 }),
-            INK,
-            (text_w - copy_reserve).max(140.0),
-        );
-        if let Some(ts) = &row.talents {
-            let bx = (title_r.right() + 12.0).min(x + text_w - 96.0);
-            let br = Rect::from_min_size(pos2(bx, title_r.center().y - 13.0), vec2(96.0, 26.0));
-            let resp = ui
-                .interact(
-                    br,
-                    ui.scope_id().with("hero-copy-tal"),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Copy talent import string from this row");
-            p.rect_filled(br, 4.0, if resp.hovered() { ORANGE_HI } else { ORANGE });
-            if resp.has_focus() {
-                focus_ring(&p, br, 4.0);
-            }
-            p.text(
-                br.center(),
-                Align2::CENTER_CENTER,
-                "COPY BUILD",
-                monob(11.5),
-                BG,
-            );
-            if resp.clicked() {
-                *copied_tal = Some((row.title.clone(), ts.clone()));
-            }
-        }
-        // Detail sentence: slot and what it replaces, then next farm or hidden-stage loss note.
-        let mut parts: Vec<(String, egui::FontId, egui::Color32)> = Vec::new();
-        let mut first = String::new();
-        if let Some(s) = &row.slot {
-            first.push_str(&slot_label(s));
-            if let Some(rep_name) = &row.replaces
-                && rep_name != &row.title
-            {
-                first.push_str(&format!(", replacing {rep_name}"));
-            }
-            first.push_str(". ");
-        } else if !row.subtitle.is_empty() {
-            first.push_str(&format!("{}. ", row.subtitle));
-        }
-        parts.push((first, bf(14.0), INK2));
-        // Surface any real loss on a simmed stage not shown in the compact tile set (e.g., 8T).
-        let hidden_losses: Vec<String> = row
-            .deltas
-            .iter()
-            .filter(|(t, d)| !tiles.contains(t) && !d.noise() && d.pct < 0.0)
-            .map(|(t, d)| format!("{} {}", t.short(), gain_text(d.pct)))
-            .collect();
-        if !hidden_losses.is_empty() {
-            parts.push((
-                format!("Loss on {}. ", hidden_losses.join(", ")),
-                semi(13.5),
-                LOSS,
-            ));
-        } else if let (Some(tr), Some(trow)) = (tal_run, tal_top)
-            && let Some(ts) = trow.score
-        {
-            parts.push((
                 format!(
-                    "Separate talent run ({} · {}): ",
-                    tr.run.id,
+                    "TALENT SWAP · {} · {}",
+                    tr.run.id.to_uppercase(),
                     ymd(tr.run.modified)
-                ),
-                bf(13.5),
-                INK2,
-            ));
-            parts.push((format!("Switch to {}", trow.title), semi(13.5), INK));
-            parts.push((format!(" ({}).", gain_text(ts.pct)), monob(13.0), WIN));
-        } else {
-            let next = farms.iter().find(|f| {
-                f.upgrades > 0
-                    && Some(&f.name) != row.info.as_ref().and_then(|i| i.instance.as_ref())
-            });
-            if let Some(f) = next {
-                parts.push(("Then farm ".into(), bf(14.0), INK2));
-                parts.push((f.name.clone(), semi(14.0), INK));
+                )
+            };
+            let ey_g = {
+                let mut j = job(&eyebrow, eyebrow_font, ORANGE, eyebrow_spacing);
+                j.wrap.max_width = (text_w - b.width() - 10.0).max(60.0);
+                j.wrap.break_anywhere = true;
+                j.wrap.overflow_character = Some('…');
+                p.layout_job(j)
+            };
+            p.galley(
+                pos2(b.right() + 10.0, b.center().y - ey_g.size().y / 2.0),
+                ey_g,
+                ORANGE,
+            );
+            let title = format!("Switch to {}", row.title);
+            let copy_reserve = if row.talents.is_some() { 108.0 } else { 0.0 };
+            let title_r = text_at(
+                &p,
+                pos2(x, r.top() + 50.0),
+                Align2::LEFT_TOP,
+                &title,
+                display(if compact { 21.5 } else { 26.0 }),
+                INK,
+                (text_w - copy_reserve).max(140.0),
+            );
+            if let Some(ts) = &row.talents {
+                let bx = (title_r.right() + 12.0).min(x + text_w - 96.0);
+                let br = Rect::from_min_size(pos2(bx, title_r.center().y - 13.0), vec2(96.0, 26.0));
+                let resp = ui
+                    .interact(
+                        br,
+                        ui.scope_id().with("hero-copy-tal"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Copy recommended talent import string");
+                p.rect_filled(br, 4.0, if resp.hovered() { ORANGE_HI } else { ORANGE });
+                if resp.has_focus() {
+                    focus_ring(&p, br, 4.0);
+                }
+                p.text(
+                    br.center(),
+                    Align2::CENTER_CENTER,
+                    "COPY BUILD",
+                    monob(11.5),
+                    BG,
+                );
+                if resp.clicked() {
+                    *copied_tal = Some((row.title.clone(), ts.clone()));
+                }
+            }
+            // Detail line: clearly separate the talent sim from the gear run (never add gains).
+            let mut parts: Vec<(String, egui::FontId, egui::Color32)> = Vec::new();
+            if let Some(gr) = gear_top {
+                let (_, gtitle) = action_words(gr);
+                let gpct = gr.score.map(|s| gain_text(s.pct)).unwrap_or_default();
                 parts.push((
                     format!(
-                        ": {} upgrade{}, best {}.",
-                        f.upgrades,
-                        if f.upgrades == 1 { "" } else { "s" },
-                        gain_text(f.best)
+                        "Gear run ({} · {}): ",
+                        gear_run.run.id,
+                        ymd(gear_run.run.modified)
                     ),
-                    bf(14.0),
+                    bf(13.5),
+                    INK2,
+                ));
+                parts.push((gtitle, semi(13.5), INK));
+                if !gpct.is_empty() {
+                    parts.push((format!(" ({gpct})."), monob(13.0), WIN));
+                }
+            } else {
+                parts.push((
+                    format!(
+                        "Free in-game loadout switch from {} ({}).",
+                        tr.run.id,
+                        ymd(tr.run.modified)
+                    ),
+                    bf(13.5),
                     INK2,
                 ));
             }
+            let refs: Vec<(&str, egui::FontId, egui::Color32)> = parts
+                .iter()
+                .map(|(a, b, c)| (a.as_str(), b.clone(), *c))
+                .collect();
+            let dh = paragraph(&p, pos2(x, r.top() + 88.0), text_w, &refs);
+            if let Some((nid, ndate, npct, nkind)) = newer_better {
+                let prefix = if ndate == &ymd(gear_run.run.modified) {
+                    "Other run"
+                } else {
+                    "Newer run"
+                };
+                let link_txt = format!(
+                    "{prefix} {nid} ({ndate}) tested {} — Open →",
+                    gain_text(*npct)
+                );
+                let ly = (r.top() + 92.0 + dh).min(r.bottom() - 22.0);
+                let lr = text_at(
+                    &p,
+                    pos2(x, ly),
+                    Align2::LEFT_TOP,
+                    &link_txt,
+                    semi(12.5),
+                    INFO,
+                    text_w,
+                );
+                let lresp = ui
+                    .interact(
+                        lr.expand2(vec2(2.0, 2.0)),
+                        ui.scope_id().with("hero-open-newer"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Switch to this newer run (separate baseline, not summed)");
+                if lresp.has_focus() {
+                    focus_ring(&p, lr, 2.0);
+                }
+                if lresp.clicked() {
+                    *open_newer = Some((nid.clone(), *nkind));
+                }
+            }
+            row
         }
-        let refs: Vec<(&str, egui::FontId, egui::Color32)> = parts
-            .iter()
-            .map(|(a, b, c)| (a.as_str(), b.clone(), *c))
-            .collect();
-        let dh = paragraph(&p, pos2(x, r.top() + 88.0), text_w, &refs);
-        if let Some((nid, ndate, npct, nkind)) = newer_better {
-            let prefix = if ndate == &ymd(gear_run.run.modified) {
-                "Other run"
-            } else {
-                "Newer run"
-            };
-            let link_txt = format!(
-                "{prefix} {nid} ({ndate}) tested {} — Open →",
-                gain_text(*npct)
+        HeroChoice::Gear { row } => {
+            let (eyebrow_base, title) = action_words(row);
+            let eyebrow = format!(
+                "{eyebrow_base} · {} · {}",
+                gear_run.run.id.to_uppercase(),
+                ymd(gear_run.run.modified)
             );
-            let ly = (r.top() + 92.0 + dh).min(r.bottom() - 22.0);
-            let lr = text_at(&p, pos2(x, ly), Align2::LEFT_TOP, &link_txt, semi(12.5), INFO, text_w);
-            let lresp = ui
-                .interact(
-                    lr.expand2(vec2(2.0, 2.0)),
-                    ui.scope_id().with("hero-open-newer"),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Switch to this newer run (separate baseline, not summed)");
-            if lresp.has_focus() {
-                focus_ring(&p, lr, 2.0);
+            let ey_g = {
+                let mut j = job(&eyebrow, eyebrow_font, ORANGE, eyebrow_spacing);
+                j.wrap.max_width = (text_w - b.width() - 10.0).max(60.0);
+                j.wrap.break_anywhere = true;
+                j.wrap.overflow_character = Some('…');
+                p.layout_job(j)
+            };
+            p.galley(
+                pos2(b.right() + 10.0, b.center().y - ey_g.size().y / 2.0),
+                ey_g,
+                ORANGE,
+            );
+            let copy_reserve = if row.talents.is_some() { 108.0 } else { 0.0 };
+            let title_r = text_at(
+                &p,
+                pos2(x, r.top() + 50.0),
+                Align2::LEFT_TOP,
+                &title,
+                display(if compact { 21.5 } else { 26.0 }),
+                INK,
+                (text_w - copy_reserve).max(140.0),
+            );
+            if let Some(ts) = &row.talents {
+                let bx = (title_r.right() + 12.0).min(x + text_w - 96.0);
+                let br = Rect::from_min_size(pos2(bx, title_r.center().y - 13.0), vec2(96.0, 26.0));
+                let resp = ui
+                    .interact(
+                        br,
+                        ui.scope_id().with("hero-copy-tal"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Copy talent import string from this row");
+                p.rect_filled(br, 4.0, if resp.hovered() { ORANGE_HI } else { ORANGE });
+                if resp.has_focus() {
+                    focus_ring(&p, br, 4.0);
+                }
+                p.text(
+                    br.center(),
+                    Align2::CENTER_CENTER,
+                    "COPY BUILD",
+                    monob(11.5),
+                    BG,
+                );
+                if resp.clicked() {
+                    *copied_tal = Some((row.title.clone(), ts.clone()));
+                }
             }
-            if lresp.clicked() {
-                *open_newer = Some((nid.clone(), *nkind));
+            // Detail sentence: slot and what it replaces, then next farm or hidden-stage loss note.
+            let mut parts: Vec<(String, egui::FontId, egui::Color32)> = Vec::new();
+            let mut first = String::new();
+            if let Some(s) = &row.slot {
+                first.push_str(&slot_label(s));
+                if let Some(rep_name) = &row.replaces
+                    && rep_name != &row.title
+                {
+                    first.push_str(&format!(", replacing {rep_name}"));
+                }
+                first.push_str(". ");
+            } else if !row.subtitle.is_empty() {
+                first.push_str(&format!("{}. ", row.subtitle));
             }
+            parts.push((first, bf(14.0), INK2));
+            // Surface any real loss on a simmed stage not shown in the compact tile set (e.g., 8T).
+            let hidden_losses: Vec<String> = row
+                .deltas
+                .iter()
+                .filter(|(t, d)| !tiles.contains(t) && !d.noise() && d.pct < 0.0)
+                .map(|(t, d)| format!("{} {}", t.short(), gain_text(d.pct)))
+                .collect();
+            if !hidden_losses.is_empty() {
+                parts.push((
+                    format!("Loss on {}. ", hidden_losses.join(", ")),
+                    semi(13.5),
+                    LOSS,
+                ));
+            } else if let (Some(tr), Some(trow)) = (tal_run, tal_top)
+                && let Some(ts) = trow.score
+            {
+                parts.push((
+                    format!(
+                        "Separate talent run ({} · {}): ",
+                        tr.run.id,
+                        ymd(tr.run.modified)
+                    ),
+                    bf(13.5),
+                    INK2,
+                ));
+                parts.push((format!("Switch to {}", trow.title), semi(13.5), INK));
+                parts.push((format!(" ({}).", gain_text(ts.pct)), monob(13.0), WIN));
+            } else {
+                let next = farms.iter().find(|f| {
+                    f.upgrades > 0
+                        && Some(&f.name) != row.info.as_ref().and_then(|i| i.instance.as_ref())
+                });
+                if let Some(f) = next {
+                    parts.push(("Then farm ".into(), bf(14.0), INK2));
+                    parts.push((f.name.clone(), semi(14.0), INK));
+                    parts.push((
+                        format!(
+                            ": {} upgrade{}, best {}.",
+                            f.upgrades,
+                            if f.upgrades == 1 { "" } else { "s" },
+                            gain_text(f.best)
+                        ),
+                        bf(14.0),
+                        INK2,
+                    ));
+                }
+            }
+            let refs: Vec<(&str, egui::FontId, egui::Color32)> = parts
+                .iter()
+                .map(|(a, b, c)| (a.as_str(), b.clone(), *c))
+                .collect();
+            let dh = paragraph(&p, pos2(x, r.top() + 88.0), text_w, &refs);
+            if let Some((nid, ndate, npct, nkind)) = newer_better {
+                let prefix = if ndate == &ymd(gear_run.run.modified) {
+                    "Other run"
+                } else {
+                    "Newer run"
+                };
+                let link_txt = format!(
+                    "{prefix} {nid} ({ndate}) tested {} — Open →",
+                    gain_text(*npct)
+                );
+                let ly = (r.top() + 92.0 + dh).min(r.bottom() - 22.0);
+                let lr = text_at(
+                    &p,
+                    pos2(x, ly),
+                    Align2::LEFT_TOP,
+                    &link_txt,
+                    semi(12.5),
+                    INFO,
+                    text_w,
+                );
+                let lresp = ui
+                    .interact(
+                        lr.expand2(vec2(2.0, 2.0)),
+                        ui.scope_id().with("hero-open-newer"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Switch to this newer run (separate baseline, not summed)");
+                if lresp.has_focus() {
+                    focus_ring(&p, lr, 2.0);
+                }
+                if lresp.clicked() {
+                    *open_newer = Some((nid.clone(), *nkind));
+                }
+            }
+            row
         }
-    }
+    };
 
     // Fight-style tiles (responsive label sizing so label and ±err never collide at 1180x720).
     let ftag = focus_tag(active_rep, focus);
@@ -802,8 +833,7 @@ fn gains_table(
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let row_w = ui.available_width().max(200.0);
                 if rows.is_empty() {
-                    let (rr, _) =
-                        ui.allocate_exact_size(vec2(row_w, ROW_H), egui::Sense::hover());
+                    let (rr, _) = ui.allocate_exact_size(vec2(row_w, ROW_H), egui::Sense::hover());
                     text_at(
                         ui.painter(),
                         pos2(item_x, rr.center().y),
@@ -816,8 +846,7 @@ fn gains_table(
                 }
                 for &i in rows {
                     let row = &rep.rows[i];
-                    let (rr, _) =
-                        ui.allocate_exact_size(vec2(row_w, ROW_H), egui::Sense::hover());
+                    let (rr, _) = ui.allocate_exact_size(vec2(row_w, ROW_H), egui::Sense::hover());
                     if !ui.is_rect_visible(rr) {
                         continue;
                     }
@@ -1002,7 +1031,8 @@ fn farm_next(ui: &mut Ui, r: Rect, farms: &[rank::FarmSource]) -> Option<Option<
                 pos2(r.left() + 1.0, y),
                 pos2(r.right() - 1.0, (y + footer_h).min(r.bottom() - 1.0)),
             );
-            let fresp = row_click(ui, fr, "farm-more").on_hover_cursor(egui::CursorIcon::PointingHand);
+            let fresp =
+                row_click(ui, fr, "farm-more").on_hover_cursor(egui::CursorIcon::PointingHand);
             text_at(
                 &p,
                 pos2(r.left() + 16.0, fr.center().y),
@@ -1071,11 +1101,7 @@ fn farm_next(ui: &mut Ui, r: Rect, farms: &[rank::FarmSource]) -> Option<Option<
         let sub = if dim {
             format!("{kind} · 0 upgrades · {} within noise", f.noise)
         } else if compact_farm {
-            format!(
-                "{kind} · {} upg · sum {}",
-                f.upgrades,
-                gain_text(f.sum)
-            )
+            format!("{kind} · {} upg · sum {}", f.upgrades, gain_text(f.sum))
         } else {
             format!(
                 "{kind} · {} upgrade{} · sum {}",
@@ -1668,8 +1694,7 @@ fn talent_table(
                 let row_w = ui.available_width().max(200.0);
                 for &i in rows {
                     let row = &rep.rows[i];
-                    let (rr, _) =
-                        ui.allocate_exact_size(vec2(row_w, ROW_H), egui::Sense::hover());
+                    let (rr, _) = ui.allocate_exact_size(vec2(row_w, ROW_H), egui::Sense::hover());
                     if !ui.is_rect_visible(rr) {
                         continue;
                     }
@@ -1827,8 +1852,7 @@ pub fn runs(app: &mut App, ui: &mut Ui, body: Rect) {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let row_w = ui.available_width().max(200.0);
                 for (i, rd) in ch.runs.iter().enumerate() {
-                    let (rr, _) =
-                        ui.allocate_exact_size(vec2(row_w, 40.0), egui::Sense::hover());
+                    let (rr, _) = ui.allocate_exact_size(vec2(row_w, 40.0), egui::Sense::hover());
                     if !ui.is_rect_visible(rr) {
                         continue;
                     }
@@ -1951,6 +1975,434 @@ pub fn runs(app: &mut App, ui: &mut Ui, body: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{CharData, RunData};
+    use engine::items::ItemInfo;
+    use engine::rank::{Baseline, Delta};
+    use engine::runs::Run;
+    use engine::simc_input::ItemSpec;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    fn run_frame(size: (f32, f32), mut draw_fn: impl FnMut(&mut Ui, Rect)) -> usize {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(size.0, size.1))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(BG))
+                .show(ui, |ui| {
+                    let body =
+                        Rect::from_min_size(pos2(20.0, 60.0), vec2(size.0 - 40.0, size.1 - 80.0));
+                    at(ui, body, |ui| draw_fn(ui, body));
+                });
+        });
+        let shapes = out.shapes.len();
+        out.textures_delta.clear();
+        shapes
+    }
+
+    fn make_item(slot: &str, id: u32) -> ItemSpec {
+        ItemSpec {
+            slot: slot.into(),
+            id,
+            ilevel: Some(334),
+            strict_valid: true,
+            ..Default::default()
+        }
+    }
+
+    fn make_row(
+        name: &str,
+        title: &str,
+        slot: Option<&str>,
+        origin: Origin,
+        item_id: Option<u32>,
+        info: Option<ItemInfo>,
+        (pct_rt, pct_1t, err): (f64, f64, f64),
+    ) -> Row {
+        let mut deltas = BTreeMap::new();
+        deltas.insert(
+            Tag::Route,
+            Delta {
+                pct: pct_rt,
+                err,
+                dps: pct_rt * 10_000.0,
+            },
+        );
+        deltas.insert(
+            Tag::T5,
+            Delta {
+                pct: pct_rt * 0.9,
+                err,
+                dps: pct_rt * 9_000.0,
+            },
+        );
+        deltas.insert(
+            Tag::T1,
+            Delta {
+                pct: pct_1t,
+                err,
+                dps: pct_1t * 8_000.0,
+            },
+        );
+        let score = Some(Delta {
+            pct: pct_rt,
+            err,
+            dps: pct_rt * 10_000.0,
+        });
+        Row {
+            name: name.into(),
+            title: title.into(),
+            subtitle: slot.unwrap_or_default().into(),
+            slot: slot.map(str::to_string),
+            items: match (slot, item_id) {
+                (Some(s), Some(id)) => vec![make_item(s, id)],
+                _ => Vec::new(),
+            },
+            info,
+            origin,
+            talents: (origin == Origin::Talent).then(|| "C4P_SAMPLE_TALENTS".into()),
+            deltas,
+            score,
+            mapped: true,
+            replaces: slot.map(|s| format!("Equipped {s}")),
+            item_id,
+        }
+    }
+
+    fn populated_app() -> App {
+        let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_760_000_000);
+        let mut baselines = BTreeMap::new();
+        baselines.insert(
+            Tag::T1,
+            Baseline {
+                mean: 1_250_000.0,
+                err: 1_100.0,
+            },
+        );
+        baselines.insert(
+            Tag::T5,
+            Baseline {
+                mean: 3_420_000.0,
+                err: 2_800.0,
+            },
+        );
+        baselines.insert(
+            Tag::Route,
+            Baseline {
+                mean: 2_610_000.0,
+                err: 2_100.0,
+            },
+        );
+
+        let mut scale_factors = BTreeMap::new();
+        let mut sf_rt = BTreeMap::new();
+        sf_rt.insert("Mastery".into(), 58.2);
+        sf_rt.insert("Crit".into(), 51.4);
+        sf_rt.insert("Haste".into(), 49.0);
+        sf_rt.insert("Vers".into(), 41.3);
+        scale_factors.insert(Tag::Route, sf_rt.clone());
+        scale_factors.insert(Tag::T1, sf_rt);
+
+        let gear_rows = vec![
+            make_row(
+                "bag_ring",
+                "Band of the Amani Warlord",
+                Some("finger1"),
+                Origin::Owned,
+                Some(251194),
+                Some(ItemInfo {
+                    name: "Band of the Amani Warlord".into(),
+                    kind: SourceKind::Owned,
+                    instance: None,
+                    boss: None,
+                }),
+                (1.85, 1.10, 0.08),
+            ),
+            make_row(
+                "drop_cloak",
+                "Cloak of the Restless Tribes",
+                Some("back"),
+                Origin::Drop,
+                Some(159288),
+                Some(ItemInfo {
+                    name: "Cloak of the Restless Tribes".into(),
+                    kind: SourceKind::Dungeon,
+                    instance: Some("Altar of Fangs".into()),
+                    boss: Some("Hexlord".into()),
+                }),
+                (1.42, 0.65, 0.07),
+            ),
+            make_row(
+                "drop_waist",
+                "Whirling Dervish Sash",
+                Some("waist"),
+                Origin::Drop,
+                Some(159317),
+                Some(ItemInfo {
+                    name: "Whirling Dervish Sash".into(),
+                    kind: SourceKind::Dungeon,
+                    instance: Some("Altar of Fangs".into()),
+                    boss: Some("Final Boss".into()),
+                }),
+                (0.75, 0.40, 0.08),
+            ),
+            make_row(
+                "raid_trinket",
+                "Lustrous Golden Plumage",
+                Some("trinket1"),
+                Origin::Drop,
+                Some(250215),
+                Some(ItemInfo {
+                    name: "Lustrous Golden Plumage".into(),
+                    kind: SourceKind::Raid,
+                    instance: Some("Voidspire".into()),
+                    boss: Some("Sun King".into()),
+                }),
+                (0.05, 0.02, 0.08),
+            ),
+            make_row(
+                "catalyst_legs",
+                "Tier Leggings",
+                Some("legs"),
+                Origin::Catalyst,
+                Some(250300),
+                Some(ItemInfo {
+                    name: "Tier Leggings".into(),
+                    kind: SourceKind::Delves,
+                    instance: Some("Delves".into()),
+                    boss: None,
+                }),
+                (-0.65, -0.45, 0.07),
+            ),
+            make_row(
+                "combo_best",
+                "Cloak + Sash",
+                None,
+                Origin::Combo,
+                None,
+                None,
+                (2.30, 1.40, 0.09),
+            ),
+        ];
+
+        let mut stages = BTreeMap::new();
+        stages.insert(Tag::T1, PathBuf::from("1t.json"));
+        stages.insert(Tag::T5, PathBuf::from("5t.json"));
+        stages.insert(Tag::Route, PathBuf::from("rt.json"));
+
+        let gear_run = Arc::new(RunData {
+            run: Run {
+                id: "scan".into(),
+                dir: PathBuf::from("rogue/sub/sims"),
+                stages: stages.clone(),
+                meta: Some(PathBuf::from("scan_meta.json")),
+                modified: base_time,
+            },
+            report: Report {
+                run_id: "scan".into(),
+                kind: RunKind::Gear,
+                player: "Nemreaper".into(),
+                spec: "Subtlety".into(),
+                talents: "C4P_BASE".into(),
+                ilevel: 334.0,
+                baselines: baselines.clone(),
+                scale_factors,
+                equipped: vec![("back".into(), "Old Cloak".into())],
+                rows: gear_rows,
+                focus: Focus::MPlus,
+                stage_errors: Vec::new(),
+            },
+        });
+
+        let tal_rows = vec![
+            make_row(
+                "trickster_aoe",
+                "Trickster AoE",
+                None,
+                Origin::Talent,
+                None,
+                None,
+                (2.15, -0.55, 0.07),
+            ),
+            make_row(
+                "deathstalker",
+                "Deathstalker",
+                None,
+                Origin::Talent,
+                None,
+                None,
+                (0.03, 0.04, 0.08),
+            ),
+        ];
+        let tal_run = Arc::new(RunData {
+            run: Run {
+                id: "talents".into(),
+                dir: PathBuf::from("rogue/sub/sims"),
+                stages: stages.clone(),
+                meta: None,
+                modified: base_time + Duration::from_secs(60),
+            },
+            report: Report {
+                run_id: "talents".into(),
+                kind: RunKind::Talents,
+                player: "Nemreaper".into(),
+                spec: "Subtlety".into(),
+                talents: "C4P_BASE".into(),
+                ilevel: 334.0,
+                baselines: baselines.clone(),
+                scale_factors: BTreeMap::new(),
+                equipped: Vec::new(),
+                rows: tal_rows,
+                focus: Focus::Both,
+                stage_errors: Vec::new(),
+            },
+        });
+
+        // Newer stronger gear run to exercise overview's `newer_better` banner, plus an error run.
+        let newer_run = Arc::new(RunData {
+            run: Run {
+                id: "topgear_new".into(),
+                dir: PathBuf::from("rogue/sub/Runs/topgear_new"),
+                stages: BTreeMap::from([(Tag::Route, PathBuf::from("rt.json"))]),
+                meta: None,
+                modified: base_time + Duration::from_secs(3600),
+            },
+            report: Report {
+                run_id: "topgear_new".into(),
+                kind: RunKind::Gear,
+                player: "Nemreaper".into(),
+                spec: "Subtlety".into(),
+                talents: "C4P_BASE".into(),
+                ilevel: 334.0,
+                baselines: baselines.clone(),
+                scale_factors: BTreeMap::new(),
+                equipped: Vec::new(),
+                rows: vec![make_row(
+                    "mega_combo",
+                    "Mega Upgrade",
+                    None,
+                    Origin::Combo,
+                    None,
+                    None,
+                    (4.20, 2.50, 0.08),
+                )],
+                focus: Focus::MPlus,
+                stage_errors: Vec::new(),
+            },
+        });
+
+        let error_run = Arc::new(RunData {
+            run: Run {
+                id: "broken_run".into(),
+                dir: PathBuf::from("rogue/sub/Runs/broken_run"),
+                stages: BTreeMap::from([(Tag::Slice, PathBuf::from("ds.json"))]),
+                meta: None,
+                modified: base_time + Duration::from_secs(120),
+            },
+            report: Report {
+                run_id: "broken_run".into(),
+                kind: RunKind::Baseline,
+                player: "Nemreaper".into(),
+                spec: "Subtlety".into(),
+                talents: String::new(),
+                ilevel: 334.0,
+                baselines,
+                scale_factors: BTreeMap::new(),
+                equipped: Vec::new(),
+                rows: Vec::new(),
+                focus: Focus::MPlus,
+                stage_errors: vec!["Dungeon Slice: truncated JSON".into()],
+            },
+        });
+
+        let mut app = App::for_test();
+        app.loaded = true;
+        app.chars.push(CharData {
+            key: "rogue/sub_trickster_nemreaper".into(),
+            dir: PathBuf::from("rogue/sub_trickster_nemreaper"),
+            runs: vec![gear_run, tal_run, newer_run, error_run],
+        });
+        app
+    }
+
+    #[test]
+    fn headless_views_render_empty_and_missing_run_states_without_panicking() {
+        let mut app = App::for_test();
+        app.loaded = true;
+
+        // Completely empty workspace (no characters).
+        for draw_tab in [overview, upgrades, farm, talents, runs] {
+            let shapes = run_frame((1280.0, 800.0), |ui, body| draw_tab(&mut app, ui, body));
+            assert!(shapes > 0 || app.chars.is_empty());
+        }
+
+        // Character with a single Baseline run (no gear drops, no talent run).
+        app.chars.push(CharData {
+            key: "hunter/mm".into(),
+            dir: PathBuf::from("hunter/mm"),
+            runs: vec![Arc::new(RunData {
+                run: Run {
+                    id: "quick".into(),
+                    dir: PathBuf::from("hunter/mm/Runs/quick"),
+                    stages: BTreeMap::from([(Tag::T1, PathBuf::from("1t.json"))]),
+                    meta: None,
+                    modified: SystemTime::UNIX_EPOCH,
+                },
+                report: Report {
+                    run_id: "quick".into(),
+                    kind: RunKind::Baseline,
+                    player: "Nemranger".into(),
+                    spec: "Marksmanship".into(),
+                    talents: String::new(),
+                    ilevel: 330.0,
+                    baselines: BTreeMap::from([(
+                        Tag::T1,
+                        Baseline {
+                            mean: 1_000_000.0,
+                            err: 1_000.0,
+                        },
+                    )]),
+                    scale_factors: BTreeMap::new(),
+                    equipped: Vec::new(),
+                    rows: Vec::new(),
+                    focus: Focus::MPlus,
+                    stage_errors: vec!["5 Target: failed to read".into()],
+                },
+            })],
+        });
+
+        for draw_tab in [overview, upgrades, farm, talents, runs] {
+            let shapes = run_frame((1280.0, 800.0), |ui, body| draw_tab(&mut app, ui, body));
+            assert!(shapes > 0, "expected non-empty shapes for empty/error view");
+        }
+    }
+
+    #[test]
+    fn headless_views_render_populated_states_across_focuses_filters_and_viewports() {
+        let mut app = populated_app();
+
+        for focus in [Focus::MPlus, Focus::Raid, Focus::Both] {
+            app.set_focus(focus);
+            assert!(run_frame((1440.0, 900.0), |ui, body| overview(&mut app, ui, body)) > 0);
+            assert!(run_frame((1440.0, 900.0), |ui, body| upgrades(&mut app, ui, body)) > 0);
+            assert!(run_frame((1440.0, 900.0), |ui, body| farm(&mut app, ui, body)) > 0);
+            assert!(run_frame((1440.0, 900.0), |ui, body| talents(&mut app, ui, body)) > 0);
+            assert!(run_frame((1440.0, 900.0), |ui, body| runs(&mut app, ui, body)) > 0);
+        }
+
+        // Narrow viewport exercises stacked Upgrades filter rows and compact Farm / Runs layout.
+        app.slot_filter = Some("back".into());
+        app.source_filter = Some("Drops");
+        assert!(run_frame((680.0, 620.0), |ui, body| upgrades(&mut app, ui, body)) > 0);
+        assert!(run_frame((680.0, 620.0), |ui, body| farm(&mut app, ui, body)) > 0);
+        assert!(run_frame((680.0, 620.0), |ui, body| runs(&mut app, ui, body)) > 0);
+    }
 
     #[test]
     fn s5_truncate_chars_handles_multibyte_boundary_without_panicking() {

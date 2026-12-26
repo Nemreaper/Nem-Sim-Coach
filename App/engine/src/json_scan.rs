@@ -284,10 +284,7 @@ impl<'a> Scanner<'a> {
                 self.pos = i;
                 Ok(())
             }
-            _ => Err(format!(
-                "unexpected byte 0x{b:02x} at byte {}",
-                self.pos
-            )),
+            _ => Err(format!("unexpected byte 0x{b:02x} at byte {}", self.pos)),
         }
     }
 
@@ -470,5 +467,170 @@ mod tests {
         let mut sc3 = Scanner::new(br#"{"a": 1} extra"#);
         sc3.read_object(|_, s| s.skip_value()).unwrap();
         assert!(sc3.expect_eof().is_err());
+    }
+
+    #[test]
+    fn scans_escaped_keys_unicode_strings_arrays_bools_u32_and_capture() {
+        let raw = br#"{
+            "k\u0041\"\\": "caf\u00e9",
+            "empty_obj": {},
+            "empty_arr": [],
+            "flags": [true, false],
+            "nums": [0, 4294967295],
+            "captured": {"nested": [1, -2.5e+1, null, "ok"]}
+        }"#;
+        let mut sc = Scanner::new(raw);
+        let mut decoded_val = None;
+        let mut flags = Vec::new();
+        let mut nums = Vec::new();
+        let mut captured = Vec::new();
+        let mut empty_obj_hits = 0usize;
+        let mut empty_arr_hits = 0usize;
+
+        sc.read_object(|k, s| {
+            match k {
+                b"kA\"\\" => decoded_val = Some(s.read_string()?),
+                b"empty_obj" => s.read_object(|_, _| {
+                    empty_obj_hits += 1;
+                    Ok(())
+                })?,
+                b"empty_arr" => s.read_array(|_, _| {
+                    empty_arr_hits += 1;
+                    Ok(())
+                })?,
+                b"flags" => s.read_array(|_, el| {
+                    flags.push(el.read_bool()?);
+                    Ok(())
+                })?,
+                b"nums" => s.read_array(|_, el| {
+                    nums.push(el.read_u32()?);
+                    Ok(())
+                })?,
+                b"captured" => captured = s.capture_value()?.to_vec(),
+                _ => s.skip_value()?,
+            }
+            Ok(())
+        })
+        .unwrap();
+        sc.expect_eof().unwrap();
+
+        assert_eq!(decoded_val.as_deref(), Some("café"));
+        assert_eq!(empty_obj_hits, 0);
+        assert_eq!(empty_arr_hits, 0);
+        assert_eq!(flags, vec![true, false]);
+        assert_eq!(nums, vec![0, u32::MAX]);
+        assert_eq!(captured, br#"{"nested": [1, -2.5e+1, null, "ok"]}"#);
+    }
+
+    #[test]
+    fn enforces_max_nesting_depth_boundary() {
+        let ok_raw = format!(
+            "{}{}",
+            "[".repeat(MAX_NESTING_DEPTH),
+            "]".repeat(MAX_NESTING_DEPTH)
+        );
+        let mut sc_ok = Scanner::new(ok_raw.as_bytes());
+        sc_ok.skip_value().unwrap();
+        sc_ok.expect_eof().unwrap();
+
+        let deep_arr = format!(
+            "{}{}",
+            "[".repeat(MAX_NESTING_DEPTH + 1),
+            "]".repeat(MAX_NESTING_DEPTH + 1)
+        );
+        let mut sc_arr = Scanner::new(deep_arr.as_bytes());
+        let err = sc_arr.skip_value().unwrap_err();
+        assert!(
+            err.contains("nesting depth exceeded"),
+            "unexpected error: {err}"
+        );
+
+        let deep_obj = format!(
+            "{}{}",
+            "{\"a\":".repeat(MAX_NESTING_DEPTH + 1),
+            "}".repeat(MAX_NESTING_DEPTH + 1)
+        );
+        let mut sc_obj = Scanner::new(deep_obj.as_bytes());
+        let err = sc_obj.skip_value().unwrap_err();
+        assert!(
+            err.contains("nesting depth exceeded"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_primitives_escapes_control_chars_and_delimiters() {
+        // Control characters and truncated escapes in strings (direct, skip_value, skip_compound).
+        for bad in [
+            &b"\"line1\nline2\""[..],
+            &b"\"abc\\"[..],
+            &b"{\"k\":\"bad\x01char\"}"[..],
+            &b"[{\"k\":\"bad\\"[..],
+            &b"tru"[..],
+            &b"fals"[..],
+            &b"nul"[..],
+            &b"-"[..],
+            &b"-a"[..],
+            &b""[..],
+            &b"   "[..],
+            &b"@"[..],
+            &b"{\"a\": 1]"[..],
+            &b"[1, 2"[..],
+            &b"{\"a\": [1}"[..],
+        ] {
+            let mut sc = Scanner::new(bad);
+            assert!(
+                sc.skip_value().is_err(),
+                "expected skip_value error for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Invalid UTF-8 in unescaped string.
+        let mut bad_utf8 = Scanner::new(&[b'"', 0xff, 0xfe, b'"']);
+        assert!(bad_utf8.read_string().is_err());
+
+        // read_bool errors.
+        assert!(Scanner::new(b"null").read_bool().is_err());
+
+        // read_u32 edge cases: overflow, float, exponent, negative, empty.
+        for bad_num in [
+            &b"4294967296"[..],
+            &b"1.5"[..],
+            &b"1e3"[..],
+            &b"1E3"[..],
+            &b"-5"[..],
+            &b"abc"[..],
+        ] {
+            assert!(
+                Scanner::new(bad_num).read_u32().is_err(),
+                "expected read_u32 error for {:?}",
+                String::from_utf8_lossy(bad_num)
+            );
+        }
+
+        // Object & array structural errors (trailing commas, missing colon, EOF).
+        for bad_obj in [
+            &b"{\"a\": 1,}"[..],
+            &b"{\"a\" 1}"[..],
+            &b"{\"a\": 1"[..],
+            &b"{\"a\": 1 \"b\": 2}"[..],
+        ] {
+            let mut sc = Scanner::new(bad_obj);
+            assert!(
+                sc.read_object(|_, s| s.skip_value()).is_err(),
+                "expected read_object error for {:?}",
+                String::from_utf8_lossy(bad_obj)
+            );
+        }
+
+        for bad_arr in [&b"[1,]"[..], &b"[1 2]"[..], &b"[1"[..]] {
+            let mut sc = Scanner::new(bad_arr);
+            assert!(
+                sc.read_array(|_, s| s.skip_value()).is_err(),
+                "expected read_array error for {:?}",
+                String::from_utf8_lossy(bad_arr)
+            );
+        }
     }
 }

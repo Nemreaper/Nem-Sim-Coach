@@ -1,8 +1,8 @@
 //! Pure deterministic WoW `/simc` profile parser, safe slug generator, spec support checks,
 //! and 40-spec gear/weapon/embellishment legality rules.
 use crate::simc_input::{self, ItemSpec, has_forbidden_simc_chars};
-pub use crate::wow::{WOW_CLASSES, WowClass, lookup_class};
 use crate::wow::fnv1a_64;
+pub use crate::wow::{WOW_CLASSES, WowClass, lookup_class};
 use std::collections::HashMap;
 
 /// Verbatim user-facing error for invalid `/simc` import text.
@@ -209,7 +209,10 @@ impl ParsedSimc {
     /// Regenerates a clean single-actor `.simc` profile exclusively from validated typed structs.
     pub fn render_simc(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!("{}=\"{}\"\n", self.class_token, self.character_name));
+        out.push_str(&format!(
+            "{}=\"{}\"\n",
+            self.class_token, self.character_name
+        ));
         if let Some(lvl) = self.level {
             out.push_str(&format!("level={lvl}\n"));
         }
@@ -1234,8 +1237,14 @@ chest=,id=111111,unknown_directive=bad,bonus_id=6652\n";
     #[test]
     fn s6_devourer_demon_hunter_primary_stats_and_spec_id() {
         let dev_stats = spec_primary_stats("demonhunter", "devourer");
-        assert!(dev_stats.contains(&5), "Devourer DH must accept Intellect (5)");
-        assert!(!dev_stats.contains(&3), "Devourer DH must not accept Agility (3)");
+        assert!(
+            dev_stats.contains(&5),
+            "Devourer DH must accept Intellect (5)"
+        );
+        assert!(
+            !dev_stats.contains(&3),
+            "Devourer DH must not accept Agility (3)"
+        );
 
         let havoc_stats = spec_primary_stats("demonhunter", "havoc");
         assert!(havoc_stats.contains(&3));

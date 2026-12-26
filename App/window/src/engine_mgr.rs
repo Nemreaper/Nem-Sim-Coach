@@ -305,7 +305,8 @@ pub fn windows_simc_candidates(env: &ScanEnv) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
 
     if let Some(custom) = &env.custom_path {
-        let resolved = resolve_simc_path_for_os(custom, "windows").unwrap_or_else(|| custom.clone());
+        let resolved =
+            resolve_simc_path_for_os(custom, "windows").unwrap_or_else(|| custom.clone());
         push_unique(&mut out, &mut seen, resolved, true);
     }
 
@@ -321,7 +322,9 @@ pub fn windows_simc_candidates(env: &ScanEnv) -> Vec<PathBuf> {
         push_unique(
             &mut out,
             &mut seen,
-            lad.join("Programs").join("SimulationCraft").join("simc.exe"),
+            lad.join("Programs")
+                .join("SimulationCraft")
+                .join("simc.exe"),
             true,
         );
     }
@@ -448,8 +451,8 @@ pub fn platform_simc_candidates(env: &ScanEnv) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         if let Some(custom) = &env.custom_path {
-            let resolved =
-                resolve_simc_path_for_os(custom, std::env::consts::OS).unwrap_or_else(|| custom.clone());
+            let resolved = resolve_simc_path_for_os(custom, std::env::consts::OS)
+                .unwrap_or_else(|| custom.clone());
             push_unique(&mut out, &mut seen, resolved, false);
         }
         for dir in &env.path_dirs {
@@ -457,7 +460,12 @@ pub fn platform_simc_candidates(env: &ScanEnv) -> Vec<PathBuf> {
                 push_unique(&mut out, &mut seen, dir.join("simc"), false);
             }
         }
-        push_unique(&mut out, &mut seen, PathBuf::from("/usr/local/bin/simc"), false);
+        push_unique(
+            &mut out,
+            &mut seen,
+            PathBuf::from("/usr/local/bin/simc"),
+            false,
+        );
         push_unique(&mut out, &mut seen, PathBuf::from("/usr/bin/simc"), false);
         out
     }
@@ -474,7 +482,10 @@ pub enum StartupSimcOutcome {
 
 /// Passive, existence-only discovery of the first standard `simc` candidate.
 /// NEVER spawns or executes any candidate binary.
-pub fn discover_simc_candidate_passive(env: &ScanEnv, cancel: &AtomicBool) -> Result<Option<PathBuf>, String> {
+pub fn discover_simc_candidate_passive(
+    env: &ScanEnv,
+    cancel: &AtomicBool,
+) -> Result<Option<PathBuf>, String> {
     let candidates = platform_simc_candidates(env);
     for cand in candidates {
         if cancel.load(Ordering::Relaxed) {
@@ -535,7 +546,10 @@ where
 }
 
 /// Startup check using the real bounded `verify_simc_binary` verifier for saved trusted paths only.
-pub fn startup_simc_check(env: &ScanEnv, cancel: &AtomicBool) -> Result<StartupSimcOutcome, String> {
+pub fn startup_simc_check(
+    env: &ScanEnv,
+    cancel: &AtomicBool,
+) -> Result<StartupSimcOutcome, String> {
     startup_simc_check_with(env, cancel, verify_simc_binary)
 }
 
@@ -651,12 +665,24 @@ pub fn run_command_bounded(
     let exceeded = Arc::new(AtomicBool::new(false));
     let out_rx = child.stdout.take().map(|s| {
         let (tx, rx) = channel();
-        read_pipe_bounded(s, max_output_bytes, total_bytes.clone(), exceeded.clone(), tx);
+        read_pipe_bounded(
+            s,
+            max_output_bytes,
+            total_bytes.clone(),
+            exceeded.clone(),
+            tx,
+        );
         rx
     });
     let err_rx = child.stderr.take().map(|s| {
         let (tx, rx) = channel();
-        read_pipe_bounded(s, max_output_bytes, total_bytes.clone(), exceeded.clone(), tx);
+        read_pipe_bounded(
+            s,
+            max_output_bytes,
+            total_bytes.clone(),
+            exceeded.clone(),
+            tx,
+        );
         rx
     });
 
@@ -681,7 +707,8 @@ pub fn run_command_bounded(
                         timeout.as_secs_f64()
                     ));
                 }
-                let sleep_for = Duration::from_millis(10).min(deadline.saturating_duration_since(now));
+                let sleep_for =
+                    Duration::from_millis(10).min(deadline.saturating_duration_since(now));
                 std::thread::sleep(sleep_for);
             }
             Err(e) => {
@@ -914,10 +941,7 @@ impl Drop for EngineJobHandle {
 }
 
 /// Starts a strict HTTPS-only background download & atomic install of Raidbots static item data.
-pub fn start_raidbots_data_download(
-    root: PathBuf,
-    ctx: eframe::egui::Context,
-) -> EngineJobHandle {
+pub fn start_raidbots_data_download(root: PathBuf, ctx: eframe::egui::Context) -> EngineJobHandle {
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let c = cancel.clone();
@@ -1120,7 +1144,9 @@ mod tests {
         let expected = vec![
             custom,
             path_dir.join("simc.exe"),
-            lad.join("Programs").join("SimulationCraft").join("simc.exe"),
+            lad.join("Programs")
+                .join("SimulationCraft")
+                .join("simc.exe"),
             PathBuf::from(r"C:\Program Files\SimulationCraft\simc.exe"),
             PathBuf::from(r"C:\Program Files (x86)\SimulationCraft\simc.exe"),
             PathBuf::from(r"C:\SimulationCraft\simc.exe"),
@@ -1129,9 +1155,10 @@ mod tests {
         ];
         assert_eq!(cands, expected);
         assert!(
-            cands
-                .iter()
-                .all(|p| !p.to_string_lossy().to_ascii_lowercase().contains("downloads")),
+            cands.iter().all(|p| !p
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("downloads")),
             "Windows discovery candidates must never include Downloads paths: {cands:?}"
         );
 
@@ -1182,9 +1209,10 @@ mod tests {
         ];
         assert_eq!(cands, expected);
         assert!(
-            cands
-                .iter()
-                .all(|p| !p.to_string_lossy().to_ascii_lowercase().contains("downloads")),
+            cands.iter().all(|p| !p
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("downloads")),
             "macOS discovery candidates must never include Downloads paths: {cands:?}"
         );
 
@@ -1268,10 +1296,8 @@ mod tests {
 
     #[test]
     fn resolve_simc_path_normalizes_macos_app_bundle_and_directories() {
-        let base = std::env::temp_dir().join(format!(
-            "nem_sim_coach_resolve_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("nem_sim_coach_resolve_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
         // 1. macOS SimulationCraft.app bundle directory -> Contents/MacOS/simc
@@ -1280,7 +1306,10 @@ mod tests {
         fs::create_dir_all(bundle_bin.parent().unwrap()).unwrap();
         fs::write(&bundle_bin, b"SIMC_MAC").unwrap();
 
-        assert_eq!(resolve_simc_path_for_os(&bundle, "macos"), Some(bundle_bin.clone()));
+        assert_eq!(
+            resolve_simc_path_for_os(&bundle, "macos"),
+            Some(bundle_bin.clone())
+        );
         assert_eq!(
             resolve_simc_path_for_os(bundle.parent().unwrap(), "macos"),
             Some(bundle_bin.clone())
@@ -1299,16 +1328,16 @@ mod tests {
             resolve_simc_path_for_os(&win_dir, "windows"),
             Some(win_bin.clone())
         );
-        assert_eq!(
-            resolve_simc_path_for_os(&win_bin, "windows"),
-            Some(win_bin)
-        );
+        assert_eq!(resolve_simc_path_for_os(&win_bin, "windows"), Some(win_bin));
 
         // 3. Empty or missing directory returns None
         let empty_dir = base.join("Empty");
         fs::create_dir_all(&empty_dir).unwrap();
         assert_eq!(resolve_simc_path_for_os(&empty_dir, "macos"), None);
-        assert_eq!(resolve_simc_path_for_os(&base.join("Missing"), "windows"), None);
+        assert_eq!(
+            resolve_simc_path_for_os(&base.join("Missing"), "windows"),
+            None
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1493,10 +1522,7 @@ mod tests {
             c
         } else {
             let mut c = Command::new("sh");
-            c.args([
-                "-c",
-                "printf '%080d' 0; printf '%080d' 0 >&2",
-            ]);
+            c.args(["-c", "printf '%080d' 0; printf '%080d' 0 >&2"]);
             c
         };
         let err = run_command_bounded(&mut both, Duration::from_secs(5), 120).unwrap_err();

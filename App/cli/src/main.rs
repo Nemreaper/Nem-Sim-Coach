@@ -210,3 +210,188 @@ fn main() {
         Err(e) => println!("-- ksl: {e}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_args_handles_help_and_missing_or_unknown_commands() {
+        assert_eq!(
+            parse_args(&s(&[])).err().as_deref(),
+            Some("missing command")
+        );
+        assert!(matches!(parse_args(&s(&["-h"])), Ok(Action::Help)));
+        assert!(matches!(parse_args(&s(&["--help"])), Ok(Action::Help)));
+        assert!(matches!(
+            parse_args(&s(&["report", "-h"])),
+            Ok(Action::Help)
+        ));
+        assert!(matches!(
+            parse_args(&s(&["report", "--help"])),
+            Ok(Action::Help)
+        ));
+        assert_eq!(
+            parse_args(&s(&["--help", "extra"])).err().as_deref(),
+            Some("unexpected argument 'extra'")
+        );
+        assert_eq!(
+            parse_args(&s(&["bogus"])).err().as_deref(),
+            Some("unknown command 'bogus'")
+        );
+        assert_eq!(
+            parse_args(&s(&["--bogus"])).err().as_deref(),
+            Some("unknown option '--bogus'")
+        );
+    }
+
+    #[test]
+    fn parse_args_validates_positionals_focus_and_raidbots_flags() {
+        match parse_args(&s(&["report", "rogue/sub", "scan"])).unwrap() {
+            Action::Report {
+                dir,
+                run_id,
+                focus,
+                raidbots,
+            } => {
+                assert_eq!(dir, PathBuf::from("rogue/sub"));
+                assert_eq!(run_id, "scan");
+                assert_eq!(focus, Focus::MPlus);
+                assert_eq!(raidbots, None);
+            }
+            Action::Help => panic!("expected Report action"),
+        }
+
+        for (raw_focus, expected) in [
+            ("m+", Focus::MPlus),
+            ("raid", Focus::Raid),
+            ("both", Focus::Both),
+        ] {
+            match parse_args(&s(&[
+                "report",
+                "hunter/mm",
+                "r1",
+                raw_focus,
+                "--raidbots",
+                "shared/raidbots",
+            ]))
+            .unwrap()
+            {
+                Action::Report {
+                    focus, raidbots, ..
+                } => {
+                    assert_eq!(focus, expected);
+                    assert_eq!(raidbots, Some(PathBuf::from("shared/raidbots")));
+                }
+                Action::Help => panic!("expected Report action"),
+            }
+        }
+
+        match parse_args(&s(&[
+            "report",
+            "--raidbots=rb_dir",
+            "hunter/mm",
+            "r2",
+            "raid",
+        ]))
+        .unwrap()
+        {
+            Action::Report {
+                dir,
+                run_id,
+                focus,
+                raidbots,
+            } => {
+                assert_eq!(dir, PathBuf::from("hunter/mm"));
+                assert_eq!(run_id, "r2");
+                assert_eq!(focus, Focus::Raid);
+                assert_eq!(raidbots, Some(PathBuf::from("rb_dir")));
+            }
+            Action::Help => panic!("expected Report action"),
+        }
+    }
+
+    #[test]
+    fn parse_args_rejects_malformed_flags_duplicates_and_bad_focus() {
+        assert_eq!(
+            parse_args(&s(&["report"])).err().as_deref(),
+            Some("missing required arguments <char-dir> and <run-id>")
+        );
+        assert_eq!(
+            parse_args(&s(&["report", "rogue/sub"])).err().as_deref(),
+            Some("missing required argument <run-id>")
+        );
+        assert_eq!(
+            parse_args(&s(&["report", "rogue/sub", "r1", "raid", "extra"]))
+                .err()
+                .as_deref(),
+            Some("unexpected argument 'extra'")
+        );
+        assert_eq!(
+            parse_args(&s(&["report", "rogue/sub", "r1", "pvp"]))
+                .err()
+                .as_deref(),
+            Some("invalid focus 'pvp' (expected m+, raid, or both)")
+        );
+        assert_eq!(
+            parse_args(&s(&["report", "rogue/sub", "r1", "--raidbots"]))
+                .err()
+                .as_deref(),
+            Some("missing value for '--raidbots'")
+        );
+        assert_eq!(
+            parse_args(&s(&["report", "rogue/sub", "r1", "--raidbots="]))
+                .err()
+                .as_deref(),
+            Some("missing value for '--raidbots'")
+        );
+        assert_eq!(
+            parse_args(&s(&["report", "rogue/sub", "r1", "--raidbots", "--other"]))
+                .err()
+                .as_deref(),
+            Some("missing value for '--raidbots'")
+        );
+        assert_eq!(
+            parse_args(&s(&["report", "rogue/sub", "r1", "--raidbots=-bad"]))
+                .err()
+                .as_deref(),
+            Some("missing value for '--raidbots'")
+        );
+        assert_eq!(
+            parse_args(&s(&[
+                "report",
+                "--raidbots",
+                "a",
+                "--raidbots=b",
+                "rogue/sub",
+                "r1",
+            ]))
+            .err()
+            .as_deref(),
+            Some("duplicate option '--raidbots'")
+        );
+        assert_eq!(
+            parse_args(&s(&[
+                "report",
+                "--raidbots=a",
+                "--raidbots",
+                "b",
+                "rogue/sub",
+                "r1",
+            ]))
+            .err()
+            .as_deref(),
+            Some("duplicate option '--raidbots'")
+        );
+        assert_eq!(
+            parse_args(&s(&["report", "rogue/sub", "r1", "--nope"]))
+                .err()
+                .as_deref(),
+            Some("unknown option '--nope'")
+        );
+    }
+}

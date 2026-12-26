@@ -160,7 +160,9 @@ pub(crate) fn extract_simbot_value(bytes: &[u8]) -> Result<Option<Value>, String
 fn is_droptimizer_profileset_name(name: &str) -> bool {
     let mut parts = name.split('/');
     let Some(p0) = parts.next() else { return false };
-    let Some(_p1) = parts.next() else { return false };
+    let Some(_p1) = parts.next() else {
+        return false;
+    };
     let Some(p2) = parts.next() else { return false };
     let Some(p3) = parts.next() else { return false };
     p0.parse::<i64>().is_ok()
@@ -250,9 +252,7 @@ impl ImportJobHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .committing;
-        if is_committing
-            && let Some(h) = self.worker.take()
-        {
+        if is_committing && let Some(h) = self.worker.take() {
             let _ = h.join();
         }
     }
@@ -287,9 +287,7 @@ pub fn raidbots_fetch_error_message(err: &FetchError) -> &'static str {
         FetchError::HttpStatus(500..=599, _) => {
             "Raidbots returned a server error (5xx). Wait a moment and try again."
         }
-        FetchError::TooLarge(_) => {
-            "That Raidbots report exceeded the 50 MB size limit."
-        }
+        FetchError::TooLarge(_) => "That Raidbots report exceeded the 50 MB size limit.",
         _ => copy::ERR_INVALID_RAIDBOTS_URL,
     }
 }
@@ -445,8 +443,8 @@ fn read_bounded_file_cancellable(
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err(ImportError::Cancelled);
     }
-    let file =
-        fs::File::open(path).map_err(|e| ImportError::Failed(format!("open {}: {e}", path.display())))?;
+    let file = fs::File::open(path)
+        .map_err(|e| ImportError::Failed(format!("open {}: {e}", path.display())))?;
     let mut limited = file.take(max_bytes.saturating_add(1));
     let mut bytes = Vec::new();
     let mut buf = [0u8; 64 * 1024];
@@ -465,10 +463,7 @@ fn read_bounded_file_cancellable(
                 }
             }
             Err(e) => {
-                return Err(ImportError::Failed(format!(
-                    "read {}: {e}",
-                    path.display()
-                )));
+                return Err(ImportError::Failed(format!("read {}: {e}", path.display())));
             }
         }
     }
@@ -490,7 +485,9 @@ fn import_local_json_inner(
     let bytes = read_bounded_file_cancellable(path, MAX_RAIDBOTS_REPORT_BYTES, cancel).map_err(
         |e| match e {
             ImportError::Cancelled => LocalImportErr::Cancelled,
-            ImportError::Failed(d) => LocalImportErr::Failed(copy::ERR_INVALID_LOCAL_JSON.into(), d),
+            ImportError::Failed(d) => {
+                LocalImportErr::Failed(copy::ERR_INVALID_LOCAL_JSON.into(), d)
+            }
         },
     )?;
     let (stem_hint, is_suffixed_sibling) = match path.file_stem().and_then(|s| s.to_str()) {
@@ -531,7 +528,9 @@ pub fn import_local_json(path: &Path, root: &Path) -> Result<ImportSuccess, (Str
 }
 
 /// Renders one sanitized profileset block from a parsed `ProfilesetDef`.
-fn render_sanitized_profileset_block(def: &engine::simc_input::ProfilesetDef) -> Option<(String, String)> {
+fn render_sanitized_profileset_block(
+    def: &engine::simc_input::ProfilesetDef,
+) -> Option<(String, String)> {
     let safe_name: String = def
         .name
         .chars()
@@ -663,10 +662,12 @@ pub fn import_json_bytes(
     root: &Path,
     run_id_hint: Option<&str>,
 ) -> Result<ImportSuccess, String> {
-    import_json_bytes_inner(bytes, root, run_id_hint, false, None, None, None).map_err(|e| match e {
-        ImportError::Cancelled => "Import cancelled.".into(),
-        ImportError::Failed(m) => m,
-    })
+    import_json_bytes_inner(bytes, root, run_id_hint, false, None, None, None).map_err(
+        |e| match e {
+            ImportError::Cancelled => "Import cancelled.".into(),
+            ImportError::Failed(m) => m,
+        },
+    )
 }
 
 /// Cancellable variant of `import_json_bytes` that checks `cancel` after parsing and right
@@ -779,9 +780,7 @@ fn import_json_bytes_inner(
             }
         }
         let simc_dst = sims_dir.join(format!("{run_id}.simc"));
-        let final_simc = if merge_siblings
-            && let Ok(existing) = fs::read_to_string(&simc_dst)
-        {
+        let final_simc = if merge_siblings && let Ok(existing) = fs::read_to_string(&simc_dst) {
             merge_sanitized_profilesets(&existing, &clean_ps)
         } else {
             clean_ps
@@ -939,8 +938,7 @@ mod tests {
         );
 
         let (id2, u2) =
-            parse_raidbots_report_url("https://raidbots.com/simbot/report/9876543210XYZ/")
-                .unwrap();
+            parse_raidbots_report_url("https://raidbots.com/simbot/report/9876543210XYZ/").unwrap();
         assert_eq!(id2, "9876543210XYZ");
         assert_eq!(
             u2,
@@ -975,10 +973,8 @@ mod tests {
 
     #[test]
     fn imports_raidbots_and_local_json_end_to_end_into_engine() {
-        let base = std::env::temp_dir().join(format!(
-            "nem_sim_coach_import_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("nem_sim_coach_import_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
@@ -1018,7 +1014,14 @@ mod tests {
         assert!(run.stages.contains_key(&Tag::Slice));
         let db = ItemDb::default();
         let inputs = Inputs::load(&run.dir);
-        let rep = rank::build(run, &Context { db: &db, inputs: &inputs }, Focus::MPlus);
+        let rep = rank::build(
+            run,
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::MPlus,
+        );
         assert_eq!(rep.player, "Nemreaper");
         assert_eq!(rep.rows.len(), 1);
         assert!(rep.rows[0].real_gain());
@@ -1035,10 +1038,8 @@ mod tests {
 
     #[test]
     fn synthesizes_droptimizer_meta_for_encoded_raidbots_names() {
-        let base = std::env::temp_dir().join(format!(
-            "nem_sim_coach_rb_drop_meta_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("nem_sim_coach_rb_drop_meta_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let rb_dir = base.join("shared").join("raidbots");
         fs::create_dir_all(&rb_dir).unwrap();
@@ -1078,7 +1079,14 @@ mod tests {
         assert!(run.meta.is_some());
         let db = ItemDb::from_raidbots(&rb_dir).unwrap();
         let inputs = Inputs::load(&run.dir);
-        let rep = rank::build(run, &Context { db: &db, inputs: &inputs }, Focus::Raid);
+        let rep = rank::build(
+            run,
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::Raid,
+        );
         assert_eq!(rep.rows[0].title, "Charged Sandstone Band");
         let farms = rank::farm_sources(&rep);
         assert_eq!(farms.len(), 1);
@@ -1089,10 +1097,8 @@ mod tests {
 
     #[test]
     fn bounded_streaming_reader_rejects_oversize_files() {
-        let base = std::env::temp_dir().join(format!(
-            "nem_sim_coach_bounded_read_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("nem_sim_coach_bounded_read_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
@@ -1227,23 +1233,38 @@ profileset.\"bad_io\"+=json2=/etc/passwd\n";
                 "offline or timed out",
             ),
             (
-                FetchError::HttpStatus(429, "https://www.raidbots.com/simbot/report/x/data.json".into()),
+                FetchError::HttpStatus(
+                    429,
+                    "https://www.raidbots.com/simbot/report/x/data.json".into(),
+                ),
                 "rate-limited",
             ),
             (
-                FetchError::HttpStatus(403, "https://www.raidbots.com/simbot/report/x/data.json".into()),
+                FetchError::HttpStatus(
+                    403,
+                    "https://www.raidbots.com/simbot/report/x/data.json".into(),
+                ),
                 "not found or is private",
             ),
             (
-                FetchError::HttpStatus(404, "https://www.raidbots.com/simbot/report/x/data.json".into()),
+                FetchError::HttpStatus(
+                    404,
+                    "https://www.raidbots.com/simbot/report/x/data.json".into(),
+                ),
                 "not found or is private",
             ),
             (
-                FetchError::HttpStatus(500, "https://www.raidbots.com/simbot/report/x/data.json".into()),
+                FetchError::HttpStatus(
+                    500,
+                    "https://www.raidbots.com/simbot/report/x/data.json".into(),
+                ),
                 "server error",
             ),
             (
-                FetchError::HttpStatus(503, "https://www.raidbots.com/simbot/report/x/data.json".into()),
+                FetchError::HttpStatus(
+                    503,
+                    "https://www.raidbots.com/simbot/report/x/data.json".into(),
+                ),
                 "server error",
             ),
             (
@@ -1272,7 +1293,11 @@ profileset.\"bad_io\"+=json2=/etc/passwd\n";
         ]
         .into_iter()
         .collect();
-        assert_eq!(uniq.len(), 5, "all error classes must produce distinct messages");
+        assert_eq!(
+            uniq.len(),
+            5,
+            "all error classes must produce distinct messages"
+        );
     }
 
     #[test]
@@ -1315,7 +1340,8 @@ profileset.\"bad_io\"+=json2=/etc/passwd\n";
     }
 
     #[test]
-    fn sim15_sim4_sanitize_imported_profilesets_preserves_named_items_whitespace_and_embellishments() {
+    fn sim15_sim4_sanitize_imported_profilesets_preserves_named_items_whitespace_and_embellishments()
+     {
         let raw = "profileset.\"bag_neck\"+=neck=Pendant of Malefic Fury, id=251142, ilevel=341, embellishment=arcanoweave_lining\n\
 profileset.\"bad_smuggle\"+=neck=,id=999999 html=smuggled.html\n\
 profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
@@ -1383,7 +1409,10 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
             .iter()
             .find(|r| r.id == res.run_id)
             .expect("imported run found");
-        let meta_path = run.meta.as_ref().expect("meta.json must be synthesized even when .simc was written");
+        let meta_path = run
+            .meta
+            .as_ref()
+            .expect("meta.json must be synthesized even when .simc was written");
         let meta = runs::read_meta(meta_path).unwrap();
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].item, "Charged Sandstone Band");
@@ -1397,7 +1426,14 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
         // Verify F4: ranking preserves known slot AND equipped replacement item name!
         let db = ItemDb::from_raidbots(&rb_dir).unwrap();
         let inputs = Inputs::load(&run.dir);
-        let rep = rank::build(run, &Context { db: &db, inputs: &inputs }, Focus::Raid);
+        let rep = rank::build(
+            run,
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::Raid,
+        );
         assert_eq!(rep.rows[0].slot.as_deref(), Some("finger1"));
         assert_eq!(rep.rows[0].replaces.as_deref(), Some("Old Signet"));
         assert!(rep.rows[0].subtitle.contains("Ring 1"));
@@ -1414,8 +1450,19 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
             "owned": false,
             "ilvl": 334
         }]);
-        fs::write(meta_path, serde_json::to_vec_pretty(&empty_slot_meta).unwrap()).unwrap();
-        let rep_fallback = rank::build(run, &Context { db: &db, inputs: &inputs }, Focus::Raid);
+        fs::write(
+            meta_path,
+            serde_json::to_vec_pretty(&empty_slot_meta).unwrap(),
+        )
+        .unwrap();
+        let rep_fallback = rank::build(
+            run,
+            &Context {
+                db: &db,
+                inputs: &inputs,
+            },
+            Focus::Raid,
+        );
         assert_eq!(rep_fallback.rows[0].slot.as_deref(), Some("finger1"));
         assert_eq!(rep_fallback.rows[0].replaces.as_deref(), Some("Old Signet"));
 
@@ -1437,9 +1484,18 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
         let cases: &[(&str, &[u8])] = &[
             ("empty.json", b""),
             ("binary.json", &[0x00, 0xFF, 0xFE, 0x80, 0x13, 0x37]),
-            ("truncated.json", br#"{"version":"1210","sim":{"players":[{"name":"Nem""#),
-            ("wrong_schema.json", br#"{"raidbots_v99":true,"results":[]}"#),
-            ("no_players.json", br#"{"version":"1210","sim":{"players":[]}}"#),
+            (
+                "truncated.json",
+                br#"{"version":"1210","sim":{"players":[{"name":"Nem""#,
+            ),
+            (
+                "wrong_schema.json",
+                br#"{"raidbots_v99":true,"results":[]}"#,
+            ),
+            (
+                "no_players.json",
+                br#"{"version":"1210","sim":{"players":[]}}"#,
+            ),
         ];
         for (name, bytes) in cases {
             let p = src_dir.join(name);
@@ -1492,19 +1548,28 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
 
         let chars = runs::discover(&root);
         assert_eq!(chars.len(), 1);
-        assert_eq!(chars[0].runs.len(), 2, "expected 1 local + 1 raidbots run with zero duplicates");
+        assert_eq!(
+            chars[0].runs.len(),
+            2,
+            "expected 1 local + 1 raidbots run with zero duplicates"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn b1_raidbots_fetch_error_messages_cover_too_large_io_and_offline() {
-        assert!(raidbots_fetch_error_message(&FetchError::TooLarge(50 * 1024 * 1024)).contains("50 MB"));
+        assert!(
+            raidbots_fetch_error_message(&FetchError::TooLarge(50 * 1024 * 1024)).contains("50 MB")
+        );
         assert_eq!(
             raidbots_fetch_error_message(&FetchError::Io("disk full".into())),
             copy::ERR_INVALID_RAIDBOTS_URL
         );
-        assert!(raidbots_fetch_error_message(&FetchError::Transport("connection refused".into())).contains("offline"));
+        assert!(
+            raidbots_fetch_error_message(&FetchError::Transport("connection refused".into()))
+                .contains("offline")
+        );
     }
 
     #[test]
@@ -1543,7 +1608,10 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
         fs::write(&report_path, rep1).unwrap();
         let a = import_local_json(&report_path, &root).unwrap();
         let a_repeat = import_local_json(&report_path, &root).unwrap();
-        assert_eq!(a.run_id, a_repeat.run_id, "re-importing identical bytes stays idempotent");
+        assert_eq!(
+            a.run_id, a_repeat.run_id,
+            "re-importing identical bytes stays idempotent"
+        );
 
         fs::write(&report_path, rep2).unwrap();
         let b = import_local_json(&report_path, &root).unwrap();
@@ -1592,10 +1660,19 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
         assert!(merged_simc.contains("1030/m/2144/158366/334"));
         assert!(merged_simc.contains("1030/m/2144/158367/334"));
 
-        let merged_meta = runs::read_meta(&sims_dir.join(format!("{}_meta.json", r1.run_id))).unwrap();
+        let merged_meta =
+            runs::read_meta(&sims_dir.join(format!("{}_meta.json", r1.run_id))).unwrap();
         assert_eq!(merged_meta.len(), 2);
-        assert!(merged_meta.iter().any(|m| m.id == 158366 && m.slot == "finger1"));
-        assert!(merged_meta.iter().any(|m| m.id == 158367 && m.slot == "finger2"));
+        assert!(
+            merged_meta
+                .iter()
+                .any(|m| m.id == 158366 && m.slot == "finger1")
+        );
+        assert!(
+            merged_meta
+                .iter()
+                .any(|m| m.id == 158367 && m.slot == "finger2")
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1620,10 +1697,22 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
             }
         }"#;
         let cancel = AtomicBool::new(true);
-        let res = import_json_bytes_cancellable(sample.as_bytes(), &root, Some("rb_cancel"), Some(&cancel), None);
+        let res = import_json_bytes_cancellable(
+            sample.as_bytes(),
+            &root,
+            Some("rb_cancel"),
+            Some(&cancel),
+            None,
+        );
         assert!(matches!(res, Err(ImportError::Cancelled)));
-        assert!(runs::discover(&root).is_empty(), "cancelled import must not write any run");
-        assert!(!root.join("rogue").exists(), "cancelled import must not create character folders");
+        assert!(
+            runs::discover(&root).is_empty(),
+            "cancelled import must not write any run"
+        );
+        assert!(
+            !root.join("rogue").exists(),
+            "cancelled import must not create character folders"
+        );
 
         // Rollback test: file1 is new, file2 already exists ("orig"), file3 destination is a non-empty dir
         // (fails atomic replace on both Windows and macOS/POSIX!).
@@ -1642,7 +1731,10 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
             (dir_blocker.clone(), b"stage-bytes".to_vec()),
         ]);
         assert!(err.is_err());
-        assert!(!file1.exists(), "newly created file1 must be removed on rollback");
+        assert!(
+            !file1.exists(),
+            "newly created file1 must be removed on rollback"
+        );
         assert_eq!(
             fs::read(&file2).unwrap(),
             b"original-meta",
@@ -1654,11 +1746,20 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
 
     #[test]
     fn p1_10_multi_word_spec_slug_unifies_beast_mastery_with_sim_runner() {
-        assert_eq!(spec_slug_from_full_spec("Beast Mastery Hunter"), "beast_mastery");
-        assert_eq!(spec_slug_from_full_spec("Marksmanship Hunter"), "marksmanship");
+        assert_eq!(
+            spec_slug_from_full_spec("Beast Mastery Hunter"),
+            "beast_mastery"
+        );
+        assert_eq!(
+            spec_slug_from_full_spec("Marksmanship Hunter"),
+            "marksmanship"
+        );
         assert_eq!(spec_slug_from_full_spec("Unholy Death Knight"), "unholy");
         assert_eq!(spec_slug_from_full_spec("Havoc Demon Hunter"), "havoc");
-        assert_eq!(spec_slug_from_full_spec("Two Word Spec Mage"), "two_word_spec");
+        assert_eq!(
+            spec_slug_from_full_spec("Two Word Spec Mage"),
+            "two_word_spec"
+        );
         assert_eq!(spec_slug_from_full_spec("Hunter"), "");
 
         let base = std::env::temp_dir().join(format!(
@@ -1685,7 +1786,11 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
         )
         .unwrap();
         assert_eq!(
-            format!("{}/{}", parsed.class_slug().unwrap(), parsed.char_slug().unwrap()),
+            format!(
+                "{}/{}",
+                parsed.class_slug().unwrap(),
+                parsed.char_slug().unwrap()
+            ),
             imported.char_key
         );
 
@@ -1715,10 +1820,20 @@ profileset.\"bad_head_smuggle\"+=head=Bad html=evil.html,id=12345\n";
             }
         }"#;
         let simbot = extract_simbot_value(non_dropt.as_bytes()).unwrap().unwrap();
-        assert_eq!(simbot.get("charClass").and_then(Value::as_str), Some("rogue"));
+        assert_eq!(
+            simbot.get("charClass").and_then(Value::as_str),
+            Some("rogue")
+        );
         assert!(extract_simbot_value(br#"{"sim":{}}"#).unwrap().is_none());
 
-        let res = import_json_bytes_cancellable(non_dropt.as_bytes(), &base, Some("rb_nodropt"), None, None).unwrap();
+        let res = import_json_bytes_cancellable(
+            non_dropt.as_bytes(),
+            &base,
+            Some("rb_nodropt"),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(res.tag, Tag::Slice);
 
         // Droptimizer `/` format uses the caller's shared ItemDb without reading the corrupt disk files.

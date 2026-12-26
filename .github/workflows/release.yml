@@ -20,13 +20,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.96.0"
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "App -> target"
 
@@ -67,11 +69,74 @@ jobs:
 
       - name: Run tests
         working-directory: App
-        run: cargo test
+        run: cargo test --locked --workspace
 
       - name: Build release binaries
-        working-directory: App
-        run: cargo build --release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Root = if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_WORKSPACE)) { $env:GITHUB_WORKSPACE } else { (Get-Location).Path }
+          $CargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $RustFlags = @(
+            "-C", "target-feature=+crt-static",
+            "-C", "link-arg=/PDBALTPATH:%_PDB%",
+            "--remap-path-prefix=$CargoHome=/cargo",
+            "--remap-path-prefix=$($env:USERPROFILE)=/home",
+            "--remap-path-prefix=$Root=/src"
+          )
+          $TomlArray = ($RustFlags | ForEach-Object { '"' + ($_ -replace '\\', '\\' -replace '"', '\"') + '"' }) -join ', '
+          $CargoConfigArg = "target.x86_64-pc-windows-msvc.rustflags=[$TomlArray]"
+          Push-Location App
+          try {
+            cargo build --release --locked --config $CargoConfigArg
+            if ($LASTEXITCODE -ne 0) { throw "cargo build --release --locked failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Verify static CRT and zero local build-path leaks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Root = if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_WORKSPACE)) { $env:GITHUB_WORKSPACE } else { (Get-Location).Path }
+          $CargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $LeakNeedles = @()
+          foreach ($Raw in @($env:USERPROFILE, $CargoHome, $Root)) {
+            if (-not [string]::IsNullOrWhiteSpace($Raw)) {
+              $LeakNeedles += $Raw
+              $Slash = $Raw -replace '\\', '/'
+              if ($Slash -ne $Raw) { $LeakNeedles += $Slash }
+            }
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:USERNAME)) {
+            $LeakNeedles += "Users\$($env:USERNAME)"
+            $LeakNeedles += "Users/$($env:USERNAME)"
+          }
+          $UniqueNeedles = @($LeakNeedles | Select-Object -Unique)
+
+          foreach ($ExePath in @("App/target/release/NemSimCoach.exe", "App/target/release/simcoach.exe")) {
+            if (-not (Test-Path $ExePath)) {
+              throw "Expected release binary not found: $ExePath"
+            }
+            $ExeBytes = [System.IO.File]::ReadAllBytes((Resolve-Path $ExePath).Path)
+            $ExeAscii = [System.Text.Encoding]::Latin1.GetString($ExeBytes)
+            $ExeUtf16 = [System.Text.Encoding]::Unicode.GetString($ExeBytes)
+
+            foreach ($Needle in $UniqueNeedles) {
+              $Pattern = [regex]::Escape($Needle)
+              $AsciiHits = [regex]::Matches($ExeAscii, $Pattern, 'IgnoreCase').Count
+              $Utf16Hits = [regex]::Matches($ExeUtf16, $Pattern, 'IgnoreCase').Count
+              if ($AsciiHits -gt 0 -or $Utf16Hits -gt 0) {
+                throw "Release binary $ExePath leaked local path '$Needle' (ASCII=$AsciiHits, UTF-16LE=$Utf16Hits)."
+              }
+            }
+
+            $VcRuntimeHits = [regex]::Matches($ExeAscii, [regex]::Escape('VCRUNTIME140.dll'), 'IgnoreCase').Count
+            if ($VcRuntimeHits -gt 0) {
+              throw "Release binary $ExePath references dynamic VCRUNTIME140.dll ($VcRuntimeHits hits); expected static CRT."
+            }
+            Write-Host "Verified static CRT and zero local path leaks in $ExePath (checked $($UniqueNeedles.Count) needles)."
+          }
 
       - name: Package Windows x64 ZIP
         shell: pwsh
@@ -95,7 +160,7 @@ jobs:
           Get-Item $zipPath
 
       - name: Upload Windows x64 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Nem-Sim-Coach-windows-x64
           path: dist/Nem-Sim-Coach-*-windows-x64.zip
@@ -107,15 +172,16 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain (arm64 + x86_64)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: "1.96.0"
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "App -> target"
 
@@ -161,15 +227,25 @@ jobs:
 
       - name: Run tests
         working-directory: App
-        run: cargo test
+        run: cargo test --locked --workspace
 
       - name: Build Apple Silicon (aarch64) release
+        shell: bash
         working-directory: App
-        run: cargo build --release --target aarch64-apple-darwin
+        run: |
+          set -euo pipefail
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          REMAP_FLAGS="[\"--remap-path-prefix=${CARGO_HOME_DIR}=/cargo\", \"--remap-path-prefix=${HOME}=/home\", \"--remap-path-prefix=${GITHUB_WORKSPACE}=/src\"]"
+          cargo build --release --locked --target aarch64-apple-darwin --config "target.aarch64-apple-darwin.rustflags=${REMAP_FLAGS}"
 
       - name: Build Intel (x86_64) release
+        shell: bash
         working-directory: App
-        run: cargo build --release --target x86_64-apple-darwin
+        run: |
+          set -euo pipefail
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          REMAP_FLAGS="[\"--remap-path-prefix=${CARGO_HOME_DIR}=/cargo\", \"--remap-path-prefix=${HOME}=/home\", \"--remap-path-prefix=${GITHUB_WORKSPACE}=/src\"]"
+          cargo build --release --locked --target x86_64-apple-darwin --config "target.x86_64-apple-darwin.rustflags=${REMAP_FLAGS}"
 
       - name: Assemble Universal .app bundle, sign, and zip
         shell: bash
@@ -214,6 +290,41 @@ jobs:
             echo "${info}" | grep -q "arm64"
             echo "${info}" | grep -q "x86_64"
           done
+
+          # Verify zero local build-path leaks in both Universal Mach-O binaries.
+          MACOS_BIN_DIR="${MACOS_DIR}" python3 - <<'PY'
+          import os
+          import sys
+
+          bin_dir = os.environ["MACOS_BIN_DIR"]
+          needles = []
+          for val in (
+              os.environ.get("CARGO_HOME", ""),
+              os.environ.get("HOME", ""),
+              os.environ.get("GITHUB_WORKSPACE", ""),
+              f"/Users/{os.environ['USER']}" if os.environ.get("USER") else "",
+          ):
+              if val and val not in needles:
+                  needles.append(val)
+
+          for name in ("NemSimCoach", "simcoach"):
+              bin_path = os.path.join(bin_dir, name)
+              with open(bin_path, "rb") as fh:
+                  data = fh.read()
+              ascii_text = data.decode("latin-1").lower()
+              utf16_text = data.decode("utf-16-le", errors="ignore").lower()
+              for needle in needles:
+                  low = needle.lower()
+                  a_hits = ascii_text.count(low)
+                  u_hits = utf16_text.count(low)
+                  if a_hits > 0 or u_hits > 0:
+                      print(
+                          f"::error::Release binary {bin_path} leaked local path '{needle}' (ASCII={a_hits}, UTF-16LE={u_hits}).",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+              print(f"Verified zero local path leaks in {bin_path} (checked {len(needles)} needles).")
+          PY
 
           # Icon hook: prefer prebuilt AppIcon.icns, else convert AppIcon.png via sips + iconutil.
           HAS_ICON=0
@@ -311,7 +422,7 @@ jobs:
           ls -lh "${ZIP_PATH}"
 
       - name: Upload macOS Universal artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Nem-Sim-Coach-macos-universal
           path: dist/Nem-Sim-Coach-*-macos-universal.zip
@@ -327,7 +438,7 @@ jobs:
       contents: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true

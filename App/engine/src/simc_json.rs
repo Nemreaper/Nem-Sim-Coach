@@ -630,10 +630,8 @@ mod tests {
         assert!(parse_stage(r#"{"sim":{"players":[]}}"#).is_err());
 
         // Invalid UTF-8 binary file rejected cleanly by read_stage.
-        let dir = std::env::temp_dir().join(format!(
-            "nem_sim_coach_b1_simc_json_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nem_sim_coach_b1_simc_json_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let bin_path = dir.join("binary.json");
