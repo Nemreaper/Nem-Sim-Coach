@@ -8,24 +8,34 @@ use crate::net_http::{
     FetchError, FetchOptions, UrlPolicy, build_metadata_http_agent, fetch_to_writer,
     open_https_url, validate_https_url,
 };
+use crate::self_update::{
+    self, DownloadProgress, InstallCapability, RealFileOps, ReleaseAsset, SelfUpdateConfig,
+    SelfUpdateError, StagedUpdate, TargetPlatform, UreqTransport,
+};
 use serde::Deserialize;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 use url::Url;
 
-/// Verbatim microcopy for update notifications and manual checks.
+/// Verbatim microcopy for update notifications, manual checks, and in-app self-updates.
 pub mod copy {
     use super::SemVer;
 
     pub const BTN_CHECK_FOR_UPDATES: &str = "Check for updates";
     pub const STATUS_CHECKING: &str = "Checking for updates…";
+    pub const STATUS_VERIFYING: &str = "Verifying SHA-256 checksum…";
+    pub const STATUS_INSTALLING: &str = "Installing update and restarting…";
     pub const LINK_RELEASE_NOTES: &str = "Release notes";
+    pub const BTN_DOWNLOAD_UPDATE: &str = "Download update";
     pub const BTN_DOWNLOAD_GITHUB: &str = "Download on GitHub";
+    pub const BTN_CLOSE_AND_INSTALL: &str = "Close & Install Now";
+    pub const BTN_LATER: &str = "Later";
+    pub const BTN_CANCEL: &str = "Cancel";
     pub const BTN_RETRY: &str = "Retry";
-    pub const BTN_OPEN_GITHUB_RELEASE: &str = "Open GitHub Release";
 
     pub const ERR_CHECK_FAILED: &str =
         "Couldn't check for updates. Check your connection and try again, or open GitHub Releases.";
@@ -41,7 +51,22 @@ pub mod copy {
     pub fn version_available(version: SemVer) -> String {
         format!("Version v{version} is available.")
     }
+
+    pub fn ready_to_install(tag: &str) -> String {
+        format!(
+            "Version {tag} is downloaded and verified (SHA-256). Close and restart {} to install?",
+            crate::APP_NAME
+        )
+    }
 }
+
+pub const REPO_NAME: &str = "Nem-Sim-Coach";
+pub const WINDOWS_ZIP_PATTERN: &str = "Nem-Sim-Coach-v{version}-windows-x64.zip";
+pub const MACOS_ZIP_PATTERN: &str = "Nem-Sim-Coach-v{version}-macos-universal.zip";
+pub const WINDOWS_PRIMARY_EXE: &str = "NemSimCoach.exe";
+pub const WINDOWS_COMPANION_EXES: &[&str] = &["simcoach.exe"];
+pub const MACOS_APP_BUNDLE: &str = "Nem Sim Coach.app";
+pub const MACOS_PRIMARY_EXE: &str = "NemSimCoach";
 
 pub const GITHUB_RELEASES_LATEST_API: &str =
     "https://api.github.com/repos/Nemreaper/Nem-Sim-Coach/releases/latest";
@@ -51,6 +76,36 @@ pub const GITHUB_ACCEPT_HEADER: &str = "application/vnd.github+json";
 
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 pub const UPDATER_METADATA_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Builds the relaunch CLI arguments for `Nem-Sim-Coach`, preserving absolutized `--root <path>`
+/// when explicitly supplied and never forwarding `--shot`.
+pub fn build_relaunch_args(root_arg: Option<&Path>) -> Vec<String> {
+    let Some(root) = root_arg.filter(|p| !p.as_os_str().is_empty()) else {
+        return Vec::new();
+    };
+    let abs = self_update::absolutize_cli_path(root);
+    vec!["--root".to_string(), abs.to_string_lossy().into_owned()]
+}
+
+/// Builds the canonical `SelfUpdateConfig` for `Nem-Sim-Coach`.
+///
+/// `data_dir` MUST be the app's resolved runtime `app_data` directory (`WorkspaceState.app_data`),
+/// NOT the simming `--root` workspace directory.
+pub fn build_self_update_config(data_dir: PathBuf, root_arg: Option<&Path>) -> SelfUpdateConfig {
+    SelfUpdateConfig {
+        repo_name: REPO_NAME,
+        app_display_name: crate::APP_NAME,
+        windows_zip_pattern: WINDOWS_ZIP_PATTERN,
+        macos_zip_pattern: MACOS_ZIP_PATTERN,
+        windows_primary_exe: WINDOWS_PRIMARY_EXE,
+        windows_companion_exes: WINDOWS_COMPANION_EXES,
+        macos_app_bundle: MACOS_APP_BUNDLE,
+        macos_primary_exe: MACOS_PRIMARY_EXE,
+        data_dir,
+        user_agent: format!("{REPO_NAME}/{}", current_app_version()),
+        relaunch_args: build_relaunch_args(root_arg),
+    }
+}
 
 /// Strict 3-component SemVer (`X.Y.Z`, ASCII digits only, no prerelease/build suffix).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -110,6 +165,7 @@ pub struct ReleaseInfo {
     pub tag: String,
     pub summary: String,
     pub release_notes_url: String,
+    pub assets: Vec<ReleaseAsset>,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +177,8 @@ struct GhReleasePayload {
     prerelease: bool,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    assets: Vec<ReleaseAsset>,
 }
 
 /// Extracts a concise single-line summary from GitHub release notes markdown.
@@ -180,6 +238,7 @@ pub fn parse_github_release(
         tag,
         summary,
         release_notes_url,
+        assets: payload.assets,
     }))
 }
 
@@ -210,6 +269,12 @@ pub fn open_github_release_url(raw_url: Option<&str>) -> Result<(), String> {
     open_https_url(&url)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateErrorKind {
+    Check,
+    DownloadOrInstall,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum UpdatePhase {
     #[default]
@@ -221,9 +286,25 @@ pub enum UpdatePhase {
         version: String,
     },
     Available(ReleaseInfo),
+    Downloading {
+        release: ReleaseInfo,
+        progress: DownloadProgress,
+    },
+    Verifying {
+        release: ReleaseInfo,
+    },
+    ReadyToInstall {
+        release: ReleaseInfo,
+        staged: StagedUpdate,
+    },
+    Installing {
+        release: ReleaseInfo,
+    },
     Error {
         message: String,
         details: Option<String>,
+        kind: UpdateErrorKind,
+        retryable: bool,
     },
 }
 
@@ -231,6 +312,10 @@ pub enum UpdaterMsg {
     CheckUpToDate { manual: bool },
     CheckFound { release: ReleaseInfo, manual: bool },
     CheckFailed { manual: bool, details: String },
+    DownloadProgress(DownloadProgress),
+    DownloadVerifying,
+    DownloadReady(StagedUpdate),
+    DownloadFailed(SelfUpdateError),
     Cancelled,
 }
 
@@ -309,14 +394,92 @@ pub fn start_update_check(manual: bool, ctx: eframe::egui::Context) -> UpdaterJo
     UpdaterJobHandle { rx, cancel }
 }
 
-/// UI-facing controller for background update checks, snooze state, and drawer visibility.
-#[derive(Default)]
+/// Spawns a non-blocking HTTPS download + SHA-256 verification + ZIP pre-validation job.
+pub fn start_update_download(
+    config: SelfUpdateConfig,
+    release: ReleaseInfo,
+    ctx: eframe::egui::Context,
+) -> UpdaterJobHandle {
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c = cancel.clone();
+    let version = release.version.to_string();
+    let assets = release.assets;
+    std::thread::spawn(move || {
+        let exe_path = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(UpdaterMsg::DownloadFailed(SelfUpdateError::SwapFailed(
+                    format!("unable to locate current executable: {e}"),
+                )));
+                ctx.request_repaint();
+                return;
+            }
+        };
+        let transport = UreqTransport::new(config.user_agent.clone());
+        let files = RealFileOps;
+        let tx_prog = tx.clone();
+        let ctx_prog = ctx.clone();
+        let tx_ver = tx.clone();
+        let ctx_ver = ctx.clone();
+        let res = self_update::download_and_stage_with(
+            &config,
+            TargetPlatform::current(),
+            &version,
+            &assets,
+            &exe_path,
+            std::process::id(),
+            &transport,
+            &files,
+            &c,
+            move |progress| {
+                let _ = tx_prog.send(UpdaterMsg::DownloadProgress(progress));
+                ctx_prog.request_repaint();
+            },
+            move || {
+                let _ = tx_ver.send(UpdaterMsg::DownloadVerifying);
+                ctx_ver.request_repaint();
+            },
+        );
+        match res {
+            Ok(staged) => {
+                let _ = tx.send(UpdaterMsg::DownloadReady(staged));
+            }
+            Err(SelfUpdateError::Cancelled) => {
+                let _ = tx.send(UpdaterMsg::Cancelled);
+            }
+            Err(err) => {
+                let _ = tx.send(UpdaterMsg::DownloadFailed(err));
+            }
+        }
+        ctx.request_repaint();
+    });
+    UpdaterJobHandle { rx, cancel }
+}
+
+/// UI-facing controller for background update checks, in-app downloads, snooze state, and drawer visibility.
 pub struct UpdaterController {
     pub phase: UpdatePhase,
     pub drawer_open: bool,
     pub snoozed_version: Option<SemVer>,
     pub last_known_release: Option<ReleaseInfo>,
+    pub capability: InstallCapability,
+    pub cancelling: bool,
     job: JobSlot<UpdaterJobHandle>,
+}
+
+impl Default for UpdaterController {
+    fn default() -> Self {
+        Self {
+            phase: UpdatePhase::Idle,
+            drawer_open: false,
+            snoozed_version: None,
+            last_known_release: None,
+            capability: InstallCapability::Supported,
+            cancelling: false,
+            job: JobSlot::default(),
+        }
+    }
 }
 
 impl Drop for UpdaterController {
@@ -327,7 +490,14 @@ impl Drop for UpdaterController {
 
 impl UpdaterController {
     pub fn is_busy(&self) -> bool {
-        matches!(self.phase, UpdatePhase::Checking { .. })
+        self.cancelling
+            || matches!(
+                self.phase,
+                UpdatePhase::Checking { .. }
+                    | UpdatePhase::Downloading { .. }
+                    | UpdatePhase::Verifying { .. }
+                    | UpdatePhase::Installing { .. }
+            )
     }
 
     pub fn start_check(&mut self, manual: bool, ctx: &eframe::egui::Context) {
@@ -337,8 +507,54 @@ impl UpdaterController {
         if manual {
             self.snoozed_version = None;
         }
+        self.cancelling = false;
         self.phase = UpdatePhase::Checking { manual };
         self.job.set(start_update_check(manual, ctx.clone()));
+    }
+
+    pub fn start_download(&mut self, config: SelfUpdateConfig, ctx: &eframe::egui::Context) {
+        if self.is_busy() || !matches!(self.capability, InstallCapability::Supported) {
+            return;
+        }
+        let release = match &self.phase {
+            UpdatePhase::Available(r) => r.clone(),
+            _ => match &self.last_known_release {
+                Some(r) => r.clone(),
+                None => return,
+            },
+        };
+        self.cancelling = false;
+        self.drawer_open = true;
+        self.phase = UpdatePhase::Downloading {
+            release: release.clone(),
+            progress: DownloadProgress {
+                downloaded_bytes: 0,
+                total_bytes: None,
+            },
+        };
+        self.job
+            .set(start_update_download(config, release, ctx.clone()));
+    }
+
+    /// Signals cancellation to the active download worker while retaining the job handle and
+    /// `cancelling` state until the worker reports `Cancelled` (or disconnects), preventing a new
+    /// download from racing with the old worker's staging-directory cleanup.
+    pub fn cancel_download(&mut self) {
+        if self.job.is_active() {
+            self.cancelling = true;
+            self.job.signal_cancel();
+        } else {
+            self.cancelling = false;
+            if let Some(rel) = self.last_known_release.clone() {
+                self.phase = UpdatePhase::Available(rel);
+            } else {
+                self.phase = UpdatePhase::Idle;
+            }
+        }
+    }
+
+    pub fn defer_install(&mut self) {
+        self.drawer_open = false;
     }
 
     pub fn snooze_current(&mut self) {
@@ -359,7 +575,11 @@ impl UpdaterController {
 
     pub fn active_version(&self) -> Option<SemVer> {
         match &self.phase {
-            UpdatePhase::Available(r) => Some(r.version),
+            UpdatePhase::Available(r)
+            | UpdatePhase::Downloading { release: r, .. }
+            | UpdatePhase::Verifying { release: r }
+            | UpdatePhase::ReadyToInstall { release: r, .. }
+            | UpdatePhase::Installing { release: r } => Some(r.version),
             _ => None,
         }
     }
@@ -374,11 +594,15 @@ impl UpdaterController {
                     Some(copy::top_bar_pill(r.version))
                 }
             }
+            UpdatePhase::Downloading { release, .. }
+            | UpdatePhase::Verifying { release }
+            | UpdatePhase::ReadyToInstall { release, .. }
+            | UpdatePhase::Installing { release } => Some(copy::top_bar_pill(release.version)),
             _ => None,
         }
     }
 
-    /// Polls background update check messages via [`JobSlot`].
+    /// Polls background update check and download messages via [`JobSlot`].
     pub fn poll(&mut self) {
         let mut job = std::mem::take(&mut self.job);
         job.poll_with(|ev| match ev {
@@ -405,10 +629,13 @@ impl UpdaterController {
                 true
             }
             JobEvent::Msg(UpdaterMsg::CheckFailed { manual, details }) => {
+                self.cancelling = false;
                 if manual {
                     self.phase = UpdatePhase::Error {
                         message: copy::ERR_CHECK_FAILED.into(),
                         details: Some(details),
+                        kind: UpdateErrorKind::Check,
+                        retryable: true,
                     };
                     self.drawer_open = true;
                 } else {
@@ -416,21 +643,97 @@ impl UpdaterController {
                 }
                 true
             }
+            JobEvent::Msg(UpdaterMsg::DownloadProgress(progress)) => {
+                if !self.cancelling
+                    && let UpdatePhase::Downloading { release, .. } = &self.phase
+                {
+                    self.phase = UpdatePhase::Downloading {
+                        release: release.clone(),
+                        progress,
+                    };
+                }
+                false
+            }
+            JobEvent::Msg(UpdaterMsg::DownloadVerifying) => {
+                if !self.cancelling
+                    && let UpdatePhase::Downloading { release, .. } = &self.phase
+                {
+                    self.phase = UpdatePhase::Verifying {
+                        release: release.clone(),
+                    };
+                }
+                false
+            }
+            JobEvent::Msg(UpdaterMsg::DownloadReady(staged)) => {
+                self.cancelling = false;
+                let release = match &self.phase {
+                    UpdatePhase::Downloading { release, .. }
+                    | UpdatePhase::Verifying { release } => Some(release.clone()),
+                    _ => self.last_known_release.clone(),
+                };
+                if let Some(release) = release {
+                    self.phase = UpdatePhase::ReadyToInstall { release, staged };
+                    self.drawer_open = true;
+                }
+                true
+            }
+            JobEvent::Msg(UpdaterMsg::DownloadFailed(err)) => {
+                self.cancelling = false;
+                self.phase = UpdatePhase::Error {
+                    message: err.user_message(),
+                    details: Some(format!("{err:?}")),
+                    kind: UpdateErrorKind::DownloadOrInstall,
+                    retryable: err.is_retryable(),
+                };
+                self.drawer_open = true;
+                true
+            }
             JobEvent::Msg(UpdaterMsg::Cancelled) => {
-                self.phase = UpdatePhase::Idle;
+                self.cancelling = false;
+                if matches!(
+                    self.phase,
+                    UpdatePhase::Downloading { .. } | UpdatePhase::Verifying { .. }
+                ) && let Some(rel) = self.last_known_release.clone()
+                {
+                    self.phase = UpdatePhase::Available(rel);
+                } else {
+                    self.phase = UpdatePhase::Idle;
+                }
                 true
             }
             JobEvent::Disconnected => {
-                if let UpdatePhase::Checking { manual } = self.phase {
-                    if manual {
-                        self.phase = UpdatePhase::Error {
-                            message: copy::ERR_CHECK_FAILED.into(),
-                            details: Some("update check worker disconnected unexpectedly".into()),
-                        };
-                        self.drawer_open = true;
-                    } else {
-                        self.phase = UpdatePhase::Idle;
+                let was_cancelling = self.cancelling;
+                self.cancelling = false;
+                match self.phase {
+                    UpdatePhase::Checking { manual } => {
+                        if manual {
+                            self.phase = UpdatePhase::Error {
+                                message: copy::ERR_CHECK_FAILED.into(),
+                                details: Some(
+                                    "update check worker disconnected unexpectedly".into(),
+                                ),
+                                kind: UpdateErrorKind::Check,
+                                retryable: true,
+                            };
+                            self.drawer_open = true;
+                        } else {
+                            self.phase = UpdatePhase::Idle;
+                        }
                     }
+                    UpdatePhase::Downloading { .. } | UpdatePhase::Verifying { .. } => {
+                        if was_cancelling && let Some(rel) = self.last_known_release.clone() {
+                            self.phase = UpdatePhase::Available(rel);
+                        } else {
+                            self.phase = UpdatePhase::Error {
+                                message: "Update download stopped unexpectedly. Try again or use Download on GitHub.".into(),
+                                details: Some("update download worker disconnected unexpectedly".into()),
+                                kind: UpdateErrorKind::DownloadOrInstall,
+                                retryable: true,
+                            };
+                            self.drawer_open = true;
+                        }
+                    }
+                    _ => {}
                 }
                 true
             }
@@ -567,6 +870,7 @@ mod tests {
             summary: "Update notifier".into(),
             release_notes_url: "https://github.com/Nemreaper/Nem-Sim-Coach/releases/tag/v0.5.0"
                 .into(),
+            assets: Vec::new(),
         };
         let mut ctrl = UpdaterController::default();
         ctrl.phase = UpdatePhase::Available(release);
@@ -633,5 +937,188 @@ mod tests {
         ctrl.poll();
         assert!(matches!(ctrl.phase, UpdatePhase::Error { .. }));
         assert!(!ctrl.job.is_active());
+    }
+
+    #[test]
+    fn t03_self_update_config_companion_assets_and_absolutized_relaunch_args() {
+        let app_data = PathBuf::from("app_data_dir");
+        let cfg = build_self_update_config(app_data.clone(), Some(Path::new("relative_sim_root")));
+        assert_eq!(cfg.repo_name, "Nem-Sim-Coach");
+        assert_eq!(cfg.app_display_name, "Nem Sim Coach");
+        assert_eq!(
+            cfg.windows_zip_pattern,
+            "Nem-Sim-Coach-v{version}-windows-x64.zip"
+        );
+        assert_eq!(
+            cfg.macos_zip_pattern,
+            "Nem-Sim-Coach-v{version}-macos-universal.zip"
+        );
+        assert_eq!(cfg.windows_primary_exe, "NemSimCoach.exe");
+        assert_eq!(cfg.windows_companion_exes, &["simcoach.exe"]);
+        assert_eq!(cfg.macos_app_bundle, "Nem Sim Coach.app");
+        assert_eq!(cfg.macos_primary_exe, "NemSimCoach");
+        assert_eq!(cfg.data_dir, app_data);
+        assert_eq!(
+            cfg.user_agent,
+            format!("Nem-Sim-Coach/{}", current_app_version())
+        );
+
+        // Relaunch preserves absolutized --root and never includes --shot.
+        assert_eq!(cfg.relaunch_args.len(), 2);
+        assert_eq!(cfg.relaunch_args[0], "--root");
+        let relaunch_path = PathBuf::from(&cfg.relaunch_args[1]);
+        assert!(
+            relaunch_path.is_absolute(),
+            "relative --root must be absolutized for relaunch: {relaunch_path:?}"
+        );
+        assert!(relaunch_path.ends_with("relative_sim_root"));
+        assert!(!cfg.relaunch_args.iter().any(|a| a == "--shot"));
+
+        let no_root_cfg = build_self_update_config(app_data, None);
+        assert!(no_root_cfg.relaunch_args.is_empty());
+
+        // Release metadata deserializes assets (incl. optional sha256 digest).
+        let json = br#"{
+            "tag_name": "v0.8.0",
+            "draft": false,
+            "prerelease": false,
+            "body": "In-app self-updater",
+            "assets": [
+                {
+                    "name": "Nem-Sim-Coach-v0.8.0-windows-x64.zip",
+                    "browser_download_url": "https://github.com/Nemreaper/Nem-Sim-Coach/releases/download/v0.8.0/Nem-Sim-Coach-v0.8.0-windows-x64.zip",
+                    "size": 5242880,
+                    "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                }
+            ]
+        }"#;
+        let rel = parse_github_release(json, "0.7.4").unwrap().unwrap();
+        assert_eq!(rel.assets.len(), 1);
+        assert_eq!(rel.assets[0].name, "Nem-Sim-Coach-v0.8.0-windows-x64.zip");
+        assert_eq!(rel.assets[0].size, 5_242_880);
+        assert_eq!(
+            rel.assets[0].digest.as_deref(),
+            Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn f2_rollback_failed_is_non_retryable_and_reports_all_restore_paths() {
+        let release = ReleaseInfo {
+            version: SemVer::parse_strict("0.8.0").unwrap(),
+            tag: "v0.8.0".into(),
+            summary: "Self-updater".into(),
+            release_notes_url: "https://github.com/Nemreaper/Nem-Sim-Coach/releases/tag/v0.8.0"
+                .into(),
+            assets: Vec::new(),
+        };
+        let mut ctrl = UpdaterController::default();
+        ctrl.phase = UpdatePhase::Downloading {
+            release: release.clone(),
+            progress: DownloadProgress {
+                downloaded_bytes: 1024,
+                total_bytes: Some(2048),
+            },
+        };
+        ctrl.last_known_release = Some(release);
+        let (tx, rx) = channel();
+        ctrl.job.set(UpdaterJobHandle {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let err = SelfUpdateError::RollbackFailed {
+            backup_path: PathBuf::from("C:/Apps/NemSimCoach.exe.old"),
+            target_path: PathBuf::from("C:/Apps/NemSimCoach.exe"),
+            cause: "locked".into(),
+            additional_failures: vec![crate::self_update::UnrestoredBackup {
+                backup_path: PathBuf::from("C:/Apps/simcoach.exe.old"),
+                target_path: PathBuf::from("C:/Apps/simcoach.exe"),
+                cause: "locked".into(),
+            }],
+        };
+        assert!(!err.is_retryable());
+        tx.send(UpdaterMsg::DownloadFailed(err)).unwrap();
+        ctrl.poll();
+
+        match &ctrl.phase {
+            UpdatePhase::Error {
+                message,
+                kind,
+                retryable,
+                ..
+            } => {
+                assert_eq!(*kind, UpdateErrorKind::DownloadOrInstall);
+                assert!(!retryable, "RollbackFailed must not be retryable");
+                assert!(message.contains("NemSimCoach.exe.old"));
+                assert!(message.contains("NemSimCoach.exe"));
+                assert!(message.contains("simcoach.exe.old"));
+                assert!(message.contains("simcoach.exe"));
+                assert!(
+                    !message.to_ascii_lowercase().contains("intact"),
+                    "RollbackFailed must never claim previous version is intact: {message}"
+                );
+            }
+            other => panic!("expected UpdatePhase::Error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn f3_cancel_download_retains_handle_and_blocks_restart_until_cancelled() {
+        let release = ReleaseInfo {
+            version: SemVer::parse_strict("0.8.0").unwrap(),
+            tag: "v0.8.0".into(),
+            summary: "Self-updater".into(),
+            release_notes_url: "https://github.com/Nemreaper/Nem-Sim-Coach/releases/tag/v0.8.0"
+                .into(),
+            assets: Vec::new(),
+        };
+        let mut ctrl = UpdaterController::default();
+        ctrl.phase = UpdatePhase::Downloading {
+            release: release.clone(),
+            progress: DownloadProgress {
+                downloaded_bytes: 512,
+                total_bytes: Some(4096),
+            },
+        };
+        ctrl.last_known_release = Some(release.clone());
+        let (tx, rx) = channel();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        ctrl.job.set(UpdaterJobHandle {
+            rx,
+            cancel: cancel_flag.clone(),
+        });
+
+        // Cancelling must signal the worker while retaining the handle and busy/cancelling state.
+        ctrl.cancel_download();
+        assert!(cancel_flag.load(Ordering::Relaxed));
+        assert!(ctrl.cancelling);
+        assert!(ctrl.job.is_active());
+        assert!(ctrl.is_busy());
+        assert!(matches!(ctrl.phase, UpdatePhase::Downloading { .. }));
+
+        // Starting another download while cancelling must be ignored.
+        let ctx = eframe::egui::Context::default();
+        let cfg = build_self_update_config(PathBuf::from("app_data"), None);
+        ctrl.start_download(cfg, &ctx);
+        assert!(ctrl.cancelling);
+        assert!(ctrl.job.is_active());
+
+        // Late progress messages while cancelling do not clear cancelling or drop the handle.
+        tx.send(UpdaterMsg::DownloadProgress(DownloadProgress {
+            downloaded_bytes: 1024,
+            total_bytes: Some(4096),
+        }))
+        .unwrap();
+        ctrl.poll();
+        assert!(ctrl.cancelling);
+        assert!(ctrl.job.is_active());
+
+        // Once the worker acknowledges cancellation, the handle is released and phase returns to Available.
+        tx.send(UpdaterMsg::Cancelled).unwrap();
+        ctrl.poll();
+        assert!(!ctrl.cancelling);
+        assert!(!ctrl.job.is_active());
+        assert!(!ctrl.is_busy());
+        assert_eq!(ctrl.phase, UpdatePhase::Available(release));
     }
 }

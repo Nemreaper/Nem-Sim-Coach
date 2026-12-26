@@ -31,8 +31,11 @@ Grab the latest release for your OS from [GitHub Releases](https://github.com/Ne
 
 | Platform | Download File | Install & Run |
 |---|---|---|
-| **Windows** (`x64`) | `Nem-Sim-Coach-vX.Y.Z-windows-x64.zip` | Extract anywhere and run `NemSimCoach.exe` (portable, no installer) |
+| **Windows** (`x64`, recommended) | `Nem-Sim-Coach-vX.Y.Z-windows-x64-setup.exe` | Per-user installer (no admin UAC); installs `NemSimCoach.exe` and `simcoach.exe` to `%LOCALAPPDATA%\Programs\Nem Sim Coach\`, adds a Start Menu shortcut (optional Desktop shortcut), and works seamlessly with in-app updates |
+| **Windows** (`x64`, portable) | `Nem-Sim-Coach-vX.Y.Z-windows-x64.zip` | Extract anywhere and run `NemSimCoach.exe` (also includes `simcoach.exe`, no installer) |
 | **macOS** (`Universal` — Apple Silicon & Intel) | `Nem-Sim-Coach-vX.Y.Z-macos-universal.zip` | Unzip and drag `Nem Sim Coach.app` into **Applications** |
+
+- **Uninstall (Windows installer):** Close `NemSimCoach.exe` and `simcoach.exe`, then uninstall **Nem Sim Coach** from Windows **Installed apps** / **Add or remove programs**. Saved data in `%LOCALAPPDATA%\NemSimCoach` is preserved by default unless you opt in during interactive uninstall. In-app executable updates do not bump the Add/Remove Programs version number until `Setup.exe` is re-run.
 
 > [!NOTE]
 > **First launch on macOS (10 seconds):** These community builds aren't Apple-notarized, so macOS Gatekeeper may warn the first time you open the app.

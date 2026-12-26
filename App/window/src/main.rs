@@ -11,6 +11,7 @@ mod engine_mgr;
 mod model;
 mod net_http;
 mod raidbots_import;
+mod self_update;
 mod sim_runner;
 mod sim_view;
 mod theme;

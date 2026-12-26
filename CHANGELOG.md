@@ -2,6 +2,17 @@
 
 All notable changes to **Nem Sim Coach** are documented in this file.
 
+## [1.0.0] - 2026-12-26
+
+### In-App Self-Updater
+- Added SHA-256 verified in-app updates on Windows, replacing `NemSimCoach.exe` and companion `simcoach.exe` in lockstep with a prompt-to-close install flow.
+- Added active-job guards across all four background slots (local sim runner, Raidbots report import, Raidbots static data download, and workspace loader) plus a `simcoach.exe` companion-process lock check before applying an update.
+- Added automatic rollback on failed installs and startup cleanup of leftover staging files.
+
+### Windows Installer
+- Added a per-user Windows `Setup.exe` installer (Inno Setup 6, zero UAC prompts) bundling `NemSimCoach.exe`, `simcoach.exe`, and license notices into `%LOCALAPPDATA%\Programs\Nem Sim Coach\`.
+- Added running-binary lock checks on both `NemSimCoach.exe` and `simcoach.exe`, Start Menu and optional Desktop shortcuts, and clean uninstallation that preserves saved user data in `%LOCALAPPDATA%\NemSimCoach` by default.
+
 ## [0.7.4] - 2026-12-25
 
 ### Release Hardening & Quality

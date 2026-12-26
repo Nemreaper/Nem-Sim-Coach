@@ -8,10 +8,14 @@ use crate::engine_mgr::{
 };
 use crate::model::{self, CharData, Msg, ReloadHandle, RunData};
 use crate::raidbots_import::{self, ImportJobHandle, ImportMsg};
+use crate::self_update::{
+    self, Extractor, FileOps, Launcher, RetryPolicy, SelfUpdateConfig, SelfUpdateError,
+    TargetPlatform,
+};
 use crate::sim_runner::{self, SimJobHandle, SimMsg, SimRequest};
 use crate::sim_view::{DownloadProgress, ErrorKind, InlineError, SimProgress, SimUiState};
 use crate::theme::{GOLD, INFO, INK, INK2, LOSS, MUTED, WIN, class_color};
-use crate::updater::UpdaterController;
+use crate::updater::{self, UpdateErrorKind, UpdatePhase, UpdaterController};
 use eframe::egui::{self, Color32};
 use engine::items::SourceKind;
 use engine::rank::{self, Focus, Origin, Report, Row};
@@ -125,6 +129,14 @@ impl<H: JobHandle> JobSlot<H> {
 
     pub fn cancel(&mut self) {
         if let Some(mut h) = self.handle.take() {
+            h.cancel_handle();
+        }
+    }
+
+    /// Signals cancellation to the active worker while retaining the handle until the worker
+    /// acknowledges cancellation or disconnects (preventing premature re-entry / staging races).
+    pub fn signal_cancel(&mut self) {
+        if let Some(h) = self.handle.as_mut() {
             h.cancel_handle();
         }
     }
@@ -386,6 +398,7 @@ pub struct WorkspaceState {
     data_job: JobSlot<EngineJobHandle>,
     import_job: JobSlot<ImportJobHandle>,
     pub updater: UpdaterController,
+    pub install_in_progress: bool,
     pending_select: Option<PendingSelect>,
     pub pending_toast: Option<(String, bool)>,
     pub char_idx: usize,
@@ -430,6 +443,7 @@ impl Default for WorkspaceState {
             sim_job: JobSlot::default(),
             import_job: JobSlot::default(),
             updater: UpdaterController::default(),
+            install_in_progress: false,
             pending_select: None,
             pending_toast: None,
             char_idx: 0,
@@ -485,6 +499,12 @@ impl WorkspaceState {
         };
         let mut updater = UpdaterController::default();
         if args.shot.is_none() {
+            updater.capability = self_update::check_install_capability(&self_update::RealFileOps);
+            #[cfg(not(test))]
+            self_update::spawn_startup_cleanup(updater::build_self_update_config(
+                app_data.clone(),
+                args.root.as_deref(),
+            ));
             updater.start_check(false, ctx);
         }
         let tab = args
@@ -530,6 +550,9 @@ impl WorkspaceState {
     }
 
     pub fn open_setup_for_raidbots_download(&mut self, ctx: &egui::Context) {
+        if self.install_in_progress {
+            return;
+        }
         self.tab = Tab::Sim;
         self.sim_ui.setup_expanded = Some(true);
         self.begin_raidbots_download(ctx);
@@ -586,6 +609,36 @@ impl WorkspaceState {
         self.import_job.is_active()
     }
 
+    /// Returns a human-readable description of any active background job that blocks in-app
+    /// update installation (locked D3 guard covering all 4 job slots).
+    pub fn active_update_blocking_job(&self) -> Option<&'static str> {
+        if self.sim_job.is_active() {
+            Some("a local simulation")
+        } else if self.import_job.is_active() {
+            Some("a Raidbots/JSON import")
+        } else if self.simc_job.is_active() {
+            Some("a SimulationCraft check")
+        } else if self.data_job.is_active() {
+            Some("a Raidbots data download")
+        } else {
+            None
+        }
+    }
+
+    pub fn has_active_blocking_jobs(&self) -> bool {
+        self.active_update_blocking_job().is_some()
+    }
+
+    pub fn can_install_update_now(&self) -> bool {
+        !self.install_in_progress && !self.has_active_blocking_jobs()
+    }
+
+    /// Builds the canonical `SelfUpdateConfig` using resolved `app_data` (`D4`) and absolutized
+    /// `--root` relaunch arguments (never forwarding `--shot`).
+    pub fn self_update_config(&self) -> SelfUpdateConfig {
+        updater::build_self_update_config(self.app_data.clone(), self.args.root.as_deref())
+    }
+
     pub fn simc_component_state(&self) -> SimcState {
         if self.sim_ui.checking_simc {
             return SimcState::Checking;
@@ -620,7 +673,7 @@ impl WorkspaceState {
     }
 
     pub fn begin_raidbots_download(&mut self, ctx: &egui::Context) {
-        if self.data_job.is_active() {
+        if self.install_in_progress || self.data_job.is_active() {
             return;
         }
         let Some(root) = self.root.clone() else {
@@ -642,7 +695,7 @@ impl WorkspaceState {
     }
 
     pub fn begin_simc_scan(&mut self, ctx: &egui::Context, user_triggered: bool) {
-        if self.simc_job.is_active() {
+        if self.install_in_progress || self.simc_job.is_active() {
             return;
         }
         if user_triggered {
@@ -657,7 +710,7 @@ impl WorkspaceState {
     }
 
     pub fn verify_simc_candidate(&mut self, path: PathBuf, ctx: &egui::Context) {
-        if self.simc_job.is_active() {
+        if self.install_in_progress || self.simc_job.is_active() {
             return;
         }
         self.sim_ui.setup_error = None;
@@ -667,6 +720,9 @@ impl WorkspaceState {
     }
 
     pub fn reset_custom_simc(&mut self, ctx: &egui::Context) {
+        if self.install_in_progress {
+            return;
+        }
         self.simc_job.cancel();
         self.settings.custom_simc_path = None;
         self.save_settings();
@@ -679,7 +735,7 @@ impl WorkspaceState {
     }
 
     pub fn try_start_local_sim(&mut self, ctx: &egui::Context) {
-        if self.sim_job.is_active() {
+        if self.install_in_progress || self.sim_job.is_active() {
             return;
         }
         self.sim_ui.refresh_parsed_simc();
@@ -763,7 +819,7 @@ impl WorkspaceState {
     }
 
     pub fn try_start_raidbots_import(&mut self, ctx: &egui::Context) {
-        if self.import_job.is_active() {
+        if self.install_in_progress || self.import_job.is_active() {
             return;
         }
         let Some(root) = self.root.clone() else {
@@ -785,7 +841,7 @@ impl WorkspaceState {
     }
 
     pub fn start_local_json_import_path(&mut self, path: PathBuf, ctx: &egui::Context) {
-        if self.import_job.is_active() {
+        if self.install_in_progress || self.import_job.is_active() {
             return;
         }
         let Some(root) = self.root.clone() else {
@@ -807,7 +863,80 @@ impl WorkspaceState {
     }
 
     pub fn check_for_updates_manual(&mut self, ctx: &egui::Context) {
+        if self.install_in_progress {
+            return;
+        }
         self.updater.start_check(true, ctx);
+    }
+
+    pub fn start_update_download(&mut self, ctx: &egui::Context) {
+        if self.install_in_progress {
+            return;
+        }
+        let cfg = self.self_update_config();
+        self.updater.start_download(cfg, ctx);
+    }
+
+    /// Synchronously applies a verified staged update in the locked `SU-F3` order:
+    /// 1. Assert all 4 job slots idle and set `install_in_progress = true` + `Installing` phase.
+    /// 2. Re-hash, validate, swap (primary + sibling `simcoach.exe` on Windows / `.app` on macOS),
+    ///    and spawn the relaunched binary preserving absolutized `--root` (never `--shot`).
+    /// 3. On any failure before close, clear `install_in_progress = false`, re-enable job starters,
+    ///    and transition the drawer to `Error` (preserving exact `RollbackFailed` restore paths).
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_staged_update_with(
+        &mut self,
+        platform: TargetPlatform,
+        pid: u32,
+        cwd: Option<&Path>,
+        retry: RetryPolicy,
+        files: &dyn FileOps,
+        extractor: &dyn Extractor,
+        launcher: &dyn Launcher,
+    ) -> Result<(), SelfUpdateError> {
+        if self.install_in_progress {
+            return Err(SelfUpdateError::SwapFailed(
+                "an update installation is already in progress".to_string(),
+            ));
+        }
+        if let Some(job_desc) = self.active_update_blocking_job() {
+            return Err(SelfUpdateError::SwapFailed(format!(
+                "cannot install while {job_desc} is running"
+            )));
+        }
+        let (release, staged) = match &self.updater.phase {
+            UpdatePhase::ReadyToInstall { release, staged } => (release.clone(), staged.clone()),
+            _ => {
+                return Err(SelfUpdateError::SwapFailed(
+                    "no verified update is ready to install".to_string(),
+                ));
+            }
+        };
+
+        // 1. Latch install state BEFORE swap/spawn so every job starter refuses new starts.
+        self.install_in_progress = true;
+        self.updater.phase = UpdatePhase::Installing { release };
+
+        // 2. Assert all 4 job slots idle under the latch, then execute re-hash + swap + spawn.
+        debug_assert!(!self.has_active_blocking_jobs());
+        let config = self.self_update_config();
+        match self_update::apply_staged_update_with(
+            &config, platform, &staged, pid, cwd, retry, files, extractor, launcher,
+        ) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // 3. Rollback already ran inside apply_staged_update_with; release latch and keep running.
+                self.install_in_progress = false;
+                self.updater.phase = UpdatePhase::Error {
+                    message: err.user_message(),
+                    details: Some(format!("{err:?}")),
+                    kind: UpdateErrorKind::DownloadOrInstall,
+                    retryable: err.is_retryable(),
+                };
+                self.updater.drawer_open = true;
+                Err(err)
+            }
+        }
     }
 
     pub fn poll(&mut self) {
@@ -2176,6 +2305,210 @@ mod tests {
             ));
         }
         assert_eq!(ws.readiness.probe_counts(), (3, 1, 1));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t03_active_job_guard_install_latch_relaunch_and_d4_app_data_contract() {
+        use crate::self_update::{
+            RealExtractor, RealFileOps, RetryPolicy, SelfUpdateError, StagedUpdate, TargetPlatform,
+        };
+        use crate::updater::{ReleaseInfo, SemVer, UpdateErrorKind, UpdatePhase};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc::channel;
+
+        let base =
+            std::env::temp_dir().join(format!("nem_sim_coach_t03_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sim_root = base.join("sim_root");
+        let app_data_dir = base.join("app_data");
+        std::fs::create_dir_all(&sim_root).unwrap();
+        std::fs::create_dir_all(&app_data_dir).unwrap();
+
+        let mut ws = WorkspaceState {
+            root: Some(sim_root.clone()),
+            app_data: app_data_dir.clone(),
+            args: Args {
+                root: Some(PathBuf::from("rel_workspace_root")),
+                shot: Some(PathBuf::from("capture.png")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // D4: data_dir MUST be WorkspaceState.app_data, NOT --root; relaunch preserves absolutized
+        // --root and never forwards --shot; companion list includes simcoach.exe.
+        let cfg = ws.self_update_config();
+        assert_eq!(cfg.data_dir, app_data_dir);
+        assert_ne!(cfg.data_dir, sim_root);
+        assert_eq!(cfg.windows_companion_exes, &["simcoach.exe"]);
+        assert_eq!(cfg.relaunch_args.len(), 2);
+        assert_eq!(cfg.relaunch_args[0], "--root");
+        assert!(PathBuf::from(&cfg.relaunch_args[1]).is_absolute());
+        assert!(PathBuf::from(&cfg.relaunch_args[1]).ends_with("rel_workspace_root"));
+        assert!(!cfg.relaunch_args.iter().any(|a| a.contains("shot")));
+
+        let sample_release = ReleaseInfo {
+            version: SemVer::parse_strict("0.8.0").unwrap(),
+            tag: "v0.8.0".into(),
+            summary: "Self-updater".into(),
+            release_notes_url: "https://github.com/Nemreaper/Nem-Sim-Coach/releases/tag/v0.8.0"
+                .into(),
+            assets: Vec::new(),
+        };
+        let staged = StagedUpdate {
+            version: "0.8.0".into(),
+            sha256_hex: "0".repeat(64),
+            zip_path: base.join("missing.zip"),
+            staging_dir: base.join("staging"),
+            install_target: base.join("NemSimCoach.exe"),
+            companions_to_swap: vec!["simcoach.exe".into()],
+        };
+        ws.updater.last_known_release = Some(sample_release.clone());
+        ws.updater.phase = UpdatePhase::ReadyToInstall {
+            release: sample_release.clone(),
+            staged: staged.clone(),
+        };
+
+        struct DummyLauncher;
+        impl Launcher for DummyLauncher {
+            fn spawn_windows(
+                &self,
+                _exe_path: &Path,
+                _args: &[String],
+                _cwd: Option<&Path>,
+            ) -> Result<(), SelfUpdateError> {
+                Ok(())
+            }
+            fn open_macos_bundle(
+                &self,
+                _full_bundle_path: &Path,
+                _args: &[String],
+            ) -> Result<(), SelfUpdateError> {
+                Ok(())
+            }
+        }
+
+        // 1. Active-job guard blocks install for each of the 4 job slots individually.
+        assert!(ws.can_install_update_now());
+
+        let (_tx_sim, rx_sim) = channel::<SimMsg>();
+        ws.sim_job.set(SimJobHandle::from_rx_for_test(rx_sim));
+        assert!(!ws.can_install_update_now());
+        assert!(ws.active_update_blocking_job().is_some());
+        assert!(
+            ws.install_staged_update_with(
+                TargetPlatform::Windows,
+                std::process::id(),
+                None,
+                RetryPolicy::production_swap(),
+                &RealFileOps,
+                &RealExtractor,
+                &DummyLauncher,
+            )
+            .is_err()
+        );
+        assert!(!ws.install_in_progress);
+        ws.sim_job.cancel();
+
+        let (_tx_imp, rx_imp) = channel::<ImportMsg>();
+        let (imp_h, _) = ImportJobHandle::from_rx_for_test(rx_imp);
+        ws.import_job.set(imp_h);
+        assert!(!ws.can_install_update_now());
+        ws.import_job.cancel();
+
+        let (_tx_simc, rx_simc) = channel::<SimcMsg>();
+        ws.simc_job.set(SimcJobHandle {
+            rx: rx_simc,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(!ws.can_install_update_now());
+        ws.simc_job.cancel();
+
+        let (_tx_data, rx_data) = channel::<EngineMsg>();
+        ws.data_job.set(EngineJobHandle {
+            rx: rx_data,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(!ws.can_install_update_now());
+        ws.data_job.cancel();
+
+        assert!(ws.can_install_update_now());
+
+        // 2. While install_in_progress is latched, ALL 4 job starters + manual update check refuse new starts.
+        let ctx = egui::Context::default();
+        ws.install_in_progress = true;
+        assert!(!ws.can_install_update_now());
+
+        ws.try_start_local_sim(&ctx);
+        assert!(!ws.sim_job.is_active());
+        assert!(
+            ws.sim_ui.local_error.is_none(),
+            "latched try_start_local_sim must return early before validation/error"
+        );
+
+        ws.try_start_raidbots_import(&ctx);
+        assert!(!ws.import_job.is_active());
+        assert!(!ws.sim_ui.importing_url);
+
+        ws.start_local_json_import_path(base.join("report.json"), &ctx);
+        assert!(!ws.import_job.is_active());
+        assert!(!ws.sim_ui.importing_local);
+
+        ws.begin_simc_scan(&ctx, true);
+        assert!(!ws.simc_job.is_active());
+        assert!(!ws.sim_ui.checking_simc);
+
+        ws.verify_simc_candidate(base.join("simc.exe"), &ctx);
+        assert!(!ws.simc_job.is_active());
+        assert!(!ws.sim_ui.checking_simc);
+
+        ws.begin_raidbots_download(&ctx);
+        assert!(!ws.data_job.is_active());
+        assert!(ws.sim_ui.download_progress.is_none());
+
+        let phase_before = ws.updater.phase.clone();
+        ws.check_for_updates_manual(&ctx);
+        assert_eq!(ws.updater.phase, phase_before);
+
+        // 3. Simulated install failure (missing staged archive) clears latch, surfaces retryable Error, and re-enables starters.
+        ws.install_in_progress = false;
+        let err = ws
+            .install_staged_update_with(
+                TargetPlatform::Windows,
+                std::process::id(),
+                None,
+                RetryPolicy {
+                    max_attempts: 1,
+                    base_delay: Duration::ZERO,
+                    max_delay: Duration::ZERO,
+                    cleanup_settle_delay: Duration::ZERO,
+                },
+                &RealFileOps,
+                &RealExtractor,
+                &DummyLauncher,
+            )
+            .expect_err("missing staged zip must fail cleanly");
+        assert!(matches!(err, SelfUpdateError::StagedArchiveMissing(_)));
+        assert!(!ws.install_in_progress);
+        assert!(ws.can_install_update_now());
+        assert!(ws.updater.drawer_open);
+        assert!(matches!(
+            ws.updater.phase,
+            UpdatePhase::Error {
+                kind: UpdateErrorKind::DownloadOrInstall,
+                retryable: true,
+                ..
+            }
+        ));
+
+        // Verify job starter works again once latch cleared (local sim validation runs instead of early-returning).
+        ws.try_start_local_sim(&ctx);
+        assert!(
+            ws.sim_ui.local_error.is_some(),
+            "try_start_local_sim must run again after latch is cleared on failure"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

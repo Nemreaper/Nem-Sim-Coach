@@ -159,11 +159,69 @@ jobs:
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -CompressionLevel Optimal
           Get-Item $zipPath
 
+      - name: Build Windows installer (Inno Setup)
+        shell: pwsh
+        env:
+          VERSION_TAG: ${{ steps.version.outputs.tag }}
+          PLIST_VERSION: ${{ steps.version.outputs.plist_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:VERSION_TAG
+          $appVersion = $tag -creplace '\Av', ''
+          $appVerNumeric = "$($env:PLIST_VERSION).0"
+          $stage = Join-Path $env:RUNNER_TEMP "Nem-Sim-Coach-windows-x64"
+          $absSourceDir = [System.IO.Path]::GetFullPath($stage)
+          $absOutputDir = [System.IO.Path]::GetFullPath((Join-Path $PWD "dist"))
+          New-Item -ItemType Directory -Force -Path $absOutputDir | Out-Null
+
+          function Find-Iscc {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            foreach ($candidate in @(
+              (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )) {
+              if ($candidate -and (Test-Path $candidate)) { return $candidate }
+            }
+            return $null
+          }
+
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup --version=6.7.1 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install innosetup failed with exit code $LASTEXITCODE"
+            }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe not found after Inno Setup installation"
+          }
+
+          & $iscc `
+            "/DAppVersion=$appVersion" `
+            "/DAppVerNumeric=$appVerNumeric" `
+            "/DSourceDir=$absSourceDir" `
+            "/DOutputDir=$absOutputDir" `
+            "Installer/Nem-Sim-Coach.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+
+          $setupPath = Join-Path $absOutputDir "Nem-Sim-Coach-$tag-windows-x64-setup.exe"
+          if (-not (Test-Path $setupPath) -or (Get-Item $setupPath).Length -le 0) {
+            throw "Expected Windows installer not found or empty: $setupPath"
+          }
+          Get-Item $setupPath
+
       - name: Upload Windows x64 artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Nem-Sim-Coach-windows-x64
-          path: dist/Nem-Sim-Coach-*-windows-x64.zip
+          path: |
+            dist/Nem-Sim-Coach-*-windows-x64.zip
+            dist/Nem-Sim-Coach-*-windows-x64-setup.exe
           retention-days: 14
           if-no-files-found: error
 
@@ -451,27 +509,33 @@ jobs:
           export LC_ALL=C
           cd dist
           shopt -s nullglob
-          zips=(Nem-Sim-Coach-*.zip)
-          if [[ "${#zips[@]}" -lt 2 ]]; then
-            echo "Expected at least 2 release ZIPs in dist/, found ${#zips[@]}" >&2
+          assets=(Nem-Sim-Coach-*.zip Nem-Sim-Coach-*.exe)
+          if [[ "${#assets[@]}" -ne 3 ]]; then
+            echo "Expected 3 release assets (2 ZIPs + 1 EXE) in dist/, found ${#assets[@]}" >&2
             exit 1
           fi
           for required in \
             "Nem-Sim-Coach-${TAG}-macos-universal.zip" \
-            "Nem-Sim-Coach-${TAG}-windows-x64.zip"; do
-            if [[ ! -f "${required}" ]]; then
-              echo "Missing expected release ZIP: ${required}" >&2
+            "Nem-Sim-Coach-${TAG}-windows-x64.zip" \
+            "Nem-Sim-Coach-${TAG}-windows-x64-setup.exe"; do
+            if [[ ! -s "${required}" ]]; then
+              echo "Missing or empty expected release asset: ${required}" >&2
               exit 1
             fi
           done
-          mapfile -t sorted_zips < <(printf '%s\n' "${zips[@]}" | LC_ALL=C sort)
-          sha256sum -- "${sorted_zips[@]}" > SHA256SUMS.txt
+          mapfile -t sorted_assets < <(printf '%s\n' "${assets[@]}" | LC_ALL=C sort)
+          sha256sum -- "${sorted_assets[@]}" > SHA256SUMS.txt
           if [[ ! -s SHA256SUMS.txt ]]; then
             echo "Generated SHA256SUMS.txt is empty" >&2
             exit 1
           fi
+          line_count="$(wc -l < SHA256SUMS.txt)"
+          if [[ "${line_count}" -ne 3 ]]; then
+            echo "Expected 3 lines in SHA256SUMS.txt, found ${line_count}" >&2
+            exit 1
+          fi
           while IFS= read -r line; do
-            if [[ ! "${line}" =~ ^[0-9a-f]{64}\ \ [^/]+\.zip$ ]]; then
+            if [[ ! "${line}" =~ ^[0-9a-f]{64}\ \ [^/]+\.(zip|exe)$ ]]; then
               echo "Unexpected SHA256SUMS.txt line format: ${line}" >&2
               exit 1
             fi
@@ -489,9 +553,9 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/*.zip dist/SHA256SUMS.txt --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release upload "${TAG}" dist/*.zip dist/*.exe dist/SHA256SUMS.txt --clobber --repo "${GITHUB_REPOSITORY}"
           else
-            gh release create "${TAG}" dist/*.zip dist/SHA256SUMS.txt \
+            gh release create "${TAG}" dist/*.zip dist/*.exe dist/SHA256SUMS.txt \
               --repo "${GITHUB_REPOSITORY}" \
               --title "Nem Sim Coach ${TAG}" \
               --generate-notes

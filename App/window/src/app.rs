@@ -65,7 +65,7 @@ impl App {
     }
 
     pub fn pick_existing_simc(&mut self, ui: &Ui) {
-        if self.is_simc_busy() {
+        if self.install_in_progress || self.is_simc_busy() {
             return;
         }
         let mut dialog = rfd::FileDialog::new();
@@ -96,7 +96,7 @@ impl App {
     }
 
     pub fn pick_and_import_local_json(&mut self, ui: &Ui) {
-        if self.is_import_busy() || self.root.is_none() {
+        if self.install_in_progress || self.is_import_busy() || self.root.is_none() {
             return;
         }
         let Some(path) = rfd::FileDialog::new()
@@ -112,6 +112,22 @@ impl App {
     pub fn open_github_release(&mut self, ui: &Ui, url: Option<&str>) {
         if let Err(e) = updater::open_github_release_url(url) {
             self.toast(ui, format!("Could not open browser: {e}"));
+        }
+    }
+
+    pub fn confirm_install_update(&mut self, ui: &Ui) {
+        let cwd = std::env::current_dir().ok();
+        let res = self.state.install_staged_update_with(
+            crate::self_update::TargetPlatform::current(),
+            std::process::id(),
+            cwd.as_deref(),
+            crate::self_update::RetryPolicy::production_swap(),
+            &crate::self_update::RealFileOps,
+            &crate::self_update::RealExtractor,
+            &crate::self_update::RealLauncher,
+        );
+        if res.is_ok() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -1364,6 +1380,7 @@ mod layout_tests {
             summary: "Faster local sim runner and updated Raidbots parser.".into(),
             release_notes_url: "https://github.com/Nemreaper/Nem-Sim-Coach/releases/tag/v0.5.0"
                 .into(),
+            assets: Vec::new(),
         };
         let avail_h = measure_drawer_height(UpdatePhase::Available(release));
         assert!(
@@ -1374,6 +1391,8 @@ mod layout_tests {
         let err_h = measure_drawer_height(UpdatePhase::Error {
             message: updater::copy::ERR_CHECK_FAILED.into(),
             details: None,
+            kind: updater::UpdateErrorKind::Check,
+            retryable: true,
         });
         assert!(
             (32.0..=110.0).contains(&err_h),
