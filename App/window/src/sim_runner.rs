@@ -4,17 +4,25 @@
 //! Strictly owns subprocess spawning, lifecycle management, Pass 2 merge, and result publishing.
 //! Pure profile parsing, protocol generation, and single-pass Raidbots catalog loading live in
 //! `engine::simc_profile`, `engine::protocol`, and `engine::raidbots_catalog`.
-use crate::atomic_fs::{BatchOp, StagingDir, commit_batch, write_atomic_bytes};
+use crate::atomic_fs::{BatchOp, StagingDir, commit_batch, write_atomic_bytes, ymd};
 use crate::engine_mgr::copy;
 use crate::model::ReloadHandle;
 use engine::protocol::{
     DroptimizerPool, GeneratedMetaEntry, SimType, build_stage_args,
-    build_top_gear_combo_pass_with_meta, default_route_simc, generate_simc_input_with_meta,
-    merge_stage_json_profilesets, normalize_stages_for_class,
+    build_top_gear_combo_pass_with_meta, default_route_simc, generate_crest_sim_input,
+    generate_simc_input_with_meta, generate_vault_sim_input, merge_stage_json_profilesets,
+    normalize_stages_for_class,
 };
 use engine::raidbots_catalog::RaidbotsCatalog;
+use engine::rank::Focus;
 use engine::simc_json::Tag;
-use engine::simc_profile::{ParsedSimc, SpecSimSupport, check_spec_sim_support};
+use engine::simc_profile::{
+    BagItem, ParsedSimc, SpecSimSupport, check_spec_sim_support, safe_slug,
+};
+use engine::weekly_plan::{
+    UpgradeCatalog, WeeklyPlanProfilesetSpec, WeeklyPlanSimKind, WeeklyPlanSimResult,
+    build_weekly_plan_sim_result, crest_input_fingerprint, vault_input_fingerprint,
+};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::Read;
@@ -136,6 +144,11 @@ pub enum SimMsg {
         player: String,
         warning: Option<SimWarning>,
     },
+    WeeklyPlanCompleted {
+        kind: WeeklyPlanSimKind,
+        char_key: String,
+        result: WeeklyPlanSimResult,
+    },
     Cancelled,
     Failed {
         message: String,
@@ -149,10 +162,29 @@ pub struct SimRequest {
     pub parsed: ParsedSimc,
     pub sim_type: SimType,
     pub drop_ilvl: Option<u32>,
+    /// Optional explicit loot-spec override applied to Droptimizer candidate pools (`DN2`).
+    pub loot_spec_override: Option<String>,
     pub stages: Vec<Tag>,
     /// Pre-loaded shared catalog (used when already supplied directly, e.g. in tests).
     pub catalog: Option<Arc<RaidbotsCatalog>>,
     /// Model reload handle providing synchronized load-or-wait catalog resolution on the sim thread.
+    pub reload: Option<ReloadHandle>,
+}
+
+/// Request for an isolated Weekly Plan Great Vault or Crest Upgrade simulation (`WP-F8`).
+pub struct WeeklyPlanSimRequest {
+    pub simc_bin: PathBuf,
+    pub root: PathBuf,
+    pub app_data: PathBuf,
+    pub parsed: ParsedSimc,
+    pub char_key: String,
+    pub kind: WeeklyPlanSimKind,
+    pub focus: Focus,
+    pub loot_spec: Option<String>,
+    pub simc_version: Option<String>,
+    pub vault_items: Vec<BagItem>,
+    pub upgrade_catalog: Option<Arc<UpgradeCatalog>>,
+    pub catalog: Option<Arc<RaidbotsCatalog>>,
     pub reload: Option<ReloadHandle>,
 }
 
@@ -421,6 +453,63 @@ pub fn start_local_sim(req: SimRequest, on_update: impl Fn() + Send + 'static) -
         state,
         worker: Some(worker),
     }
+}
+
+/// Starts an isolated Weekly Plan Vault or Crest Upgrade sim inside `sim_job` (`WP-F8`).
+pub fn start_weekly_plan_sim(
+    req: WeeklyPlanSimRequest,
+    on_update: impl Fn() + Send + 'static,
+) -> SimJobHandle {
+    let (tx, rx) = channel();
+    let state = Arc::new(Mutex::new(RunnerChildState::default()));
+
+    let c_state = state.clone();
+
+    let worker = std::thread::spawn(move || {
+        run_weekly_plan_sim(req, &c_state, &tx, &on_update);
+        on_update();
+    });
+
+    SimJobHandle {
+        rx,
+        state,
+        worker: Some(worker),
+    }
+}
+
+/// Isolated output path: `<app_data>/WeeklyPlan/<class_slug>/<char_slug>/{Vault,Crests}/result.json`.
+/// Never writes into `<char>/sims` or `Runs/` (`WP-F8`, `WP-N9`).
+pub fn weekly_plan_result_path(
+    app_data: &Path,
+    char_key: &str,
+    kind: WeeklyPlanSimKind,
+) -> Result<PathBuf, String> {
+    let base = app_data.join("WeeklyPlan");
+    let mut dir = base.clone();
+    for seg in char_key.split('/').filter(|s| !s.is_empty()) {
+        dir = dir.join(safe_slug(seg)?);
+    }
+    if dir == base {
+        return Err("empty character key for weekly plan result".into());
+    }
+    Ok(dir.join(kind.folder_name()).join("result.json"))
+}
+
+/// Atomically publishes a `WeeklyPlanSimResult` strictly under
+/// `<app_data>/WeeklyPlan/<char_key>/{Vault,Crests}/result.json` (`WP-F8`, `WP-N9`).
+pub fn publish_weekly_plan_result(
+    app_data: &Path,
+    result: &WeeklyPlanSimResult,
+) -> Result<PathBuf, String> {
+    let dst = weekly_plan_result_path(app_data, &result.char_key, result.kind)?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create weekly plan dir {}: {e}", parent.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(result)
+        .map_err(|e| format!("serialize weekly plan result: {e}"))?;
+    write_atomic_bytes(&dst, &bytes)?;
+    Ok(dst)
 }
 
 static RUN_ID_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -803,10 +892,15 @@ fn run_local_sim(
         .as_deref()
         .map(RaidbotsCatalog::item_meta_map)
         .unwrap_or(&empty_item_meta);
+    let effective_loot_spec = req
+        .loot_spec_override
+        .as_deref()
+        .or(req.parsed.loot_spec.as_deref())
+        .unwrap_or(&req.parsed.spec);
     let droptimizer_pool: Option<DroptimizerPool> = if req.sim_type == SimType::Droptimizer {
         catalog_arc
             .as_deref()
-            .map(|cat| cat.droptimizer_pool(&req.parsed))
+            .map(|cat| cat.droptimizer_pool_for_spec(&req.parsed, effective_loot_spec))
     } else {
         None
     };
@@ -827,6 +921,11 @@ fn run_local_sim(
             return;
         }
     };
+    // Record effective loot spec in generated Droptimizer `.simc` so Weekly Plan M+ EV
+    // recognizes the exact loot spec that was simmed (`DN2`, `DN4`).
+    if req.sim_type == SimType::Droptimizer && !effective_loot_spec.is_empty() {
+        generated.simc_body = format!("# loot_spec={effective_loot_spec}\n{}", generated.simc_body);
+    }
 
     let run_id = generate_run_id(req.sim_type);
     let sims_dir = req.root.join(&class_slug).join(&char_slug).join("sims");
@@ -1129,6 +1228,347 @@ fn run_local_sim(
     });
 }
 
+fn resolve_catalog_for_weekly_plan(
+    root: &Path,
+    catalog: Option<&Arc<RaidbotsCatalog>>,
+    reload: Option<&ReloadHandle>,
+    state: &Mutex<RunnerChildState>,
+) -> CatalogResolve {
+    if let Some(cat) = catalog {
+        return CatalogResolve::Ready(Some(Arc::clone(cat)));
+    }
+    if let Some(rh) = reload {
+        return match rh.wait_or_load_catalog(root, || is_cancelled(state)) {
+            Ok(opt) => CatalogResolve::Ready(opt),
+            Err(_) if is_cancelled(state) => CatalogResolve::Cancelled,
+            Err(_) => CatalogResolve::Ready(None),
+        };
+    }
+    let rb_dir = root.join("shared").join("raidbots");
+    if !rb_dir.join("rb_equippable-items.json").is_file() {
+        return CatalogResolve::Ready(None);
+    }
+    match RaidbotsCatalog::from_dir_resilient(&rb_dir).map(Arc::new) {
+        Ok(cat) => CatalogResolve::Ready(Some(cat)),
+        Err(_) => CatalogResolve::Ready(None),
+    }
+}
+
+/// Runs an isolated Weekly Plan Great Vault or Crest Upgrade sim and publishes atomically to
+/// `<app_data>/WeeklyPlan/<char_key>/{Vault,Crests}/result.json`, emitting ONLY
+/// `SimMsg::WeeklyPlanCompleted` (never `SimMsg::Completed`, never writing `sims/` or `Runs/`).
+fn run_weekly_plan_sim(
+    req: WeeklyPlanSimRequest,
+    state: &Arc<Mutex<RunnerChildState>>,
+    tx: &Sender<SimMsg>,
+    on_update: &dyn Fn(),
+) {
+    if let SpecSimSupport::UnsupportedHealer {
+        spec_display,
+        message,
+    } = check_spec_sim_support(&req.parsed)
+    {
+        let _ = tx.send(SimMsg::Failed {
+            message,
+            details: format!(
+                "Pre-flight spec guard blocked unsupported healer sim before spawning simc: {spec_display}"
+            ),
+        });
+        return;
+    }
+
+    let raw_stages = match req.focus {
+        Focus::MPlus => vec![Tag::Route],
+        Focus::Raid => vec![Tag::T1],
+        Focus::Both => vec![Tag::Route, Tag::T1],
+    };
+    let stages = normalize_stages_for_class(&req.parsed.class_token, &raw_stages);
+    let input_fingerprint = match req.kind {
+        WeeklyPlanSimKind::Vault => {
+            vault_input_fingerprint(&req.parsed, &req.vault_items, req.focus)
+        }
+        WeeklyPlanSimKind::Crests => crest_input_fingerprint(&req.parsed, req.focus),
+    };
+
+    let (simc_body, skipped_choices, specs) = match req.kind {
+        WeeklyPlanSimKind::Vault => {
+            let catalog_arc = match resolve_catalog_for_weekly_plan(
+                &req.root,
+                req.catalog.as_ref(),
+                req.reload.as_ref(),
+                state,
+            ) {
+                CatalogResolve::Ready(opt) => opt,
+                CatalogResolve::Cancelled => {
+                    let _ = tx.send(SimMsg::Cancelled);
+                    return;
+                }
+                CatalogResolve::Failed(e) => {
+                    let _ = tx.send(SimMsg::Failed {
+                        message: e.clone(),
+                        details: e,
+                    });
+                    return;
+                }
+            };
+            let empty_meta = HashMap::new();
+            let item_meta_ref = catalog_arc
+                .as_deref()
+                .map(RaidbotsCatalog::item_meta_map)
+                .unwrap_or(&empty_meta);
+            let generated = generate_vault_sim_input(&req.parsed, &req.vault_items, item_meta_ref);
+            let specs: Vec<WeeklyPlanProfilesetSpec> = generated
+                .meta
+                .iter()
+                .map(|m| WeeklyPlanProfilesetSpec {
+                    profileset_name: m.name.clone(),
+                    label: m.item.clone(),
+                    slot: m.slot.clone(),
+                    item_id: m.id,
+                    cost: 0,
+                    currency_id: 0,
+                })
+                .collect();
+            (generated.simc_body, generated.skipped_choices, specs)
+        }
+        WeeklyPlanSimKind::Crests => {
+            let Some(ref upg_cat) = req.upgrade_catalog else {
+                let msg = "Upgrade track data (rb_bonuses.json) is required for Crest Upgrade sims. Click Download Raidbots Data to fetch it.";
+                let _ = tx.send(SimMsg::Failed {
+                    message: msg.into(),
+                    details: msg.into(),
+                });
+                return;
+            };
+            let generated = generate_crest_sim_input(&req.parsed, upg_cat);
+            let specs: Vec<WeeklyPlanProfilesetSpec> = generated
+                .candidates
+                .iter()
+                .map(|c| WeeklyPlanProfilesetSpec {
+                    profileset_name: c.profileset_name.clone(),
+                    label: c.label.clone(),
+                    slot: c.slot.clone(),
+                    item_id: c.item_id,
+                    cost: c.cost,
+                    currency_id: c.currency_id,
+                })
+                .collect();
+            (generated.simc_body, Vec::new(), specs)
+        }
+    };
+
+    // If zero legal profilesets remain (e.g. all Vault choices skipped for missing ItemMeta or
+    // legality, or all equipped gear is max 6/6), publish result directly without spawning simc.
+    if specs.is_empty() {
+        let result = build_weekly_plan_sim_result(
+            req.kind,
+            req.char_key.clone(),
+            ymd(SystemTime::now()),
+            req.focus,
+            input_fingerprint,
+            req.simc_version,
+            req.loot_spec,
+            skipped_choices,
+            &specs,
+            &BTreeMap::new(),
+        );
+        let Some(_commit_guard) = try_begin_commit(state) else {
+            let _ = tx.send(SimMsg::Cancelled);
+            return;
+        };
+        if let Err(details) = publish_weekly_plan_result(&req.app_data, &result) {
+            let _ = tx.send(SimMsg::Failed {
+                message: copy::ERR_SIM_PROCESS.into(),
+                details,
+            });
+            return;
+        }
+        let _ = tx.send(SimMsg::WeeklyPlanCompleted {
+            kind: req.kind,
+            char_key: req.char_key,
+            result,
+        });
+        return;
+    }
+
+    let wp_root = req.app_data.join("WeeklyPlan");
+    if let Err(e) = fs::create_dir_all(&wp_root) {
+        let _ = tx.send(SimMsg::Failed {
+            message: copy::ERR_SIM_PROCESS.into(),
+            details: format!(
+                "create WeeklyPlan staging parent {}: {e}",
+                wp_root.display()
+            ),
+        });
+        return;
+    }
+    let staging_guard = match StagingDir::create(&wp_root, "wp-stage") {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = tx.send(SimMsg::Failed {
+                message: copy::ERR_SIM_PROCESS.into(),
+                details: e,
+            });
+            return;
+        }
+    };
+    let staging_dir = staging_guard.path().to_path_buf();
+    let input_path = staging_dir.join("weekly_plan.simc");
+    if let Err(e) = fs::write(&input_path, &simc_body) {
+        let _ = tx.send(SimMsg::Failed {
+            message: copy::ERR_SIM_PROCESS.into(),
+            details: format!("write weekly plan simc: {e}"),
+        });
+        return;
+    }
+
+    let route_file = if stages.contains(&Tag::Route) {
+        let rf = staging_dir.join("route_stage.simc");
+        let ilvl = req.parsed.avg_ilvl.unwrap_or(330).max(200);
+        if let Err(e) = fs::write(&rf, default_route_simc(ilvl)) {
+            let _ = tx.send(SimMsg::Failed {
+                message: copy::ERR_SIM_PROCESS.into(),
+                details: format!("write route stage: {e}"),
+            });
+            return;
+        }
+        Some(rf)
+    } else {
+        None
+    };
+
+    let started = Instant::now();
+    let mut parsed_stages: BTreeMap<Tag, engine::simc_json::Stage> = BTreeMap::new();
+    let mut log_lines: Vec<String> = vec![format!(
+        "Prepared Weekly Plan {} sim ({} profileset{}, {} stage{})",
+        req.kind.label(),
+        specs.len(),
+        if specs.len() == 1 { "" } else { "s" },
+        stages.len(),
+        if stages.len() == 1 { "" } else { "s" },
+    )];
+    let total_stages = stages.len();
+
+    for (idx, &tag) in stages.iter().enumerate() {
+        if is_cancelled(state) {
+            let _ = tx.send(SimMsg::Cancelled);
+            return;
+        }
+        let stage_num = idx + 1;
+        let stage_label = format!("{} ({})", req.kind.label(), tag.long());
+        let _ = tx.send(SimMsg::Progress {
+            stage_idx: stage_num,
+            stage_total: total_stages,
+            stage_label: stage_label.clone(),
+            elapsed_secs: started.elapsed().as_secs(),
+            log_tail: tail_lines(&log_lines, 40),
+        });
+        on_update();
+
+        let json2_stage = staging_dir.join(format!("wp_{}.json", tag.code()));
+        let args = build_stage_args(
+            &input_path,
+            tag,
+            route_file.as_deref(),
+            &json2_stage,
+            SimType::TopGear,
+            &req.parsed.class_token,
+        );
+        match run_single_stage(
+            &req.simc_bin,
+            &args,
+            stage_num,
+            total_stages,
+            &stage_label,
+            started,
+            state,
+            &mut log_lines,
+            tx,
+            on_update,
+        ) {
+            StageRunOutcome::Cancelled => {
+                let _ = tx.send(SimMsg::Cancelled);
+                return;
+            }
+            StageRunOutcome::Failed(details) => {
+                let _ = tx.send(SimMsg::Failed {
+                    message: copy::ERR_SIM_PROCESS.into(),
+                    details,
+                });
+                return;
+            }
+            StageRunOutcome::Done(st) => {
+                if is_cancelled(state) {
+                    let _ = tx.send(SimMsg::Cancelled);
+                    return;
+                }
+                if !st.success() || !json2_stage.is_file() {
+                    let details = format!(
+                        "Weekly Plan {} stage {} exited with {st}\n{}",
+                        req.kind.label(),
+                        tag.long(),
+                        tail_lines(&log_lines, 60).join("\n")
+                    );
+                    let _ = tx.send(SimMsg::Failed {
+                        message: copy::ERR_SIM_PROCESS.into(),
+                        details,
+                    });
+                    return;
+                }
+                match engine::simc_json::read_stage(&json2_stage) {
+                    Ok(stage) => {
+                        parsed_stages.insert(tag, stage);
+                    }
+                    Err(parse_err) => {
+                        let details = format!(
+                            "Weekly Plan {} stage {} produced invalid JSON2 output: {parse_err}",
+                            req.kind.label(),
+                            tag.long()
+                        );
+                        let _ = tx.send(SimMsg::Failed {
+                            message: copy::ERR_SIM_PROCESS.into(),
+                            details,
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    let result = build_weekly_plan_sim_result(
+        req.kind,
+        req.char_key.clone(),
+        ymd(SystemTime::now()),
+        req.focus,
+        input_fingerprint,
+        req.simc_version,
+        req.loot_spec,
+        skipped_choices,
+        &specs,
+        &parsed_stages,
+    );
+
+    let Some(_commit_guard) = try_begin_commit(state) else {
+        let _ = tx.send(SimMsg::Cancelled);
+        return;
+    };
+
+    if let Err(details) = publish_weekly_plan_result(&req.app_data, &result) {
+        let _ = tx.send(SimMsg::Failed {
+            message: copy::ERR_SIM_PROCESS.into(),
+            details,
+        });
+        return;
+    }
+
+    let _ = tx.send(SimMsg::WeeklyPlanCompleted {
+        kind: req.kind,
+        char_key: req.char_key,
+        result,
+    });
+}
+
 fn tail_lines(lines: &[String], max: usize) -> Vec<String> {
     let start = lines.len().saturating_sub(max);
     lines[start..].to_vec()
@@ -1245,6 +1685,7 @@ neck=,id=251142,gem_id=240983
                 parsed: healer,
                 sim_type: SimType::QuickSim,
                 drop_ilvl: None,
+                loot_spec_override: None,
                 stages: vec![Tag::T1],
                 catalog: None,
                 reload: None,
@@ -1310,6 +1751,7 @@ neck=,id=251142,gem_id=240983
             parsed,
             sim_type: SimType::TopGear,
             drop_ilvl: None,
+            loot_spec_override: None,
             stages: vec![Tag::T1],
             catalog: None,
             reload: Some(reload.clone()),
@@ -1368,6 +1810,7 @@ neck=,id=251142,gem_id=240983
                 parsed: parsed.clone(),
                 sim_type: SimType::QuickSim,
                 drop_ilvl: None,
+                loot_spec_override: None,
                 stages: vec![Tag::T1],
                 catalog: None,
                 reload: None,
@@ -1779,6 +2222,7 @@ exit 0
                 parsed,
                 sim_type: SimType::TopGear,
                 drop_ilvl: None,
+                loot_spec_override: None,
                 stages: vec![Tag::T1],
                 catalog: None,
                 reload: None,
@@ -1870,6 +2314,7 @@ trinket2=,id=250220,ilevel=334
                     parsed: parsed.clone(),
                     sim_type: SimType::TopGear,
                     drop_ilvl: None,
+                    loot_spec_override: None,
                     stages: vec![Tag::T1],
                     catalog: None,
                     reload: reload.clone(),
@@ -1919,6 +2364,7 @@ trinket2=,id=250220,ilevel=334
                     parsed: parsed.clone(),
                     sim_type: SimType::Droptimizer,
                     drop_ilvl: Some(334),
+                    loot_spec_override: None,
                     stages: vec![Tag::T1],
                     catalog: None,
                     reload,
@@ -1934,5 +2380,209 @@ trinket2=,id=250220,ilevel=334
 
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn wp_f8_isolated_weekly_plan_publish_is_unseen_by_runs_discover_and_emits_dedicated_msg() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_wp_f8_isolated_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let simc = r#"
+rogue="Nemreaper"
+level=90
+spec=subtlety
+head=,id=101,ilevel=321
+
+### Weekly Reward Choices
+# Uncached Vault Ring (334)
+# finger1=,id=999001,ilevel=334
+### End of Weekly Reward Choices
+"#;
+        let parsed = parse_simc_text(simc).unwrap();
+        let char_key = format!(
+            "{}/{}",
+            parsed.class_slug().unwrap(),
+            parsed.char_slug().unwrap()
+        );
+
+        let (tx, rx) = channel();
+        let state = Arc::new(Mutex::new(RunnerChildState::default()));
+        // Catalog is empty -> Vault choice 999001 fails closed into skipped_choices, publishes
+        // directly to <app_data>/WeeklyPlan/<char_key>/Vault/result.json without spawning simc.
+        run_weekly_plan_sim(
+            WeeklyPlanSimRequest {
+                simc_bin: PathBuf::from("unused_when_all_skipped"),
+                root: base.clone(),
+                app_data: base.clone(),
+                parsed,
+                char_key: char_key.clone(),
+                kind: WeeklyPlanSimKind::Vault,
+                focus: Focus::MPlus,
+                loot_spec: Some("subtlety".into()),
+                simc_version: Some("1210-01".into()),
+                vault_items: vec![
+                    engine::simc_profile::parse_vault_text(
+                        "# Uncached Vault Ring (334)\n# finger1=,id=999001,ilevel=334\n",
+                    )
+                    .pop()
+                    .unwrap(),
+                ],
+                upgrade_catalog: None,
+                catalog: None,
+                reload: None,
+            },
+            &state,
+            &tx,
+            &|| {},
+        );
+
+        let msg = rx.try_recv().expect("expected WeeklyPlanCompleted");
+        match msg {
+            SimMsg::WeeklyPlanCompleted {
+                kind,
+                char_key: got_key,
+                result,
+            } => {
+                assert_eq!(kind, WeeklyPlanSimKind::Vault);
+                assert_eq!(got_key, char_key);
+                assert!(result.entries.is_empty());
+                assert_eq!(result.skipped_choices.len(), 1);
+                assert_eq!(result.skipped_choices[0].item_id, 999001);
+            }
+            other => panic!("expected SimMsg::WeeklyPlanCompleted, got {other:?}"),
+        }
+
+        // Verify exact capitalized isolated path (House Rule 7: WeeklyPlan/<char>/Vault/result.json)
+        let expected_file = base
+            .join("WeeklyPlan")
+            .join("rogue")
+            .join("subtlety_nemreaper")
+            .join("Vault")
+            .join("result.json");
+        assert!(expected_file.is_file());
+
+        // Verify runs::discover completely ignores WeeklyPlan artifacts (even when app_data == root).
+        assert!(engine::runs::discover(&base).is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f3_dn2_droptimizer_loot_spec_override_changes_candidates_and_emits_loot_spec_header() {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_f3_dn2_loot_spec_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let insts = br#"[
+            {"id":-1,"name":"Mythic+ Dungeons","type":"mplus-chest","encounters":[
+                {"id":1030,"name":"Temple of Sethraliss"}
+            ]}
+        ]"#;
+        let items = br#"[
+            {"id":600001,"name":"Outlaw Cutlass","itemClass":2,"itemSubClass":7,"inventoryType":13,"stats":[{"id":3}],"sources":[{"instanceId":-1,"encounterId":1030}]},
+            {"id":600002,"name":"Outlaw Trinket","itemClass":4,"itemSubClass":0,"inventoryType":12,"specs":[260],"stats":[{"id":3}],"sources":[{"instanceId":-1,"encounterId":1030}]},
+            {"id":600003,"name":"Subtlety Only Trinket","itemClass":4,"itemSubClass":0,"inventoryType":12,"specs":[261],"stats":[{"id":3}],"sources":[{"instanceId":-1,"encounterId":1030}]}
+        ]"#;
+        let catalog = Arc::new(RaidbotsCatalog::from_bytes(insts, items).unwrap());
+        let parsed = parse_simc_text(
+            "rogue=\"LootSpecTest\"\nlevel=90\nspec=subtlety\nhead=,id=101,ilevel=321\nmain_hand=,id=102,ilevel=321\noff_hand=,id=103,ilevel=321\n",
+        )
+        .unwrap();
+
+        // Cross-platform fake simc that writes a valid minimal JSON2 file to the json2=<path> arg.
+        let fake_simc = {
+            #[cfg(windows)]
+            {
+                let p = base.join("fake_simc_dn2.cmd");
+                let script = concat!(
+                    "@echo off\r\n",
+                    "setlocal enabledelayedexpansion\r\n",
+                    "set OUT=\r\n",
+                    "for %%A in (%*) do (\r\n",
+                    "  set ARG=%%~A\r\n",
+                    "  if \"!ARG:~0,6!\"==\"json2=\" set OUT=!ARG:~6!\r\n",
+                    ")\r\n",
+                    "if not defined OUT exit /b 2\r\n",
+                    "> \"!OUT!\" echo {\"version\":\"1210-01\",\"sim\":{\"options\":{\"fight_style\":\"Patchwerk\",\"desired_targets\":1},\"players\":[{\"name\":\"LootSpecTest\",\"specialization\":\"Subtlety Rogue\",\"collected_data\":{\"dps\":{\"mean\":100000.0,\"mean_std_dev\":50.0}}}],\"profilesets\":{\"results\":[]}}}\r\n",
+                    "exit /b 0\r\n"
+                );
+                fs::write(&p, script).unwrap();
+                p
+            }
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let p = base.join("fake_simc_dn2.sh");
+                let script = "#!/bin/sh\nout=''\nfor a in \"$@\"; do\n  case \"$a\" in\n    json2=*) out=\"${a#json2=}\" ;;\n  esac\ndone\nprintf '%s' '{\"version\":\"1210-01\",\"sim\":{\"options\":{\"fight_style\":\"Patchwerk\",\"desired_targets\":1},\"players\":[{\"name\":\"LootSpecTest\",\"specialization\":\"Subtlety Rogue\",\"collected_data\":{\"dps\":{\"mean\":100000.0,\"mean_std_dev\":50.0}}}],\"profilesets\":{\"results\":[]}}}' > \"$out\"\nexit 0\n";
+                fs::write(&p, script).unwrap();
+                let mut perms = fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(&p, perms).unwrap();
+                p
+            }
+        };
+
+        let (tx, rx) = channel();
+        let state = Arc::new(Mutex::new(RunnerChildState::default()));
+        run_local_sim(
+            SimRequest {
+                simc_bin: fake_simc,
+                root: base.clone(),
+                parsed,
+                sim_type: SimType::Droptimizer,
+                drop_ilvl: Some(334),
+                loot_spec_override: Some("outlaw".into()),
+                stages: vec![Tag::T1],
+                catalog: Some(catalog),
+                reload: None,
+            },
+            &state,
+            &tx,
+            &|| {},
+        );
+
+        let mut completed_run_id = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let SimMsg::Completed { run_id, .. } = msg {
+                completed_run_id = Some(run_id);
+            }
+        }
+        let run_id = completed_run_id.expect("Droptimizer with loot_spec_override must succeed");
+        let simc_path = base
+            .join("rogue")
+            .join("subtlety_lootspectest")
+            .join("sims")
+            .join(format!("{run_id}.simc"));
+        let simc_text = fs::read_to_string(&simc_path).unwrap();
+
+        // DN2 proofs:
+        // 1. Overridden loot_spec is recorded in the published .simc header.
+        assert!(
+            simc_text.contains("# loot_spec=outlaw"),
+            "published Droptimizer .simc must emit # loot_spec=outlaw:\n{simc_text}"
+        );
+        // 2. Outlaw-only 1H sword (600001) and Outlaw trinket (600002) ARE included.
+        assert!(
+            simc_text.contains("id=600001"),
+            "Outlaw loot_spec_override must include Outlaw 1H sword"
+        );
+        assert!(
+            simc_text.contains("id=600002"),
+            "Outlaw loot_spec_override must include Outlaw trinket"
+        );
+        // 3. Subtlety-only trinket (600003) is EXCLUDED under Outlaw override.
+        assert!(
+            !simc_text.contains("id=600003"),
+            "Outlaw loot_spec_override must exclude Subtlety-only trinket"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

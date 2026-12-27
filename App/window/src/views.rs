@@ -2218,6 +2218,7 @@ mod tests {
                 focus: Focus::MPlus,
                 stage_errors: Vec::new(),
             },
+            droptimizer_info: None,
         });
 
         let tal_rows = vec![
@@ -2262,6 +2263,7 @@ mod tests {
                 focus: Focus::Both,
                 stage_errors: Vec::new(),
             },
+            droptimizer_info: None,
         });
 
         // Newer stronger gear run to exercise overview's `newer_better` banner, plus an error run.
@@ -2295,6 +2297,7 @@ mod tests {
                 focus: Focus::MPlus,
                 stage_errors: Vec::new(),
             },
+            droptimizer_info: None,
         });
 
         let error_run = Arc::new(RunData {
@@ -2319,6 +2322,7 @@ mod tests {
                 focus: Focus::MPlus,
                 stage_errors: vec!["Dungeon Slice: truncated JSON".into()],
             },
+            droptimizer_info: None,
         });
 
         let mut app = App::for_test();
@@ -2374,6 +2378,7 @@ mod tests {
                     focus: Focus::MPlus,
                     stage_errors: vec!["5 Target: failed to read".into()],
                 },
+                droptimizer_info: None,
             })],
         });
 

@@ -6,10 +6,11 @@
 use crate::simc_input;
 use crate::simc_json::{Stage, Tag};
 use crate::simc_profile::{
-    ItemMeta, ParsedSimc, ValidatedItem, WeaponHandedness, allow_droptimizer_off_hand,
+    BagItem, ItemMeta, ParsedSimc, ValidatedItem, WeaponHandedness, allow_droptimizer_off_hand,
     classify_bag_weapon, is_two_handed_weapon, join_u32, loadout_violates_constraints, paired_slot,
     socketable_slot_cap, spec_dual_wields,
 };
+use crate::weekly_plan::{SkippedVaultChoice, UpgradeCatalog};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -45,9 +46,9 @@ impl DropTrack {
 
     pub fn default_ilvl(self) -> u32 {
         match self {
-            DropTrack::Veteran => 308,
-            DropTrack::Champion => 315,
-            DropTrack::Hero => 328,
+            DropTrack::Veteran => 295,
+            DropTrack::Champion => 308,
+            DropTrack::Hero => 321,
             DropTrack::Myth => 334,
             DropTrack::Custom => 334,
         }
@@ -143,6 +144,321 @@ pub struct DropCandidate {
 pub struct DroptimizerPool {
     pub candidates: Vec<DropCandidate>,
     pub equipped_main_hand: Option<(u32, u32)>,
+}
+
+/// Generated Great Vault simulation input, including every Vault choice skipped for missing
+/// metadata or equip legality violations (`WP-F6`, `DN1`).
+#[derive(Clone, Debug)]
+pub struct GeneratedVaultSimInput {
+    pub simc_body: String,
+    pub meta: Vec<GeneratedMetaEntry>,
+    pub profileset_count: usize,
+    pub skipped_choices: Vec<SkippedVaultChoice>,
+}
+
+/// Metadata for one bounded (`<= 16`) `+1`-rank Crest Upgrade profileset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrestCandidateMeta {
+    pub profileset_name: String,
+    pub slot: String,
+    pub item_id: u32,
+    pub label: String,
+    pub from_full_name: String,
+    pub to_full_name: String,
+    pub from_ilvl: Option<u32>,
+    pub to_ilvl: Option<u32>,
+    pub currency_id: u32,
+    pub currency_name: String,
+    pub cost: u32,
+}
+
+/// Generated Crest Upgrade simulation input (bounded to at most 16 combat slots).
+#[derive(Clone, Debug)]
+pub struct GeneratedCrestSimInput {
+    pub simc_body: String,
+    pub candidates: Vec<CrestCandidateMeta>,
+    pub profileset_count: usize,
+}
+
+/// Builds Top Gear-legal Great Vault single-choice profilesets (`WP-F6`, `DN1`).
+///
+/// - Fails closed when `ItemMeta` is uncached/missing for a Vault item by recording it in
+///   `skipped_choices` rather than emitting an unverified profileset.
+/// - Enforces full Top Gear equip legality (`loadout_violates_constraints`, weapon hand rules,
+///   2H+OH prevention, unique-equipped rings/trinkets/weapons, `itemLimit`, embellishment cap).
+/// - Records EVERY choice rejected in all candidate slots into `skipped_choices` so callers
+///   suppress `TakeTokens` whenever any choice was skipped instead of simmed.
+pub fn generate_vault_sim_input(
+    parsed: &ParsedSimc,
+    vault_items: &[BagItem],
+    item_meta: &HashMap<u32, ItemMeta>,
+) -> GeneratedVaultSimInput {
+    let mut body = parsed.render_simc();
+    body.push_str("\n# Nem Sim Coach — Great Vault Choices\n");
+    let mut meta = Vec::new();
+    let mut profileset_count = 0usize;
+    let mut skipped_choices = Vec::new();
+
+    let equipped_by_slot: HashMap<&str, &ValidatedItem> = parsed
+        .equipped_items
+        .iter()
+        .map(|it| (it.slot.as_str(), it))
+        .collect();
+    let base_loadout: HashMap<&str, (u32, bool)> = parsed
+        .equipped_items
+        .iter()
+        .map(|it| (it.slot.as_str(), (it.id, it.has_active_embellishment())))
+        .collect();
+
+    let is_fury = parsed.class_token == "warrior" && parsed.spec == "fury";
+    let dual_wield = spec_dual_wields(&parsed.class_token, &parsed.spec);
+    let equipped_mh_meta = equipped_by_slot
+        .get("main_hand")
+        .and_then(|eq| item_meta.get(&eq.id))
+        .map(|m| (m.inventory_type, m.item_subclass));
+    let allow_off_hand = allow_droptimizer_off_hand(
+        &parsed.class_token,
+        &parsed.spec,
+        equipped_by_slot.contains_key("main_hand"),
+        equipped_by_slot.contains_key("off_hand"),
+        equipped_mh_meta,
+    );
+
+    let mut seen_raw: HashSet<(String, String)> = HashSet::new();
+    for (idx, choice) in vault_items.iter().enumerate() {
+        let choice_name = choice
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("Item {}", choice.item.id));
+        if !simc_input::is_slot(&choice.item.slot) {
+            skipped_choices.push(SkippedVaultChoice {
+                name: choice_name,
+                slot: choice.item.slot.clone(),
+                item_id: choice.item.id,
+                reason: format!("Unsupported equip slot '{}'", choice.item.slot),
+            });
+            continue;
+        }
+
+        // Fail closed when required ItemMeta is missing (WP-F6).
+        let Some(choice_meta) = item_meta.get(&choice.item.id) else {
+            skipped_choices.push(SkippedVaultChoice {
+                name: choice_name,
+                slot: choice.item.slot.clone(),
+                item_id: choice.item.id,
+                reason:
+                    "Missing Raidbots item metadata (download Raidbots data to verify legality)"
+                        .into(),
+            });
+            continue;
+        };
+
+        let slots_to_try: Vec<&str> = match choice.item.slot.as_str() {
+            "finger1" | "finger2" => vec!["finger1", "finger2"],
+            "trinket1" | "trinket2" => vec!["trinket1", "trinket2"],
+            "main_hand" | "off_hand" => match choice_meta.inventory_type {
+                14 | 22 | 23 => vec!["off_hand"],
+                13 if dual_wield => vec!["main_hand", "off_hand"],
+                17 if is_fury => vec!["main_hand", "off_hand"],
+                _ => vec![choice.item.slot.as_str()],
+            },
+            s => vec![s],
+        };
+
+        let handedness = if matches!(choice.item.slot.as_str(), "main_hand" | "off_hand") {
+            classify_bag_weapon(
+                &parsed.class_token,
+                &parsed.spec,
+                choice.item.id,
+                choice.name.as_deref(),
+                item_meta,
+            )
+        } else {
+            WeaponHandedness::Unknown
+        };
+        let clean_val = choice.item.to_simc_value();
+
+        let mut emitted = false;
+        let mut last_reason: Option<String> = None;
+
+        for slot in slots_to_try {
+            if slot == "off_hand"
+                && (!allow_off_hand || (!is_fury && handedness != WeaponHandedness::OneHand))
+            {
+                last_reason = Some(
+                    "Cannot equip off-hand with current weapon setup (e.g. 2H equipped or non-OH spec)"
+                        .into(),
+                );
+                continue;
+            }
+            let mut clear_off_hand = false;
+            if slot == "main_hand" && !is_fury {
+                match handedness {
+                    WeaponHandedness::TwoHand => clear_off_hand = true,
+                    WeaponHandedness::OneHand => {}
+                    WeaponHandedness::Unknown => {
+                        if equipped_by_slot.contains_key("off_hand") {
+                            last_reason = Some(
+                                "Cannot verify weapon handedness while off-hand is equipped".into(),
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let touched_weapon = matches!(slot, "main_hand" | "off_hand");
+            let mut final_loadout = base_loadout.clone();
+            final_loadout.insert(
+                slot,
+                (choice.item.id, choice.item.has_active_embellishment()),
+            );
+            if clear_off_hand {
+                final_loadout.remove("off_hand");
+            }
+            if loadout_violates_constraints(&final_loadout, item_meta, touched_weapon) {
+                last_reason = Some(
+                    "Violates equip legality (duplicate unique ring/trinket/weapon, itemLimit, or 2-embellishment cap)"
+                        .into(),
+                );
+                continue;
+            }
+
+            if !seen_raw.insert((slot.to_string(), clean_val.clone())) {
+                emitted = true;
+                continue;
+            }
+
+            let short_name = choice
+                .name
+                .as_deref()
+                .map(sanitize_profileset_token)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("item_{}", choice.item.id));
+            let ps_name = format!("vault_{slot}_{idx}_{short_name}");
+            let safe_label = sanitize_simc_comment(&choice_name);
+            body.push_str(&format!("# {safe_label}\n"));
+            body.push_str(&format!("profileset.\"{ps_name}\"+={slot}={clean_val}\n"));
+            if clear_off_hand {
+                body.push_str(&format!("profileset.\"{ps_name}\"+=off_hand=empty\n"));
+            }
+            meta.push(GeneratedMetaEntry {
+                name: ps_name,
+                slot: slot.to_string(),
+                kind: "vault".to_string(),
+                id: choice.item.id,
+                item: choice_name.clone(),
+                source: "Great Vault".to_string(),
+                boss: String::new(),
+                owned: false,
+                ilvl: choice.ilevel,
+            });
+            profileset_count += 1;
+            emitted = true;
+        }
+
+        // DN1: record EVERY Vault choice rejected across all candidate slots in skipped_choices.
+        if !emitted {
+            skipped_choices.push(SkippedVaultChoice {
+                name: choice_name,
+                slot: choice.item.slot.clone(),
+                item_id: choice.item.id,
+                reason: last_reason.unwrap_or_else(|| "Rejected by equip legality rules".into()),
+            });
+        }
+    }
+
+    GeneratedVaultSimInput {
+        simc_body: body,
+        meta,
+        profileset_count,
+        skipped_choices,
+    }
+}
+
+/// Builds bounded (`<= 16`-profileset) `+1`-rank Crest Upgrade profilesets across equipped combat
+/// slots (`WP-F7`, `WP-N8`).
+///
+/// - Excludes `shirt`, `tabard`, non-track items, max-rank (`6/6`) items, and `cost == 0` steps.
+/// - Swaps exact track `bonus_id -> next_bonus_id` and updates `ilevel` when `Some(_)`,
+///   preserving all enchants, gems, crafted stats, and embellishments.
+pub fn generate_crest_sim_input(
+    parsed: &ParsedSimc,
+    upgrade_catalog: &UpgradeCatalog,
+) -> GeneratedCrestSimInput {
+    let mut body = parsed.render_simc();
+    body.push_str("\n# Nem Sim Coach — Crest Upgrades (+1 rank)\n");
+    let mut candidates = Vec::new();
+    let mut seen_slots: HashSet<&str> = HashSet::new();
+
+    for item in &parsed.equipped_items {
+        if !simc_input::is_slot(&item.slot) || !seen_slots.insert(item.slot.as_str()) {
+            continue;
+        }
+        let Some(decoded) = upgrade_catalog.decode_item(&item.bonus_ids) else {
+            continue;
+        };
+        let Some(step) = decoded.next_step else {
+            continue;
+        };
+        if step.cost == 0 {
+            continue;
+        }
+
+        let mut upgraded = item.clone();
+        let mut replaced_bonus = false;
+        for b in &mut upgraded.bonus_ids {
+            if *b == decoded.bonus_id {
+                *b = step.next_bonus_id;
+                replaced_bonus = true;
+                break;
+            }
+        }
+        if !replaced_bonus {
+            continue;
+        }
+        if let Some(next_ilvl) = step.next_ilvl {
+            upgraded.ilevel = Some(next_ilvl);
+        }
+
+        let ps_name = format!("crest_{}_{}", item.slot, item.id);
+        let label = format!(
+            "{}: {} -> {}",
+            crate::wow::slot_label(&item.slot),
+            decoded.full_name,
+            step.next_full_name
+        );
+        let safe_label = sanitize_simc_comment(&label);
+        body.push_str(&format!("# {safe_label}\n"));
+        body.push_str(&format!(
+            "profileset.\"{ps_name}\"+={}={}\n",
+            upgraded.slot,
+            upgraded.to_simc_value()
+        ));
+        candidates.push(CrestCandidateMeta {
+            profileset_name: ps_name,
+            slot: item.slot.clone(),
+            item_id: item.id,
+            label,
+            from_full_name: decoded.full_name,
+            to_full_name: step.next_full_name,
+            from_ilvl: item.ilevel.or(decoded.item_level),
+            to_ilvl: step.next_ilvl,
+            currency_id: step.currency_id,
+            currency_name: step.currency_name,
+            cost: step.cost,
+        });
+        if candidates.len() >= simc_input::SLOTS.len() {
+            break;
+        }
+    }
+
+    let profileset_count = candidates.len();
+    GeneratedCrestSimInput {
+        simc_body: body,
+        candidates,
+        profileset_count,
+    }
 }
 
 /// Builds the `.simc` input (regenerated strictly from validated `ParsedSimc` structs +
@@ -1011,8 +1327,18 @@ neck=,id=251142,gem_id=240983
         )
         .unwrap();
         assert_eq!(dr.profileset_count, 2); // ring -> finger1 + finger2
-        assert!(dr.simc_body.contains("id=158366,ilevel=328"));
-        assert_eq!(dr.meta[0].ilvl, Some(328));
+        assert!(dr.simc_body.contains("id=158366,ilevel=321"));
+        assert_eq!(dr.meta[0].ilvl, Some(321));
+        assert_eq!(DropTrack::Veteran.default_ilvl(), 295);
+        assert_eq!(DropTrack::Champion.default_ilvl(), 308);
+        assert_eq!(DropTrack::Hero.default_ilvl(), 321);
+        assert_eq!(DropTrack::Myth.default_ilvl(), 334);
+        assert_eq!(DropTrack::Custom.default_ilvl(), 334);
+        assert_eq!(DropTrack::from_ilvl(295), DropTrack::Veteran);
+        assert_eq!(DropTrack::from_ilvl(308), DropTrack::Champion);
+        assert_eq!(DropTrack::from_ilvl(321), DropTrack::Hero);
+        assert_eq!(DropTrack::from_ilvl(334), DropTrack::Myth);
+        assert_eq!(DropTrack::from_ilvl(328), DropTrack::Custom);
         assert_eq!(dr.meta[0].source, "M+");
         assert_eq!(dr.meta[0].boss, "Temple / Galvazzt");
 
@@ -2356,6 +2682,146 @@ neck=,id=268265,gem_id=240983/240984,ilevel=328
         assert!(
             args.iter().any(|a| a == "progressbar_type=1"),
             "build_stage_args must pass progressbar_type=1 for live log output"
+        );
+    }
+
+    #[test]
+    fn wp_f6_dn1_vault_sim_fails_closed_on_missing_meta_and_enforces_top_gear_legality() {
+        use crate::simc_profile::{ItemLimit, parse_simc_text};
+
+        let simc = r#"
+mage="Frosty"
+level=90
+spec=frost
+main_hand=,id=1001,ilevel=321
+trinket1=,id=1002,ilevel=321
+trinket2=,id=1003,ilevel=321
+head=,id=1004,ilevel=321,embellishment=arcanoweave_lining
+wrist=,id=1005,ilevel=321,embellishment=arcanoweave_lining
+chest=,id=1006,ilevel=321
+
+### Weekly Reward Choices
+# Vault Off-Hand While 2H Equipped (334)
+# off_hand=,id=2001,ilevel=334
+# Vault Missing Metadata Helm (334)
+# head=,id=2002,ilevel=334
+# Vault 3rd Embellished Chest (334)
+# chest=,id=2003,ilevel=334,embellishment=darkmoon_sigil
+# Vault Legal Chest (334)
+# chest=,id=2004,ilevel=334
+### End of Weekly Reward Choices
+"#;
+        let parsed = parse_simc_text(simc).unwrap();
+        let mut item_meta = HashMap::new();
+        // Equipped main_hand is a 2H staff (inv=17, sub=10)
+        item_meta.insert(
+            1001,
+            ItemMeta {
+                inventory_type: 17,
+                item_subclass: 10,
+                unique_equipped: false,
+                item_limit: None,
+            },
+        );
+        // Vault off-hand (inv=23) -> illegal while 2H staff is equipped!
+        item_meta.insert(
+            2001,
+            ItemMeta {
+                inventory_type: 23,
+                item_subclass: 0,
+                unique_equipped: false,
+                item_limit: None,
+            },
+        );
+        // 2002 intentionally omitted from item_meta -> MUST fail closed into skipped_choices!
+        // 2003 is a 3rd embellished chest -> violates max-2 embellishment cap!
+        item_meta.insert(
+            2003,
+            ItemMeta {
+                inventory_type: 5,
+                item_subclass: 1,
+                unique_equipped: false,
+                item_limit: Some(ItemLimit {
+                    category: 512,
+                    quantity: 2,
+                }),
+            },
+        );
+        // 2004 is a legal non-embellished chest
+        item_meta.insert(
+            2004,
+            ItemMeta {
+                inventory_type: 5,
+                item_subclass: 1,
+                unique_equipped: false,
+                item_limit: None,
+            },
+        );
+
+        let generated = generate_vault_sim_input(&parsed, &parsed.vault_items, &item_meta);
+        assert_eq!(
+            generated.profileset_count, 1,
+            "only legal chest 2004 may emit"
+        );
+        assert!(generated.simc_body.contains("id=2004"));
+        assert!(!generated.simc_body.contains("id=2001"));
+        assert!(!generated.simc_body.contains("id=2002"));
+        assert!(!generated.simc_body.contains("id=2003"));
+
+        // DN1: ALL 3 rejected/uncached choices must appear in skipped_choices.
+        let skipped_ids: Vec<u32> = generated
+            .skipped_choices
+            .iter()
+            .map(|s| s.item_id)
+            .collect();
+        assert_eq!(skipped_ids, vec![2001, 2002, 2003]);
+    }
+
+    #[test]
+    fn wp_f7_crest_sim_caps_at_16_combat_slots_swaps_bonus_id_and_preserves_enchants_gems() {
+        use crate::simc_profile::parse_simc_text;
+        use crate::weekly_plan::UpgradeCatalog;
+
+        let bonuses_json = r#"{
+            "12841": { "id": 12841, "upgrade": { "group": 617, "level": 1, "max": 6, "name": "Hero", "fullName": "Hero 1/6", "bonusId": 12841, "itemLevel": 305, "seasonId": 37 } },
+            "12842": { "id": 12842, "upgrade": { "group": 617, "level": 2, "max": 6, "name": "Hero", "fullName": "Hero 2/6", "bonusId": 12842, "itemLevel": 308, "seasonId": 37, "currency": { "id": 3445, "amount": 20, "name": "Hero Mistcrest" } } },
+            "12846": { "id": 12846, "upgrade": { "group": 617, "level": 6, "max": 6, "name": "Hero", "fullName": "Hero 6/6", "bonusId": 12846, "itemLevel": 321, "seasonId": 37, "currency": { "id": 3445, "amount": 20, "name": "Hero Mistcrest" } } }
+        }"#;
+        let cat = UpgradeCatalog::from_json_str(bonuses_json).unwrap();
+        let simc = r#"
+rogue="Nemreaper"
+level=90
+spec=subtlety
+head=,id=101,bonus_id=6652/12841,enchant_id=7967,gem_id=240900,crafted_stats=32/36,ilevel=305,embellishment=arcanoweave_lining
+neck=,id=102,bonus_id=12846,ilevel=321
+back=,id=103,bonus_id=9999,ilevel=321
+shirt=,id=104,bonus_id=12841,ilevel=305
+tabard=,id=105,bonus_id=12841,ilevel=305
+"#;
+        let parsed = parse_simc_text(simc).unwrap();
+        let generated = generate_crest_sim_input(&parsed, &cat);
+        assert_eq!(generated.profileset_count, 1);
+        assert!(generated.profileset_count <= 16);
+        assert_eq!(generated.candidates[0].slot, "head");
+        assert_eq!(generated.candidates[0].cost, 20);
+        assert_eq!(generated.candidates[0].currency_id, 3445);
+        assert!(generated.simc_body.contains("bonus_id=6652/12842"));
+        assert!(generated.simc_body.contains("enchant_id=7967"));
+        assert!(generated.simc_body.contains("gem_id=240900"));
+        assert!(generated.simc_body.contains("crafted_stats=32/36"));
+        assert!(generated.simc_body.contains("ilevel=308"));
+        assert!(
+            generated
+                .simc_body
+                .contains("embellishment=arcanoweave_lining")
+        );
+        assert!(!generated.simc_body.contains("+=shirt="));
+        assert!(!generated.simc_body.contains("+=tabard="));
+        assert!(
+            generated
+                .candidates
+                .iter()
+                .all(|c| c.slot != "shirt" && c.slot != "tabard")
         );
     }
 }

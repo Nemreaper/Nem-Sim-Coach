@@ -138,6 +138,21 @@ impl App {
     pub fn toast_warning(&mut self, ui: &Ui, text: String) {
         self.toast = Some((text, ui.input(|i| i.time), true));
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_state_for_test(state: WorkspaceState) -> Self {
+        Self {
+            state,
+            toast: None,
+            shot: None,
+            frames: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_ui_for_test(&mut self, ui: &mut Ui) {
+        self.render_shell(ui);
+    }
 }
 
 impl eframe::App for App {
@@ -146,6 +161,15 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.render_shell(ui);
+        self.frames += 1;
+        let ctx = ui.ctx().clone();
+        self.screenshot(&ctx);
+    }
+}
+
+impl App {
+    fn render_shell(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let native = ctx.content_rect().size() * ctx.zoom_factor();
         let zoom = (native.x / 2560.0).min(native.y / 1440.0).clamp(1.0, 1.5);
@@ -167,6 +191,7 @@ impl eframe::App for App {
                             egui::Key::Num4,
                             egui::Key::Num5,
                             egui::Key::Num6,
+                            egui::Key::Num7,
                         ]
                         .into_iter()
                         .enumerate()
@@ -225,6 +250,7 @@ impl eframe::App for App {
                     }
                 }
                 if self.tab != Tab::Sim
+                    && self.tab != Tab::WeeklyPlan
                     && !self.chars.is_empty()
                     && !self.settings.setup_banner_dismissed
                     && ((!self.simc_ready() && !self.sim_ui.checking_simc)
@@ -248,6 +274,8 @@ impl eframe::App for App {
                 at(ui, body, |ui| {
                     if self.tab == Tab::Sim {
                         sim_view::draw_sim_page(self, ui, body);
+                    } else if self.tab == Tab::WeeklyPlan {
+                        crate::weekly_plan_view::draw_weekly_plan_page(self, ui, body);
                     } else if !self.loaded {
                         empty(ui, body, "Reading sim results…", "");
                     } else if self.chars.is_empty() {
@@ -260,13 +288,14 @@ impl eframe::App for App {
                             Tab::Talents => crate::views::talents(self, ui, body),
                             Tab::Runs => crate::views::runs(self, ui, body),
                             Tab::Sim => sim_view::draw_sim_page(self, ui, body),
+                            Tab::WeeklyPlan => {
+                                crate::weekly_plan_view::draw_weekly_plan_page(self, ui, body)
+                            }
                         }
                     }
                 });
                 self.draw_toast(ui, main);
             });
-        self.frames += 1;
-        self.screenshot(&ctx);
     }
 }
 
@@ -306,28 +335,10 @@ fn body_font() -> egui::FontId {
 impl App {
     fn top_bar(&mut self, ui: &mut Ui, r: Rect) {
         let p = ui.painter().clone();
-        let mut x = r.left() + PAD;
         let y0 = r.top() + 14.0;
-        let compact = r.width() < 920.0;
-        for (idx, t) in Tab::ALL.into_iter().enumerate() {
-            let w = if compact {
-                tab_width(&p, t.label()) - 8.0
-            } else {
-                tab_width(&p, t.label())
-            };
-            let tr = Rect::from_min_size(pos2(x, y0), vec2(w, 34.0));
-            let resp = tab(ui, tr, t.label(), self.tab == t, t.label()).on_hover_text(format!(
-                "{} (Ctrl+{})",
-                t.label(),
-                idx + 1
-            ));
-            if resp.clicked() {
-                self.tab = t;
-            }
-            x += w + 2.0;
-        }
+        let compact = r.width() < 960.0;
 
-        // Rightmost: compact Engine Status Dot pill (green dot + "simc", orange "Sync…/Scan…", or amber "Setup").
+        // Pre-measure right-side controls so all 7 tabs adaptively fit with zero overlap at 1180x720.
         let engine_ok = self.simc_ready() && self.raidbots_files_ready();
         let status_label = if self.is_downloading() {
             "Sync…"
@@ -349,6 +360,40 @@ impl App {
         let pill_w = label_g.size().x + 26.0;
         let pill_r =
             Rect::from_min_size(pos2(r.right() - PAD - pill_w, y0 + 4.0), vec2(pill_w, 26.0));
+        let items = ["M+", "Raid", "Both"];
+        let sw = segmented_width(&p, &items).max(144.0);
+        let sr = Rect::from_min_size(pos2(pill_r.left() - 10.0 - sw, y0 + 3.0), vec2(sw, 28.0));
+
+        let avail_tabs_w = (sr.left() - (r.left() + PAD) - 8.0).max(200.0);
+        let raw_widths: Vec<f32> = Tab::ALL
+            .into_iter()
+            .map(|t| tab_width(&p, t.label()))
+            .collect();
+        let raw_total: f32 =
+            raw_widths.iter().sum::<f32>() + (Tab::ALL.len().saturating_sub(1) as f32) * 2.0;
+        let tab_scale = if raw_total > avail_tabs_w {
+            (avail_tabs_w - (Tab::ALL.len().saturating_sub(1) as f32) * 2.0)
+                / raw_widths.iter().sum::<f32>()
+        } else {
+            1.0
+        };
+
+        let mut x = r.left() + PAD;
+        for (idx, t) in Tab::ALL.into_iter().enumerate() {
+            let w = (raw_widths[idx] * tab_scale).floor().max(40.0);
+            let tr = Rect::from_min_size(pos2(x, y0), vec2(w, 34.0));
+            let resp = tab(ui, tr, t.label(), self.tab == t, t.label()).on_hover_text(format!(
+                "{} (Ctrl+{})",
+                t.label(),
+                idx + 1
+            ));
+            if resp.clicked() {
+                self.tab = t;
+            }
+            x += w + 2.0;
+        }
+
+        // Rightmost: compact Engine Status Dot pill (green dot + "simc", orange "Sync…/Scan…", or amber "Setup").
         let status_resp = ui
             .interact(
                 pill_r,
@@ -395,9 +440,6 @@ impl App {
             }
         }
 
-        let items = ["M+", "Raid", "Both"];
-        let sw = segmented_width(&p, &items).max(144.0);
-        let sr = Rect::from_min_size(pos2(pill_r.left() - 10.0 - sw, y0 + 3.0), vec2(sw, 28.0));
         let on = match self.focus {
             Focus::MPlus => 0,
             Focus::Raid => 1,
@@ -1402,9 +1444,13 @@ mod layout_tests {
 
     #[test]
     fn tab_parse_accepts_farm_shorthand_and_setup_banner_measures_unclipped_height() {
+        assert_eq!(Tab::ALL.len(), 7);
         assert_eq!(Tab::parse("farm"), Some(Tab::Farm));
         assert_eq!(Tab::parse("farmtargets"), Some(Tab::Farm));
         assert_eq!(Tab::parse("sim"), Some(Tab::Sim));
+        assert_eq!(Tab::parse("weeklyplan"), Some(Tab::WeeklyPlan));
+        assert_eq!(Tab::parse("weekly-plan"), Some(Tab::WeeklyPlan));
+        assert_eq!(Tab::parse("Weekly Plan"), Some(Tab::WeeklyPlan));
 
         let ctx = egui::Context::default();
         install(&ctx);

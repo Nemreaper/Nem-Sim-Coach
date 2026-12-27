@@ -7,9 +7,9 @@
 //! browses to the local `simc` executable and runs it strictly as an external subprocess.
 use crate::atomic_fs::{BatchOp, StagingDir, commit_batch, write_atomic_bytes, ymd};
 use crate::net_http::{
-    FetchError, FetchOptions, RAIDBOTS_EQUIPPABLE_PATH, RAIDBOTS_EQUIPPABLE_URL,
-    RAIDBOTS_INSTANCES_PATH, RAIDBOTS_INSTANCES_URL, UrlPolicy, build_default_http_agent,
-    fetch_to_writer, open_https_url,
+    FetchError, FetchOptions, RAIDBOTS_BONUSES_PATH, RAIDBOTS_BONUSES_URL,
+    RAIDBOTS_EQUIPPABLE_PATH, RAIDBOTS_EQUIPPABLE_URL, RAIDBOTS_INSTANCES_PATH,
+    RAIDBOTS_INSTANCES_URL, UrlPolicy, build_default_http_agent, fetch_to_writer, open_https_url,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -129,6 +129,91 @@ pub fn probe_raidbots_data(root: &Path) -> (bool, Option<String>) {
         None
     };
     (ready, mtime_date)
+}
+
+/// Checks whether `root/shared/raidbots/rb_bonuses.json` exists as a regular file.
+/// Used off the UI thread (e.g. `model.rs`) without altering `probe_raidbots_data`'s signature.
+pub fn probe_raidbots_bonuses(root: &Path) -> bool {
+    root.join("shared")
+        .join("raidbots")
+        .join("rb_bonuses.json")
+        .is_file()
+}
+
+/// Canonical path for persistent Weekly Plan preferences (`<app_data>/weekly_plan.json`).
+pub fn weekly_plan_store_path(app_data: &Path) -> PathBuf {
+    app_data.join("weekly_plan.json")
+}
+
+/// Loads `WeeklyPlanStore` from `path`. Missing file returns `WeeklyPlanStore::default()`
+/// (`version: 1`). Corrupt JSON or unknown schema `version != 1` atomically backs up the bad
+/// payload to `<path>.corrupt` (overwriting any prior `.corrupt` cleanly per `WP-N2`) and returns
+/// default state plus a user-facing amber warning string.
+pub fn load_weekly_plan_store_at(
+    path: &Path,
+) -> (engine::weekly_plan::WeeklyPlanStore, Option<String>) {
+    use engine::weekly_plan::{WEEKLY_PLAN_STORE_VERSION, WeeklyPlanStore};
+
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (WeeklyPlanStore::default(), None);
+        }
+        Err(e) => {
+            return (
+                WeeklyPlanStore::default(),
+                Some(format!(
+                    "Could not read Weekly Plan settings ({e}); using defaults."
+                )),
+            );
+        }
+    };
+
+    match serde_json::from_slice::<WeeklyPlanStore>(&bytes) {
+        Ok(store) if store.version == WEEKLY_PLAN_STORE_VERSION => (store, None),
+        other => {
+            let reason = match other {
+                Ok(st) => format!("unsupported schema version {}", st.version),
+                Err(e) => format!("corrupt JSON ({e})"),
+            };
+            let mut corrupt_os = path.as_os_str().to_os_string();
+            corrupt_os.push(".corrupt");
+            let corrupt_path = PathBuf::from(corrupt_os);
+            let backup_note = match write_atomic_bytes(&corrupt_path, &bytes) {
+                Ok(()) => format!(
+                    "backed up to {}",
+                    corrupt_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("weekly_plan.json.corrupt")
+                ),
+                Err(e) => format!("backup failed ({e})"),
+            };
+            let default_store = WeeklyPlanStore::default();
+            let _ = save_weekly_plan_store_at(path, &default_store);
+            (
+                default_store,
+                Some(format!(
+                    "Weekly Plan settings had {reason}; {backup_note} and reset to defaults."
+                )),
+            )
+        }
+    }
+}
+
+/// Atomically persists `WeeklyPlanStore` to `path` (creating parent directories if needed).
+pub fn save_weekly_plan_store_at(
+    path: &Path,
+    store: &engine::weekly_plan::WeeklyPlanStore,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("create weekly plan store dir: {e}"))?;
+    }
+    let bytes = serde_json::to_vec_pretty(store)
+        .map_err(|e| format!("serialize weekly plan store: {e}"))?;
+    write_atomic_bytes(path, &bytes)
 }
 
 /// Verified local SimulationCraft installation details.
@@ -1018,22 +1103,37 @@ fn run_raidbots_data_download_with<F>(
             return;
         }
     };
+    #[derive(Clone, Copy)]
+    enum RaidbotsJsonShape {
+        Array,
+        BonusesObject,
+    }
+
     let files = [
         (
             RAIDBOTS_INSTANCES_URL,
             RAIDBOTS_INSTANCES_PATH,
             "rb_instances.json",
             "Downloading Raidbots instances.json…",
+            RaidbotsJsonShape::Array,
         ),
         (
             RAIDBOTS_EQUIPPABLE_URL,
             RAIDBOTS_EQUIPPABLE_PATH,
             "rb_equippable-items.json",
             "Downloading Raidbots equippable-items.json…",
+            RaidbotsJsonShape::Array,
+        ),
+        (
+            RAIDBOTS_BONUSES_URL,
+            RAIDBOTS_BONUSES_PATH,
+            "rb_bonuses.json",
+            "Downloading Raidbots bonuses.json…",
+            RaidbotsJsonShape::BonusesObject,
         ),
     ];
     let mut batch_ops = Vec::new();
-    for (url, expected_path, fname, label) in files {
+    for (url, expected_path, fname, label, shape) in files {
         let staged_file = staging.path().join(fname);
         let mut f = match File::create(&staged_file) {
             Ok(f) => f,
@@ -1068,20 +1168,27 @@ fn run_raidbots_data_download_with<F>(
                 return;
             }
         }
-        // Quick structural check: must start with `[` (JSON array) and be valid JSON.
+        // Per-file JSON shape validation: instances & equippable-items are JSON arrays (`[`),
+        // while bonuses.json is a JSON object (`{`) containing at least one `upgrade.seasonId`.
         let check = fs::read(&staged_file)
             .map_err(|e| e.to_string())
-            .and_then(|b| {
-                let trimmed = b
-                    .iter()
-                    .position(|c| !c.is_ascii_whitespace())
-                    .map(|i| b[i])
-                    .unwrap_or(0);
-                if trimmed != b'[' {
-                    return Err(format!("{fname} is not a JSON array"));
+            .and_then(|b| match shape {
+                RaidbotsJsonShape::Array => {
+                    let trimmed = b
+                        .iter()
+                        .position(|c| !c.is_ascii_whitespace())
+                        .map(|i| b[i])
+                        .unwrap_or(0);
+                    if trimmed != b'[' {
+                        return Err(format!("{fname} is not a JSON array"));
+                    }
+                    serde_json::from_slice::<serde::de::IgnoredAny>(&b)
+                        .map(|_| ())
+                        .map_err(|e| format!("invalid JSON in {fname}: {e}"))
                 }
-                serde_json::from_slice::<serde::de::IgnoredAny>(&b)
-                    .map_err(|e| format!("invalid JSON in {fname}: {e}"))
+                RaidbotsJsonShape::BonusesObject => {
+                    engine::weekly_plan::validate_bonuses_json_bytes(&b).map(|_| ())
+                }
             });
         if let Err(e) = check {
             let _ = tx.send(EngineMsg::Failed {
@@ -1691,6 +1798,8 @@ mod tests {
             |_url, expected_path, writer, on_progress| {
                 let payload: &[u8] = if expected_path == RAIDBOTS_INSTANCES_PATH {
                     b"[{\"id\":2,\"name\":\"NewInstance\"}]"
+                } else if expected_path == RAIDBOTS_BONUSES_PATH {
+                    b"{\"12841\":{\"id\":12841,\"upgrade\":{\"seasonId\":37,\"group\":617,\"level\":1,\"max\":6,\"name\":\"Hero\"}}}"
                 } else {
                     b"[{\"id\":100,\"name\":\"NewItem\"}]"
                 };
@@ -1717,6 +1826,149 @@ mod tests {
             b"[{\"id\":1,\"name\":\"OldInstance\"}]",
             "transactional commit_batch must roll back rb_instances.json when rb_equippable-items.json install fails"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wp_f2_raidbots_download_validates_object_shaped_bonuses_and_rejects_array() {
+        use std::io::Write;
+
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_wp_f2_bonuses_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let root = base.as_path();
+        assert!(!probe_raidbots_bonuses(root));
+
+        let valid_bonuses = br#"{"12841":{"id":12841,"upgrade":{"seasonId":37,"group":617,"level":1,"max":6,"name":"Hero"}}}"#;
+
+        // 1. Valid array + array + object-with-seasonId commits all 3 files atomically.
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = channel();
+        let ctx = eframe::egui::Context::default();
+        run_raidbots_data_download_with(
+            root,
+            &cancel,
+            &tx,
+            &ctx,
+            |_url, expected_path, writer, on_progress| {
+                let payload: &[u8] = match expected_path {
+                    RAIDBOTS_INSTANCES_PATH => b"[{\"id\":-1,\"name\":\"M+\"}]",
+                    RAIDBOTS_EQUIPPABLE_PATH => b"[{\"id\":251001,\"name\":\"Helm\"}]",
+                    RAIDBOTS_BONUSES_PATH => valid_bonuses,
+                    other => panic!("unexpected path: {other}"),
+                };
+                writer
+                    .write_all(payload)
+                    .map_err(|e| FetchError::Io(e.to_string()))?;
+                on_progress(payload.len() as u64, Some(payload.len() as u64));
+                Ok(payload.len() as u64)
+            },
+        );
+        let mut done = false;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, EngineMsg::DownloadDone { .. }) {
+                done = true;
+            }
+        }
+        assert!(done, "object-shaped rb_bonuses.json download must succeed");
+        assert!(probe_raidbots_data(root).0);
+        assert!(probe_raidbots_bonuses(root));
+
+        // 2. Array-shaped bonuses.json must fail and leave existing valid rb_bonuses.json untouched.
+        let (tx2, rx2) = channel();
+        run_raidbots_data_download_with(
+            root,
+            &cancel,
+            &tx2,
+            &ctx,
+            |_url, expected_path, writer, on_progress| {
+                let payload: &[u8] = match expected_path {
+                    RAIDBOTS_INSTANCES_PATH => b"[{\"id\":-1,\"name\":\"M+2\"}]",
+                    RAIDBOTS_EQUIPPABLE_PATH => b"[{\"id\":251002,\"name\":\"Helm2\"}]",
+                    RAIDBOTS_BONUSES_PATH => b"[{\"id\":12841}]",
+                    other => panic!("unexpected path: {other}"),
+                };
+                writer
+                    .write_all(payload)
+                    .map_err(|e| FetchError::Io(e.to_string()))?;
+                on_progress(payload.len() as u64, Some(payload.len() as u64));
+                Ok(payload.len() as u64)
+            },
+        );
+        let mut failed_msg = None;
+        while let Ok(msg) = rx2.try_recv() {
+            if let EngineMsg::Failed { details, .. } = msg {
+                failed_msg = Some(details);
+            }
+        }
+        assert!(
+            failed_msg.is_some(),
+            "array-shaped rb_bonuses.json must fail validation"
+        );
+        assert_eq!(
+            fs::read(root.join("shared").join("raidbots").join("rb_bonuses.json")).unwrap(),
+            valid_bonuses,
+            "failed validation must leave prior rb_bonuses.json intact"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wp_n2_wp_n3_weekly_plan_store_roundtrip_unknown_version_and_corrupt_overwrite() {
+        use engine::weekly_plan::{CharacterWeeklyState, MistcrestBalances, WeeklyPlanStore};
+
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_wp_store_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let store_path = weekly_plan_store_path(&base);
+        let corrupt_path = base.join("weekly_plan.json.corrupt");
+
+        // 1. Missing file -> default version 1, zero warning.
+        let (st0, warn0) = load_weekly_plan_store_at(&store_path);
+        assert_eq!(st0.version, 1);
+        assert!(warn0.is_none());
+
+        // 2. Atomic save + reload round-trip.
+        let mut st1 = WeeklyPlanStore::default();
+        st1.characters.insert(
+            "rogue/subtlety_nemreaper".into(),
+            CharacterWeeklyState {
+                mistcrests_override: Some(MistcrestBalances {
+                    hero: 140,
+                    myth: 60,
+                    ..Default::default()
+                }),
+                loot_spec_override: Some("outlaw".into()),
+                manual_vault_text: "# finger=,id=251020,ilevel=334".into(),
+            },
+        );
+        save_weekly_plan_store_at(&store_path, &st1).unwrap();
+        let (reloaded, warn1) = load_weekly_plan_store_at(&store_path);
+        assert!(warn1.is_none());
+        assert_eq!(reloaded, st1);
+
+        // 3. Corrupt JSON -> backs up to .corrupt, resets to version 1 with warning.
+        fs::write(&store_path, b"{corrupt_payload_1").unwrap();
+        let (rec1, warn_c1) = load_weekly_plan_store_at(&store_path);
+        assert_eq!(rec1.version, 1);
+        assert!(warn_c1.is_some());
+        assert_eq!(fs::read(&corrupt_path).unwrap(), b"{corrupt_payload_1");
+
+        // 4. Unknown version != 1 -> overwrites existing .corrupt cleanly (WP-N2!).
+        let bad_ver = br#"{"version":99,"characters":{}}"#;
+        fs::write(&store_path, bad_ver).unwrap();
+        let (rec2, warn_c2) = load_weekly_plan_store_at(&store_path);
+        assert_eq!(rec2.version, 1);
+        assert!(warn_c2.as_deref().is_some_and(|w| w.contains("version 99")));
+        assert_eq!(fs::read(&corrupt_path).unwrap(), bad_ver);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -37,12 +37,17 @@ Grab the latest release for your OS from [GitHub Releases](https://github.com/Ne
 
 - **Uninstall (Windows installer):** Close `NemSimCoach.exe` and `simcoach.exe`, then uninstall **Nem Sim Coach** from Windows **Installed apps** / **Add or remove programs**. Saved data in `%LOCALAPPDATA%\NemSimCoach` is preserved by default unless you opt in during interactive uninstall. In-app executable updates do not bump the Add/Remove Programs version number until `Setup.exe` is re-run.
 
+> [!IMPORTANT]
+> **macOS First-Launch (Unsigned App):** Community builds are ad-hoc signed and not Apple-notarized, so macOS Gatekeeper quarantines the download on first launch.
+> 1. Unzip and copy `Nem Sim Coach.app` to `/Applications`.
+> 2. Run once in Terminal to clear macOS Gatekeeper quarantine:
+>    ```bash
+>    xattr -cr "/Applications/Nem Sim Coach.app"
+>    ```
+> 3. **Alternative (GUI):** Try to open `Nem Sim Coach.app` once, then go to **System Settings -> Privacy & Security -> Open Anyway**.
+
 > [!NOTE]
-> **First launch on macOS (10 seconds):** These community builds aren't Apple-notarized, so macOS Gatekeeper may warn the first time you open the app.
-> 1. **Right-click** `Nem Sim Coach.app` → **Open** (or open **System Settings → Privacy & Security → Open Anyway** on macOS Sequoia).
-> 2. If macOS still says the app cannot be verified, run once in Terminal: `xattr -cr "/Applications/Nem Sim Coach.app"`
->
-> **Windows SmartScreen:** If Windows warns on first run, click **More info** → **Run anyway**.
+> **Windows SmartScreen:** If Windows warns on first run, click **More info** -> **Run anyway**.
 
 ### Build from source
 

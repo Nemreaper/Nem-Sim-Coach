@@ -219,6 +219,7 @@ fn parse_item_line_inner(line: &str, strict: bool, allow_cosmetic_slots: bool) -
         raw: rest.trim().to_string(),
         ..Default::default()
     };
+    let mut ilevel_explicit = false;
 
     for (idx, raw_part) in rest.split(',').enumerate() {
         let part = raw_part.trim();
@@ -285,7 +286,23 @@ fn parse_item_line_inner(line: &str, strict: bool, allow_cosmetic_slots: bool) -
                 }
             },
             "ilevel" => match v_trim.parse::<u32>() {
-                Ok(n) => it.ilevel = Some(n),
+                Ok(n) => {
+                    it.ilevel = Some(n);
+                    ilevel_explicit = true;
+                }
+                Err(_) => {
+                    strict_valid = false;
+                    if strict {
+                        return None;
+                    }
+                }
+            },
+            "item_level" => match v_trim.parse::<u32>() {
+                Ok(n) => {
+                    if !ilevel_explicit && it.ilevel.is_none() {
+                        it.ilevel = Some(n);
+                    }
+                }
                 Err(_) => {
                     strict_valid = false;
                     if strict {
@@ -534,6 +551,16 @@ mod tests {
         let smuggled = parse_item_line("head=Bad html=evil.html,id=12345").unwrap();
         assert!(!smuggled.strict_valid);
         assert!(parse_strict_item_line("head=Bad html=evil.html,id=12345").is_none());
+
+        // `item_level=` acts as a fallback alias; `ilevel=` always wins regardless of order.
+        let fallback = parse_strict_item_line("head=,id=251142,item_level=321").unwrap();
+        assert_eq!(fallback.ilevel, Some(321));
+        let ilevel_first =
+            parse_strict_item_line("head=,id=251142,ilevel=334,item_level=321").unwrap();
+        assert_eq!(ilevel_first.ilevel, Some(334));
+        let item_level_first =
+            parse_strict_item_line("head=,id=251142,item_level=321,ilevel=334").unwrap();
+        assert_eq!(item_level_first.ilevel, Some(334));
     }
 
     #[test]

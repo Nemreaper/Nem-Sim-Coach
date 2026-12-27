@@ -2,6 +2,17 @@
 
 All notable changes to **Nem Sim Coach** are documented in this file.
 
+## [1.1.0] - 2026-12-27
+
+### Weekly Plan Tab
+- Added the **Weekly Plan** tab (`Ctrl+7`) combining Great Vault selection, Crest upgrade planning, and Mythic+ Droptimizer farm targets into a single weekly upgrade workflow.
+- Added `/simc` parsing for Great Vault slots, Mistcrest currencies, and loot specialization, with manual Vault draft editing, `UpgradeCatalog` support, and automatic `bonuses.json` refresh.
+- Added legal Vault and Crest upgrade simulations with isolated run publishing, off-thread loading, per-character/spec canonical state persistence, staleness detection, and zero-character empty-state routing.
+- Added Mythic+ dungeon expected-value (EV) ranking with loot-pool intersection and noise filtering.
+
+### Documentation
+- Made macOS Gatekeeper first-launch quarantine instructions (`xattr -cr "/Applications/Nem Sim Coach.app"` and System Settings fallback) prominent in `README.md`.
+
 ## [1.0.0] - 2026-12-26
 
 ### In-App Self-Updater

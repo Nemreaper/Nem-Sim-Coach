@@ -1,10 +1,15 @@
 //! Background loader: finds characters and runs, builds reports, and re-reads a run when its
 //! files change. The window never touches the disk itself.
+use crate::engine_mgr;
 use engine::items::ItemDb;
 use engine::raidbots_catalog::RaidbotsCatalog;
 use engine::rank::{self, Context, Focus, Inputs, Report, RunKind};
 use engine::runs::{self, Run};
 use engine::simc_json::{Stage, Tag, read_stage};
+use engine::weekly_plan::{
+    DroptimizerRunInfo, UpgradeCatalog, WEEKLY_PLAN_RESULT_VERSION, WeeklyPlanSimKind,
+    WeeklyPlanSimResult, derive_droptimizer_run_info,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -19,6 +24,8 @@ pub const APP_DATA_DIR_NAME: &str = "NemSimCoach";
 pub struct RunData {
     pub run: Run,
     pub report: Report,
+    /// Precomputed off-UI-thread Droptimizer metadata (`F1`: avoids per-frame disk I/O in UI).
+    pub droptimizer_info: Option<DroptimizerRunInfo>,
 }
 
 impl RunData {
@@ -77,6 +84,9 @@ impl CharData {
 pub struct Snapshot {
     pub chars: Vec<CharData>,
     pub raidbots: bool,
+    pub has_bonuses: bool,
+    pub upgrade_catalog: Option<Arc<UpgradeCatalog>>,
+    pub weekly_plan_results: BTreeMap<(String, WeeklyPlanSimKind), WeeklyPlanSimResult>,
 }
 
 pub enum Msg {
@@ -253,8 +263,13 @@ impl ReloadHandle {
     }
 }
 
-/// Starts the loader thread and returns the message receiver plus an immediate reload trigger.
-pub fn start(root: PathBuf, ctx: eframe::egui::Context) -> (Receiver<Msg>, ReloadHandle) {
+/// Starts the loader thread with explicit `app_data` for off-UI-thread `UpgradeCatalog`,
+/// `has_bonuses`, and saved Weekly Plan result reloading (`WP-F3`, `WP-F8`).
+pub fn start_with_app_data(
+    root: PathBuf,
+    app_data: PathBuf,
+    ctx: eframe::egui::Context,
+) -> (Receiver<Msg>, ReloadHandle) {
     let (tx, rx) = channel();
     let state = Arc::new((Mutex::new((false, false)), Condvar::new()));
     let shared_catalog = Arc::new((Mutex::new(SharedCatalogState::default()), Condvar::new()));
@@ -262,7 +277,7 @@ pub fn start(root: PathBuf, ctx: eframe::egui::Context) -> (Receiver<Msg>, Reloa
         state: state.clone(),
         shared_catalog: shared_catalog.clone(),
     };
-    std::thread::spawn(move || run_loop(root, tx, ctx, state, shared_catalog));
+    std::thread::spawn(move || run_loop(root, app_data, tx, ctx, state, shared_catalog));
     (rx, handle)
 }
 
@@ -325,6 +340,11 @@ struct LoaderState {
     failed_inputs_dirs: HashSet<PathBuf>,
     raidbots: Option<Arc<ItemDb>>,
     raidbots_full: bool,
+    bonuses_stamp: Option<FileStamp>,
+    has_bonuses: bool,
+    upgrade_catalog: Option<Arc<UpgradeCatalog>>,
+    weekly_plan_stamps: BTreeMap<(String, WeeklyPlanSimKind), FileStamp>,
+    weekly_plan_results: BTreeMap<(String, WeeklyPlanSimKind), WeeklyPlanSimResult>,
     // (<class>/<char>, run_id) -> (full stamp, shared Arc<RunData>)
     cache: HashMap<(String, String), (ReportStamp, Arc<RunData>)>,
     // (<class>/<char>, run_id) -> (stages-only stamp, parsed stages, stage errors)
@@ -346,7 +366,98 @@ impl LoaderState {
         self.cache.clear();
     }
 
+    fn refresh_bonuses(&mut self, root: &Path) -> bool {
+        let present = engine_mgr::probe_raidbots_bonuses(root);
+        let bonuses_path = root.join("shared").join("raidbots").join("rb_bonuses.json");
+        let stamp = present
+            .then(|| optional_file_stamp(&bonuses_path))
+            .flatten();
+        if stamp == self.bonuses_stamp && present == self.has_bonuses {
+            return false;
+        }
+        self.bonuses_stamp = stamp;
+        self.has_bonuses = present;
+        self.upgrade_catalog = if present {
+            UpgradeCatalog::load_from_path(&bonuses_path)
+                .ok()
+                .map(Arc::new)
+        } else {
+            None
+        };
+        true
+    }
+
+    fn refresh_weekly_plan_results(&mut self, app_data: &Path) -> bool {
+        let wp_dir = app_data.join("WeeklyPlan");
+        let mut found: BTreeMap<(String, WeeklyPlanSimKind), (PathBuf, FileStamp)> =
+            BTreeMap::new();
+        if let Ok(classes) = std::fs::read_dir(&wp_dir) {
+            for cls in classes.flatten() {
+                let cls_path = cls.path();
+                if !cls_path.is_dir() {
+                    continue;
+                }
+                let cls_name = cls.file_name().to_string_lossy().into_owned();
+                let Ok(chars) = std::fs::read_dir(&cls_path) else {
+                    continue;
+                };
+                for ch in chars.flatten() {
+                    let ch_path = ch.path();
+                    if !ch_path.is_dir() {
+                        continue;
+                    }
+                    let ch_name = ch.file_name().to_string_lossy().into_owned();
+                    let char_key = format!("{cls_name}/{ch_name}");
+                    for kind in [WeeklyPlanSimKind::Vault, WeeklyPlanSimKind::Crests] {
+                        let res_path = ch_path.join(kind.folder_name()).join("result.json");
+                        if let Some(st) = optional_file_stamp(&res_path) {
+                            found.insert((char_key.clone(), kind), (res_path, st));
+                        }
+                    }
+                }
+            }
+        }
+
+        let new_stamps: BTreeMap<(String, WeeklyPlanSimKind), FileStamp> =
+            found.iter().map(|(k, (_, st))| (k.clone(), *st)).collect();
+        if new_stamps == self.weekly_plan_stamps {
+            return false;
+        }
+
+        self.weekly_plan_results
+            .retain(|k, _| new_stamps.contains_key(k));
+        for (key, (path, st)) in found {
+            let fresh = self.weekly_plan_stamps.get(&key) == Some(&st)
+                && self.weekly_plan_results.contains_key(&key);
+            if fresh {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path)
+                && let Ok(parsed) = serde_json::from_slice::<WeeklyPlanSimResult>(&bytes)
+                && parsed.version == WEEKLY_PLAN_RESULT_VERSION
+            {
+                self.weekly_plan_results.insert(key, parsed);
+            } else {
+                self.weekly_plan_results.remove(&key);
+            }
+        }
+        self.weekly_plan_stamps = new_stamps;
+        true
+    }
+
+    #[cfg(test)]
     fn poll_once(&mut self, root: &Path, force_emit: bool) -> Option<Snapshot> {
+        self.poll_once_with_app_data(root, root, force_emit)
+    }
+
+    fn poll_once_with_app_data(
+        &mut self,
+        root: &Path,
+        app_data: &Path,
+        force_emit: bool,
+    ) -> Option<Snapshot> {
+        let bonuses_changed = self.refresh_bonuses(root);
+        let wp_changed = self.refresh_weekly_plan_results(app_data);
         let chars = runs::discover(root);
 
         // Compute per-directory `.simc` stamps and per-character `candidates.json` stamps once per poll.
@@ -402,8 +513,12 @@ impl LoaderState {
             }
         }
 
-        let changed =
-            !self.has_emitted || force_emit || retry_recovered || current_keys != self.last_keys;
+        let changed = !self.has_emitted
+            || force_emit
+            || bonuses_changed
+            || wp_changed
+            || retry_recovered
+            || current_keys != self.last_keys;
         if !changed {
             return None;
         }
@@ -558,9 +673,11 @@ impl LoaderState {
                     &Context { db, inputs },
                     Focus::MPlus,
                 );
+                let droptimizer_info = derive_droptimizer_run_info(run, &report);
                 let run_arc = Arc::new(RunData {
                     run: run.clone(),
                     report,
+                    droptimizer_info,
                 });
                 if !char_cand_failed && !dir_had_err {
                     self.cache
@@ -581,6 +698,9 @@ impl LoaderState {
         Some(Snapshot {
             chars: out,
             raidbots: self.raidbots_full,
+            has_bonuses: self.has_bonuses,
+            upgrade_catalog: self.upgrade_catalog.clone(),
+            weekly_plan_results: self.weekly_plan_results.clone(),
         })
     }
 }
@@ -668,6 +788,7 @@ where
 
 fn run_loop(
     root: PathBuf,
+    app_data: PathBuf,
     tx: Sender<Msg>,
     ctx: eframe::egui::Context,
     wake: Arc<(Mutex<(bool, bool)>, Condvar)>,
@@ -699,7 +820,7 @@ fn run_loop(
                 failed_rb_stamp = disk_rb_stamp;
             }
         }
-        if let Some(snap) = loader.poll_once(&root, force_emit) {
+        if let Some(snap) = loader.poll_once_with_app_data(&root, &app_data, force_emit) {
             let _ = tx.send(Msg::Snapshot(snap));
             ctx.request_repaint();
         }
@@ -1503,5 +1624,70 @@ mod tests {
         assert!(recovered.item_meta(158366).is_some());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wp_f3_wp_f8_loader_loads_upgrade_catalog_has_bonuses_and_weekly_plan_results_off_ui_thread()
+    {
+        let base = std::env::temp_dir().join(format!(
+            "nem_sim_coach_wp_model_loader_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let app_data = base.join("app_data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&app_data).unwrap();
+
+        let mut loader = LoaderState::default();
+        let snap0 = loader
+            .poll_once_with_app_data(&root, &app_data, true)
+            .expect("initial snapshot");
+        assert!(!snap0.has_bonuses);
+        assert!(snap0.upgrade_catalog.is_none());
+        assert!(snap0.weekly_plan_results.is_empty());
+
+        // Write synthetic rb_bonuses.json and an isolated saved Vault WeeklyPlanSimResult.
+        let rb_dir = root.join("shared").join("raidbots");
+        std::fs::create_dir_all(&rb_dir).unwrap();
+        std::fs::write(
+            rb_dir.join("rb_bonuses.json"),
+            r#"{"12841":{"id":12841,"upgrade":{"group":617,"level":1,"max":6,"name":"Hero","fullName":"Hero 1/6","bonusId":12841,"itemLevel":305,"seasonId":37}}}"#,
+        )
+        .unwrap();
+
+        let saved = WeeklyPlanSimResult {
+            version: WEEKLY_PLAN_RESULT_VERSION,
+            kind: WeeklyPlanSimKind::Vault,
+            char_key: "rogue/subtlety_nemreaper".into(),
+            generated_at_ymd: "2026-12-26".into(),
+            focus: "m+".into(),
+            input_fingerprint: "v1:deadbeef00000001".into(),
+            simc_version: Some("1210-01".into()),
+            loot_spec: Some("subtlety".into()),
+            skipped_choices: Vec::new(),
+            entries: Vec::new(),
+        };
+        crate::sim_runner::publish_weekly_plan_result(&app_data, &saved).unwrap();
+
+        let snap1 = loader
+            .poll_once_with_app_data(&root, &app_data, false)
+            .expect("bonuses + weekly plan result change must emit fresh snapshot");
+        assert!(snap1.has_bonuses);
+        assert_eq!(snap1.upgrade_catalog.as_ref().unwrap().season_id(), 37);
+        assert_eq!(
+            snap1
+                .weekly_plan_results
+                .get(&("rogue/subtlety_nemreaper".into(), WeeklyPlanSimKind::Vault)),
+            Some(&saved)
+        );
+        // No change on next poll -> None (cached!)
+        assert!(
+            loader
+                .poll_once_with_app_data(&root, &app_data, false)
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

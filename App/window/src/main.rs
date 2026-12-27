@@ -17,6 +17,7 @@ mod sim_view;
 mod theme;
 mod updater;
 mod views;
+mod weekly_plan_view;
 
 pub const APP_NAME: &str = "Nem Sim Coach";
 
@@ -191,14 +192,15 @@ mod tests {
             &src[..cutoff]
         }
 
-        for ui_file in ["app.rs", "sim_view.rs", "views.rs"] {
+        for ui_file in ["app.rs", "sim_view.rs", "views.rs", "weekly_plan_view.rs"] {
             let ui_src = std::fs::read_to_string(src_dir.join(ui_file)).unwrap();
             let prod_src = prod_section(&ui_src);
             assert!(
                 !prod_src.contains(".is_file(")
                     && !prod_src.contains("fs::metadata(")
-                    && !prod_src.contains("probe_raidbots_data("),
-                "{ui_file} must not perform uncached UI-thread filesystem stat() calls"
+                    && !prod_src.contains("probe_raidbots_data(")
+                    && !prod_src.contains("derive_droptimizer_run_info("),
+                "{ui_file} must not perform uncached UI-thread filesystem stat() or run-meta I/O calls"
             );
         }
 

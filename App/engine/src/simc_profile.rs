@@ -1,8 +1,9 @@
 //! Pure deterministic WoW `/simc` profile parser, safe slug generator, spec support checks,
 //! and 40-spec gear/weapon/embellishment legality rules.
 use crate::simc_input::{self, ItemSpec, has_forbidden_simc_chars};
-use crate::wow::fnv1a_64;
+use crate::weekly_plan::MistcrestBalances;
 pub use crate::wow::{WOW_CLASSES, WowClass, lookup_class};
+use crate::wow::{fnv1a_64, lookup_spec};
 use std::collections::HashMap;
 
 /// Verbatim user-facing error for invalid `/simc` import text.
@@ -166,6 +167,8 @@ pub struct ParsedSimc {
     pub armor_subclass: u32,
     pub character_name: String,
     pub spec: String,
+    pub loot_spec: Option<String>,
+    pub upgrade_currencies: Option<MistcrestBalances>,
     pub level: Option<u32>,
     pub race: Option<String>,
     pub region: Option<String>,
@@ -180,6 +183,7 @@ pub struct ParsedSimc {
     pub equipped_count: usize,
     pub equipped_items: Vec<ValidatedItem>,
     pub bag_items: Vec<BagItem>,
+    pub vault_items: Vec<BagItem>,
 }
 
 impl ParsedSimc {
@@ -434,6 +438,120 @@ fn validate_omnium_talents(raw: &str) -> Option<String> {
     ok.then(|| v.to_string())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParseSection {
+    Normal,
+    Bags,
+    WeeklyVault,
+}
+
+fn map_vault_slot_token(raw_slot: &str) -> &str {
+    match raw_slot {
+        "finger" | "fingers" | "ring" | "rings" => "finger1",
+        "trinket" | "trinkets" => "trinket1",
+        "weapon" | "weapons" | "one_hand" | "two_hand" | "ranged" => "main_hand",
+        "shield" => "off_hand",
+        "cloak" | "cape" => "back",
+        "helm" | "helmet" => "head",
+        "gloves" => "hands",
+        "belt" => "waist",
+        "boots" => "feet",
+        "bracer" | "bracers" => "wrist",
+        other => other,
+    }
+}
+
+/// Strictly parses one Great Vault item line, accepting both numbered SimC addon slots
+/// (`finger1`, `trinket1`, `main_hand`, `off_hand`, etc.) and bare Vault slot tokens
+/// (`finger`, `ring`, `trinket`, `weapon`, plus common plural/alias forms) without relaxing
+/// equipped-slot validation.
+fn parse_vault_item_line(line: &str) -> Option<ValidatedItem> {
+    let trimmed = line.trim();
+    let (raw_slot, rest) = trimmed.split_once('=')?;
+    let raw_slot = raw_slot.trim();
+    if raw_slot.is_empty() || raw_slot.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let low = raw_slot.to_ascii_lowercase();
+    let mapped = map_vault_slot_token(&low);
+    if mapped == low {
+        parse_validated_item_line(trimmed)
+    } else {
+        parse_validated_item_line(&format!("{mapped}={rest}"))
+    }
+}
+
+fn bag_item_from_validated(validated: ValidatedItem, last_comment: Option<&str>) -> BagItem {
+    let (name, ilvl_from_comment) = last_comment
+        .map(simc_input::split_name_ilvl)
+        .map(|(n, l)| ((!n.is_empty()).then_some(n), l))
+        .unwrap_or((None, None));
+    let ilevel = validated.ilevel.or(ilvl_from_comment);
+    let item_spec = validated.to_item_spec();
+    BagItem {
+        name,
+        ilevel,
+        item: validated,
+        spec: item_spec,
+    }
+}
+
+/// Parses manually pasted Great Vault item lines (commented or uncommented, numbered or bare
+/// Vault slots, optional `# Name (ilvl)` comments and `### Weekly Reward Choices` headers).
+pub fn parse_vault_text(raw: &str) -> Vec<BagItem> {
+    let text = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let mut items = Vec::new();
+    let mut last_comment: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_start_matches('\u{FEFF}').trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("###") {
+            last_comment = None;
+            continue;
+        }
+        if let Some(comment_body) = line.strip_prefix('#') {
+            let trimmed = comment_body.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                last_comment = None;
+                continue;
+            }
+            if let Some(validated) = parse_vault_item_line(trimmed) {
+                items.push(bag_item_from_validated(validated, last_comment.as_deref()));
+                last_comment = None;
+            } else {
+                last_comment = Some(trimmed.to_string());
+            }
+            continue;
+        }
+        if line.contains("$(") || line.contains("${") || line.contains('\0') {
+            last_comment = None;
+            continue;
+        }
+        if let Some(validated) = parse_vault_item_line(line) {
+            items.push(bag_item_from_validated(validated, last_comment.as_deref()));
+        }
+        last_comment = None;
+    }
+
+    items
+}
+
+fn normalize_loot_spec_token(class_token: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() || has_forbidden_simc_chars(trimmed) {
+        return None;
+    }
+    let normalized: String = trimmed
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if matches!(c, ' ' | '-') { '_' } else { c })
+        .collect();
+    lookup_spec(class_token, &normalized).map(|s| s.spec_token.to_string())
+}
+
 /// Parses and validates WoW `/simc` addon text into strict typed single-actor structs.
 /// Strips any leading UTF-8 BOM, rejects template expansions (`$(...)`), ignores multi-actor
 /// declarations, bare includes, and any non-allowlisted directives.
@@ -442,6 +560,8 @@ pub fn parse_simc_text(text: &str) -> Result<ParsedSimc, String> {
     let mut found_class: Option<WowClass> = None;
     let mut char_name = String::new();
     let mut spec = String::new();
+    let mut loot_spec_raw: Option<String> = None;
+    let mut upgrade_currencies: Option<MistcrestBalances> = None;
     let mut level: Option<u32> = None;
     let mut race: Option<String> = None;
     let mut region: Option<String> = None;
@@ -455,6 +575,8 @@ pub fn parse_simc_text(text: &str) -> Result<ParsedSimc, String> {
     let mut equipped_items: Vec<ValidatedItem> = Vec::new();
     let mut equipped_ilvls: Vec<u32> = Vec::new();
     let mut bag_items: Vec<BagItem> = Vec::new();
+    let mut vault_items: Vec<BagItem> = Vec::new();
+    let mut section = ParseSection::Normal;
     let mut last_comment: Option<String> = None;
 
     for raw_line in text.lines() {
@@ -463,26 +585,64 @@ pub fn parse_simc_text(text: &str) -> Result<ParsedSimc, String> {
             continue;
         }
         if let Some(comment_body) = line.strip_prefix('#') {
+            // Check section headers first (`End of Weekly Reward Choices` MUST precede
+            // `Weekly Reward Choices` per WP-N1).
+            let header = line.trim_start_matches('#').trim();
+            let header_low = header.to_ascii_lowercase();
+            if header_low.starts_with("end of weekly reward choices") {
+                section = ParseSection::Normal;
+                last_comment = None;
+                continue;
+            }
+            if header_low.starts_with("weekly reward choices") {
+                section = ParseSection::WeeklyVault;
+                last_comment = None;
+                continue;
+            }
+            if header_low.starts_with("gear from bags") {
+                section = ParseSection::Bags;
+                last_comment = None;
+                continue;
+            }
+            if line.starts_with("###") {
+                section = ParseSection::Normal;
+                last_comment = None;
+                continue;
+            }
+
             let trimmed = comment_body.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 last_comment = None;
                 continue;
             }
-            // Commented bag item line like `# head=,id=271510,...`
-            if let Some(validated) = parse_validated_item_line(trimmed) {
-                let (name, ilvl_from_comment) = last_comment
-                    .as_deref()
-                    .map(simc_input::split_name_ilvl)
-                    .map(|(n, l)| ((!n.is_empty()).then_some(n), l))
-                    .unwrap_or((None, None));
-                let ilevel = validated.ilevel.or(ilvl_from_comment);
-                let item_spec = validated.to_item_spec();
-                bag_items.push(BagItem {
-                    name,
-                    ilevel,
-                    item: validated,
-                    spec: item_spec,
-                });
+
+            // Commented metadata directives emitted by the SimulationCraft addon.
+            if let Some((ck, cv)) = trimmed.split_once('=') {
+                let ck_low = ck.trim().to_ascii_lowercase();
+                if ck_low == "loot_spec" {
+                    loot_spec_raw = Some(cv.trim().to_string());
+                    last_comment = None;
+                    continue;
+                }
+                if ck_low == "upgrade_currencies" {
+                    if let Some(bal) = MistcrestBalances::parse_upgrade_currencies(cv) {
+                        upgrade_currencies = Some(bal);
+                    }
+                    last_comment = None;
+                    continue;
+                }
+            }
+
+            if section == ParseSection::WeeklyVault {
+                if let Some(validated) = parse_vault_item_line(trimmed) {
+                    vault_items.push(bag_item_from_validated(validated, last_comment.as_deref()));
+                    last_comment = None;
+                } else {
+                    last_comment = Some(trimmed.to_string());
+                }
+            } else if let Some(validated) = parse_validated_item_line(trimmed) {
+                // Commented bag item line like `# head=,id=271510,...`
+                bag_items.push(bag_item_from_validated(validated, last_comment.as_deref()));
                 last_comment = None;
             } else {
                 last_comment = Some(trimmed.to_string());
@@ -529,6 +689,9 @@ pub fn parse_simc_text(text: &str) -> Result<ParsedSimc, String> {
                     if let Some(s) = validate_simple_token(&val.to_ascii_lowercase(), 32, false) {
                         spec = s;
                     }
+                }
+                "loot_spec" => {
+                    loot_spec_raw = Some(val.to_string());
                 }
                 "level" => {
                     if let Ok(n) = val.parse::<u32>()
@@ -632,6 +795,9 @@ pub fn parse_simc_text(text: &str) -> Result<ParsedSimc, String> {
         let sum: u64 = equipped_ilvls.iter().map(|&x| x as u64).sum();
         Some((sum as f64 / equipped_ilvls.len() as f64).round() as u32)
     };
+    let loot_spec = loot_spec_raw
+        .as_deref()
+        .and_then(|raw| normalize_loot_spec_token(wc.token, raw));
 
     Ok(ParsedSimc {
         class_token: wc.token.to_string(),
@@ -640,6 +806,8 @@ pub fn parse_simc_text(text: &str) -> Result<ParsedSimc, String> {
         armor_subclass: wc.armor_subclass,
         character_name: char_name,
         spec,
+        loot_spec,
+        upgrade_currencies,
         level,
         race,
         region,
@@ -654,6 +822,7 @@ pub fn parse_simc_text(text: &str) -> Result<ParsedSimc, String> {
         equipped_count,
         equipped_items,
         bag_items,
+        vault_items,
     })
 }
 
@@ -1337,5 +1506,108 @@ chest=,id=111111,unknown_directive=bad,bonus_id=6652\n";
 
         assert!(parse_simc_text("rogue=\"\"").is_err());
         assert!(parse_simc_text("rogue=\"Lonely\"\nlevel=90\n").is_err());
+    }
+
+    #[test]
+    fn weekly_vault_section_separates_from_bags_handles_end_header_and_bare_slots() {
+        let simc = r#"
+rogue="Nemreaper"
+level=90
+spec=subtlety
+# loot_spec=outlaw
+# upgrade_currencies=c:1792:13373/c:3442:112/c:3443:171/c:3444:121/c:3445:368/c:3446:61/i:274476:7
+head=,id=251001,bonus_id=12842,ilevel=308
+finger1=,id=251002,ilevel=321
+
+### Gear from Bags
+# Bag Boots (315)
+# feet=,id=251010,bonus_id=12844
+
+### Weekly Reward Choices
+# Vault Numbered Ring (334)
+# finger1=,id=251020,bonus_id=12854
+# Vault Bare Ring (331)
+# ring=,id=251021,bonus_id=12853
+# Vault Bare Trinket (334)
+# trinket=,id=251022,item_level=334
+# Vault Bare Weapon (334)
+# weapon=,id=251023,bonus_id=12854
+# Vault Off-Hand (328)
+# off_hand=,id=251024,bonus_id=12852
+### End of Weekly Reward Choices
+
+### Gear from Bags
+# Post-Vault Bag Helm (321)
+# head=,id=251030,ilevel=321
+"#;
+        let parsed = parse_simc_text(simc).unwrap();
+        assert_eq!(parsed.spec, "subtlety");
+        assert_eq!(parsed.loot_spec.as_deref(), Some("outlaw"));
+
+        let bal = parsed.upgrade_currencies.expect("mistcrests parsed");
+        assert_eq!(bal.adventurer, 112);
+        assert_eq!(bal.veteran, 171);
+        assert_eq!(bal.champion, 121);
+        assert_eq!(bal.hero, 368);
+        assert_eq!(bal.myth, 61);
+
+        // Vault items MUST NOT leak into bag_items, and post-End bags MUST stay in bag_items.
+        assert_eq!(parsed.bag_items.len(), 2);
+        assert_eq!(parsed.bag_items[0].item.id, 251010);
+        assert_eq!(parsed.bag_items[1].item.id, 251030);
+
+        assert_eq!(parsed.vault_items.len(), 5);
+        assert_eq!(parsed.vault_items[0].item.slot, "finger1");
+        assert_eq!(
+            parsed.vault_items[0].name.as_deref(),
+            Some("Vault Numbered Ring")
+        );
+        assert_eq!(parsed.vault_items[0].ilevel, Some(334));
+
+        assert_eq!(parsed.vault_items[1].item.slot, "finger1");
+        assert_eq!(parsed.vault_items[1].ilevel, Some(331));
+
+        assert_eq!(parsed.vault_items[2].item.slot, "trinket1");
+        assert_eq!(parsed.vault_items[2].ilevel, Some(334));
+
+        assert_eq!(parsed.vault_items[3].item.slot, "main_hand");
+        assert_eq!(parsed.vault_items[4].item.slot, "off_hand");
+
+        // Equipped strict slot parser remains strict (bare `ring=` / `weapon=` rejected).
+        assert!(parse_validated_item_line("ring=,id=251021,ilevel=331").is_none());
+        assert!(parse_validated_item_line("weapon=,id=251023,ilevel=334").is_none());
+    }
+
+    #[test]
+    fn parse_vault_text_handles_manual_commented_and_uncommented_paste_and_uncommented_loot_spec() {
+        let manual = r#"
+### Weekly Reward Choices
+# Mythic Band (334)
+# finger=,id=300001,bonus_id=12854
+# Mythic Trinket (334)
+trinket=,id=300002,item_level=334
+### End of Weekly Reward Choices
+"#;
+        let items = parse_vault_text(manual);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].item.slot, "finger1");
+        assert_eq!(items[0].name.as_deref(), Some("Mythic Band"));
+        assert_eq!(items[0].ilevel, Some(334));
+        assert_eq!(items[1].item.slot, "trinket1");
+        assert_eq!(items[1].ilevel, Some(334));
+
+        // Uncommented loot_spec + invalid loot_spec ignored
+        let p = parse_simc_text(
+            "hunter=\"Nemranger\"\nlevel=90\nspec=marksmanship\nloot_spec=Beast Mastery\nhead=,id=100,ilevel=330\n",
+        )
+        .unwrap();
+        assert_eq!(p.spec, "marksmanship");
+        assert_eq!(p.loot_spec.as_deref(), Some("beast_mastery"));
+
+        let bad_ls = parse_simc_text(
+            "hunter=\"Nemranger\"\nlevel=90\nspec=marksmanship\n# loot_spec=subtlety\nhead=,id=100,ilevel=330\n",
+        )
+        .unwrap();
+        assert_eq!(bad_ls.loot_spec, None);
     }
 }

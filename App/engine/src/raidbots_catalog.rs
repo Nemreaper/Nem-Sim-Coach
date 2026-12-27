@@ -12,7 +12,7 @@ use crate::simc_profile::{
     spec_primary_stats, spec_uses_caster_offhand, spec_uses_shield, spec_weapon_subclasses,
 };
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -29,6 +29,7 @@ struct CatalogDropItem {
     allowable_classes: Vec<u32>,
     source: String,
     boss: String,
+    mplus_dungeon: Option<String>,
 }
 
 /// Immutable Raidbots catalog parsed once from `rb_instances.json` and `rb_equippable-items.json`.
@@ -512,10 +513,18 @@ impl RaidbotsCatalog {
                 && let Some(src) = active
                 && inv_type_to_slot(inventory_type).is_some()
             {
-                let (source_label, boss_label) = match src {
-                    ActiveSource::Dungeon { drop_boss, .. } => ("M+".to_string(), drop_boss),
-                    ActiveSource::Raid { raid_name, boss } => (raid_name, boss.unwrap_or_default()),
-                    ActiveSource::Delve { delve_name } => (delve_name, String::new()),
+                let (source_label, boss_label, mplus_dungeon) = match src {
+                    ActiveSource::Dungeon {
+                        dungeon, drop_boss, ..
+                    } => (
+                        "M+".to_string(),
+                        drop_boss,
+                        Some(dungeon.unwrap_or_else(|| "Dungeon".to_string())),
+                    ),
+                    ActiveSource::Raid { raid_name, boss } => {
+                        (raid_name, boss.unwrap_or_default(), None)
+                    }
+                    ActiveSource::Delve { delve_name } => (delve_name, String::new(), None),
                 };
                 let socket_count = if socket_info_count > 0 {
                     socket_info_count
@@ -535,6 +544,7 @@ impl RaidbotsCatalog {
                     allowable_classes,
                     source: source_label,
                     boss: boss_label,
+                    mplus_dungeon,
                 });
             }
             Ok(())
@@ -608,13 +618,73 @@ impl RaidbotsCatalog {
         &self.item_meta
     }
 
-    /// Projects the current-season M+ / Raid / Delve Droptimizer candidate pool and equipped
-    /// `main_hand` metadata for `parsed` without touching the filesystem.
-    pub fn droptimizer_pool(&self, parsed: &ParsedSimc) -> DroptimizerPool {
-        let primary_ok = spec_primary_stats(&parsed.class_token, &parsed.spec);
-        let weapons_ok = spec_weapon_subclasses(&parsed.class_token, &parsed.spec);
+    fn item_usable_for_spec(
+        it: &CatalogDropItem,
+        parsed: &ParsedSimc,
+        effective_spec: &str,
+        spec_id: Option<u32>,
+    ) -> Option<&'static str> {
+        let slot = inv_type_to_slot(it.inventory_type)?;
+        if !it.allowable_classes.is_empty() && !it.allowable_classes.contains(&parsed.class_id) {
+            return None;
+        }
+        let primary_ok = spec_primary_stats(&parsed.class_token, effective_spec);
+        let weapons_ok = spec_weapon_subclasses(&parsed.class_token, effective_spec);
         let any_primary: [u32; 7] = [3, 4, 5, 71, 72, 73, 74];
-        let spec_id = crate::wow::spec_id(&parsed.full_spec_display());
+        let has_my_primary = it.stat_ids.iter().any(|s| primary_ok.contains(s));
+        let has_any_primary = it.stat_ids.iter().any(|s| any_primary.contains(s));
+        let usable = if it.inventory_type == 14 {
+            spec_uses_shield(&parsed.class_token, effective_spec)
+                && (has_my_primary || !has_any_primary)
+        } else if it.inventory_type == 23 {
+            spec_uses_caster_offhand(&parsed.class_token, effective_spec)
+                && (has_my_primary || !has_any_primary)
+        } else if it.inventory_type == 22 {
+            it.item_class == 2
+                && spec_dual_wields(&parsed.class_token, effective_spec)
+                && weapons_ok.contains(&it.item_subclass)
+                && (has_my_primary || !has_any_primary)
+        } else if it.item_class == 2 {
+            weapons_ok.contains(&it.item_subclass) && (has_my_primary || !has_any_primary)
+        } else if slot == "trinket" {
+            if let (Some(sid), false) = (spec_id, it.specs.is_empty()) {
+                it.specs.contains(&sid)
+            } else {
+                has_my_primary || !has_any_primary
+            }
+        } else if matches!(slot, "neck" | "finger" | "back") {
+            !has_any_primary || has_my_primary
+        } else {
+            it.item_class == 4
+                && it.item_subclass == parsed.armor_subclass
+                && (has_my_primary || !has_any_primary)
+        };
+        usable.then_some(slot)
+    }
+
+    fn resolve_effective_spec<'a>(
+        parsed: &'a ParsedSimc,
+        effective_spec: &'a str,
+    ) -> (&'a str, Option<u32>) {
+        let spec_tok = if effective_spec.trim().is_empty() {
+            parsed.spec.as_str()
+        } else {
+            effective_spec.trim()
+        };
+        let spec_id = crate::wow::lookup_spec(&parsed.class_token, spec_tok)
+            .map(|s| s.spec_id)
+            .or_else(|| crate::wow::spec_id(&parsed.full_spec_display()));
+        (spec_tok, spec_id)
+    }
+
+    /// Projects the current-season M+ / Raid / Delve Droptimizer candidate pool and equipped
+    /// `main_hand` metadata for `parsed` under `effective_spec` without touching the filesystem.
+    pub fn droptimizer_pool_for_spec(
+        &self,
+        parsed: &ParsedSimc,
+        effective_spec: &str,
+    ) -> DroptimizerPool {
+        let (spec_tok, spec_id) = Self::resolve_effective_spec(parsed, effective_spec);
         let equipped_mh_id = parsed
             .equipped_items
             .iter()
@@ -626,44 +696,9 @@ impl RaidbotsCatalog {
 
         let mut candidates = Vec::new();
         for it in &self.drop_items {
-            let Some(slot) = inv_type_to_slot(it.inventory_type) else {
+            let Some(slot) = Self::item_usable_for_spec(it, parsed, spec_tok, spec_id) else {
                 continue;
             };
-            if !it.allowable_classes.is_empty() && !it.allowable_classes.contains(&parsed.class_id)
-            {
-                continue;
-            }
-            let has_my_primary = it.stat_ids.iter().any(|s| primary_ok.contains(s));
-            let has_any_primary = it.stat_ids.iter().any(|s| any_primary.contains(s));
-            let usable = if it.inventory_type == 14 {
-                spec_uses_shield(&parsed.class_token, &parsed.spec)
-                    && (has_my_primary || !has_any_primary)
-            } else if it.inventory_type == 23 {
-                spec_uses_caster_offhand(&parsed.class_token, &parsed.spec)
-                    && (has_my_primary || !has_any_primary)
-            } else if it.inventory_type == 22 {
-                it.item_class == 2
-                    && spec_dual_wields(&parsed.class_token, &parsed.spec)
-                    && weapons_ok.contains(&it.item_subclass)
-                    && (has_my_primary || !has_any_primary)
-            } else if it.item_class == 2 {
-                weapons_ok.contains(&it.item_subclass) && (has_my_primary || !has_any_primary)
-            } else if slot == "trinket" {
-                if let (Some(sid), false) = (spec_id, it.specs.is_empty()) {
-                    it.specs.contains(&sid)
-                } else {
-                    has_my_primary || !has_any_primary
-                }
-            } else if matches!(slot, "neck" | "finger" | "back") {
-                !has_any_primary || has_my_primary
-            } else {
-                it.item_class == 4
-                    && it.item_subclass == parsed.armor_subclass
-                    && (has_my_primary || !has_any_primary)
-            };
-            if !usable {
-                continue;
-            }
             candidates.push(DropCandidate {
                 id: it.id,
                 name: it.name.clone(),
@@ -681,6 +716,33 @@ impl RaidbotsCatalog {
             candidates,
             equipped_main_hand,
         }
+    }
+
+    /// Projects the current-season M+ / Raid / Delve Droptimizer candidate pool and equipped
+    /// `main_hand` metadata for `parsed` (preferring `parsed.loot_spec` when present, else `parsed.spec`).
+    pub fn droptimizer_pool(&self, parsed: &ParsedSimc) -> DroptimizerPool {
+        let effective = parsed.loot_spec.as_deref().unwrap_or(&parsed.spec);
+        self.droptimizer_pool_for_spec(parsed, effective)
+    }
+
+    /// Returns deduplicated eligible `item_id` sets per active M+ dungeon (`inst_id == -1`)
+    /// matching `droptimizer_pool_for_spec` eligibility for `(parsed, effective_spec)`.
+    pub fn mplus_dungeon_pools(
+        &self,
+        parsed: &ParsedSimc,
+        effective_spec: &str,
+    ) -> BTreeMap<String, BTreeSet<u32>> {
+        let (spec_tok, spec_id) = Self::resolve_effective_spec(parsed, effective_spec);
+        let mut pools: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        for it in &self.drop_items {
+            let Some(dungeon) = it.mplus_dungeon.as_deref() else {
+                continue;
+            };
+            if Self::item_usable_for_spec(it, parsed, spec_tok, spec_id).is_some() {
+                pools.entry(dungeon.to_string()).or_default().insert(it.id);
+            }
+        }
+        pools
     }
 
     /// Convenience projection returning only the filtered Droptimizer candidate list.
@@ -1143,5 +1205,69 @@ mod tests {
 
         // Exercise `droptimizer_candidates` convenience accessor directly.
         assert!(!catalog.droptimizer_candidates(&outlaw).is_empty());
+    }
+
+    #[test]
+    fn mplus_dungeon_pools_deduplicates_eligible_items_and_respects_effective_spec() {
+        let insts = br#"[
+            {"id":-1,"name":"Mythic+ Dungeons","type":"mplus-chest","encounters":[
+                {"id":1030,"name":"Temple of Sethraliss"},
+                {"id":1304,"name":"Murder Row"}
+            ]},
+            {"id":1320,"name":"The Venomous Abyss","type":"raid","encounters":[{"id":2888,"name":"S2 Boss"}]}
+        ]"#;
+        let items = br#"[
+            {"id":500001,"name":"Temple Dagger","itemClass":2,"itemSubClass":15,"inventoryType":13,"stats":[{"id":3}],"sources":[{"instanceId":-1,"encounterId":1030}]},
+            {"id":500002,"name":"Temple 1H Sword","itemClass":2,"itemSubClass":7,"inventoryType":13,"stats":[{"id":3}],"sources":[{"instanceId":-1,"encounterId":1030}]},
+            {"id":500003,"name":"Temple Ring","itemClass":4,"itemSubClass":0,"inventoryType":11,"stats":[{"id":32}],"sources":[{"instanceId":-1,"encounterId":1030}]},
+            {"id":500004,"name":"Row Outlaw Trinket","itemClass":4,"itemSubClass":0,"inventoryType":12,"specs":[260],"stats":[{"id":3}],"sources":[{"instanceId":-1,"encounterId":1304}]},
+            {"id":500005,"name":"Row Sub Trinket","itemClass":4,"itemSubClass":0,"inventoryType":12,"specs":[261],"stats":[{"id":3}],"sources":[{"instanceId":-1,"encounterId":1304}]},
+            {"id":500006,"name":"Raid Ring","itemClass":4,"itemSubClass":0,"inventoryType":11,"stats":[{"id":32}],"sources":[{"instanceId":1320,"encounterId":2888}]}
+        ]"#;
+
+        let catalog = RaidbotsCatalog::from_bytes(insts, items).unwrap();
+        let sub_rogue = parse_simc_text(
+            "rogue=\"Nemreaper\"\nlevel=90\nspec=subtlety\nhead=,id=10,ilevel=330\n",
+        )
+        .unwrap();
+
+        let sub_pools = catalog.mplus_dungeon_pools(&sub_rogue, "subtlety");
+        assert_eq!(
+            sub_pools["Temple of Sethraliss"],
+            BTreeSet::from([500001, 500003]),
+            "Subtlety gets dagger + ring, not 1H sword"
+        );
+        assert_eq!(
+            sub_pools["Murder Row"],
+            BTreeSet::from([500005]),
+            "Subtlety gets Sub trinket only; raid items excluded"
+        );
+        assert!(!sub_pools.contains_key("The Venomous Abyss"));
+
+        let outlaw_pools = catalog.mplus_dungeon_pools(&sub_rogue, "outlaw");
+        assert_eq!(
+            outlaw_pools["Temple of Sethraliss"],
+            BTreeSet::from([500001, 500002, 500003]),
+            "Outlaw loot-spec override includes 1H sword alongside dagger + ring"
+        );
+        assert_eq!(
+            outlaw_pools["Murder Row"],
+            BTreeSet::from([500004]),
+            "Outlaw loot-spec override switches to Outlaw trinket"
+        );
+
+        // droptimizer_pool_for_spec aligns 1:1 with mplus_dungeon_pools for the same effective spec.
+        let outlaw_drop_ids: BTreeSet<u32> = catalog
+            .droptimizer_pool_for_spec(&sub_rogue, "outlaw")
+            .candidates
+            .into_iter()
+            .filter(|c| c.source == "M+")
+            .map(|c| c.id)
+            .collect();
+        let pooled_ids: BTreeSet<u32> = outlaw_pools
+            .values()
+            .flat_map(|s| s.iter().copied())
+            .collect();
+        assert_eq!(outlaw_drop_ids, pooled_ids);
     }
 }

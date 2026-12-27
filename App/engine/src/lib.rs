@@ -10,4 +10,5 @@ pub mod runs;
 pub mod simc_input;
 pub mod simc_json;
 pub mod simc_profile;
+pub mod weekly_plan;
 pub mod wow;

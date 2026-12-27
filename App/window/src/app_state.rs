@@ -12,7 +12,7 @@ use crate::self_update::{
     self, Extractor, FileOps, Launcher, RetryPolicy, SelfUpdateConfig, SelfUpdateError,
     TargetPlatform,
 };
-use crate::sim_runner::{self, SimJobHandle, SimMsg, SimRequest};
+use crate::sim_runner::{self, SimJobHandle, SimMsg, SimRequest, WeeklyPlanSimRequest};
 use crate::sim_view::{DownloadProgress, ErrorKind, InlineError, SimProgress, SimUiState};
 use crate::theme::{GOLD, INFO, INK, INK2, LOSS, MUTED, WIN, class_color};
 use crate::updater::{self, UpdateErrorKind, UpdatePhase, UpdaterController};
@@ -20,8 +20,12 @@ use eframe::egui::{self, Color32};
 use engine::items::SourceKind;
 use engine::rank::{self, Focus, Origin, Report, Row};
 use engine::simc_json::Tag;
+use engine::simc_profile::{BagItem, ParsedSimc, parse_vault_text};
+use engine::weekly_plan::{
+    MistcrestBalances, UpgradeCatalog, WeeklyPlanSimKind, WeeklyPlanSimResult, WeeklyPlanStore,
+};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -36,16 +40,18 @@ pub enum Tab {
     Talents,
     Runs,
     Sim,
+    WeeklyPlan,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Overview,
         Tab::Upgrades,
         Tab::Farm,
         Tab::Talents,
         Tab::Runs,
         Tab::Sim,
+        Tab::WeeklyPlan,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -55,19 +61,23 @@ impl Tab {
             Tab::Talents => "Talents",
             Tab::Runs => "Runs",
             Tab::Sim => "Sim & Import",
+            Tab::WeeklyPlan => "Weekly Plan",
         }
     }
     pub fn parse(s: &str) -> Option<Tab> {
-        let norm = s.replace([' ', '&'], "");
+        let norm = s.replace([' ', '&', '-', '_'], "");
         if norm.eq_ignore_ascii_case("sim") || norm.eq_ignore_ascii_case("import") {
             return Some(Tab::Sim);
         }
         if norm.eq_ignore_ascii_case("farm") {
             return Some(Tab::Farm);
         }
+        if norm.eq_ignore_ascii_case("weekly") || norm.eq_ignore_ascii_case("plan") {
+            return Some(Tab::WeeklyPlan);
+        }
         Tab::ALL.into_iter().find(|t| {
             t.label()
-                .replace([' ', '&'], "")
+                .replace([' ', '&', '-', '_'], "")
                 .eq_ignore_ascii_case(&norm)
         })
     }
@@ -385,6 +395,16 @@ pub struct WorkspaceState {
     pub chars: Vec<CharData>,
     pub loaded: bool,
     pub raidbots: bool,
+    pub has_bonuses: bool,
+    pub upgrade_catalog: Option<Arc<UpgradeCatalog>>,
+    pub weekly_plan_results: BTreeMap<(String, WeeklyPlanSimKind), WeeklyPlanSimResult>,
+    pub weekly_plan_store: WeeklyPlanStore,
+    pub weekly_plan_store_warning: Option<String>,
+    pub weekly_plan_error: Option<InlineError>,
+    pub weekly_plan_running_kind: Option<WeeklyPlanSimKind>,
+    /// Ephemeral UI draft buffer for Manual Vault paste keyed by `char_key` (`F4`: never saved
+    /// on keystrokes; committed to `weekly_plan_store` only when the user clicks `Parse Vault`).
+    pub manual_vault_draft: BTreeMap<String, String>,
     pub status: String,
     pub root: Option<PathBuf>,
     pub app_data: PathBuf,
@@ -430,6 +450,14 @@ impl Default for WorkspaceState {
             chars: Vec::new(),
             loaded: true,
             raidbots: true,
+            has_bonuses: false,
+            upgrade_catalog: None,
+            weekly_plan_results: BTreeMap::new(),
+            weekly_plan_store: WeeklyPlanStore::default(),
+            weekly_plan_store_warning: None,
+            weekly_plan_error: None,
+            weekly_plan_running_kind: None,
+            manual_vault_draft: BTreeMap::new(),
             status: String::new(),
             root: None,
             app_data: PathBuf::from("."),
@@ -476,6 +504,8 @@ impl WorkspaceState {
             .or_else(|| root.clone())
             .unwrap_or_else(|| PathBuf::from("."));
         let settings = AppSettings::load(&app_data);
+        let (weekly_plan_store, weekly_plan_store_warning) =
+            engine_mgr::load_weekly_plan_store_at(&engine_mgr::weekly_plan_store_path(&app_data));
         let mut simc_job = JobSlot::default();
         simc_job.set(engine_mgr::start_startup_simc_check(
             settings.custom_simc_path.clone(),
@@ -487,7 +517,7 @@ impl WorkspaceState {
         };
         let (rx, reload) = match root.clone() {
             Some(r) => {
-                let (rx, rh) = model::start(r, ctx.clone());
+                let (rx, rh) = model::start_with_app_data(r, app_data.clone(), ctx.clone());
                 (Some(rx), Some(rh))
             }
             None => (None, None),
@@ -517,6 +547,14 @@ impl WorkspaceState {
             reload,
             loaded: false,
             raidbots: false,
+            has_bonuses: false,
+            upgrade_catalog: None,
+            weekly_plan_results: BTreeMap::new(),
+            weekly_plan_store,
+            weekly_plan_store_warning,
+            weekly_plan_error: None,
+            weekly_plan_running_kind: None,
+            manual_vault_draft: BTreeMap::new(),
             root,
             app_data,
             settings,
@@ -528,6 +566,267 @@ impl WorkspaceState {
             args,
             ..Default::default()
         }
+    }
+
+    pub fn save_weekly_plan_store(&mut self) {
+        let path = engine_mgr::weekly_plan_store_path(&self.app_data);
+        if let Err(e) = engine_mgr::save_weekly_plan_store_at(&path, &self.weekly_plan_store) {
+            self.pending_toast = Some((format!("Could not save Weekly Plan settings: {e}"), false));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_rx_for_test(&mut self, rx: Receiver<Msg>) {
+        self.rx = Some(rx);
+    }
+
+    /// Canonical character key for Weekly Plan state and isolated result paths (`G1-D1`).
+    /// Whenever a `/simc` profile is loaded, ALWAYS keys by `{parsed.class_slug()}/{parsed.char_slug()}`
+    /// (matching `sim_runner.rs` and `runs::discover`), falling back to the active discovered
+    /// character ONLY when no `/simc` profile is loaded.
+    pub fn weekly_plan_char_key(&self) -> Option<String> {
+        if let Some(Ok(parsed)) = &self.sim_ui.parsed_cache
+            && let (Ok(cls), Ok(ch)) = (parsed.class_slug(), parsed.char_slug())
+        {
+            return Some(format!("{cls}/{ch}"));
+        }
+        self.chars.get(self.char_idx).map(|c| c.key.clone())
+    }
+
+    /// Returns the effective loot spec token for `parsed` (`loot_spec_override` > `parsed.loot_spec` > `parsed.spec`).
+    pub fn effective_loot_spec(&self, parsed: &ParsedSimc) -> String {
+        let char_key = self.weekly_plan_char_key();
+        if let Some(ref key) = char_key
+            && let Some(ovr) = self
+                .weekly_plan_store
+                .characters
+                .get(key)
+                .and_then(|c| c.loot_spec_override.as_deref())
+            && !ovr.is_empty()
+        {
+            return ovr.to_string();
+        }
+        parsed
+            .loot_spec
+            .clone()
+            .unwrap_or_else(|| parsed.spec.clone())
+    }
+
+    /// Returns `(balances, is_override)` honoring precedence:
+    /// saved `mistcrests_override` > auto-parsed `/simc` `upgrade_currencies` > zeros (`WP-F1`).
+    pub fn effective_mistcrests(&self, parsed: &ParsedSimc) -> (MistcrestBalances, bool) {
+        if let Some(ref key) = self.weekly_plan_char_key()
+            && let Some(ovr) = self
+                .weekly_plan_store
+                .characters
+                .get(key)
+                .and_then(|c| c.mistcrests_override)
+        {
+            return (ovr, true);
+        }
+        (parsed.upgrade_currencies.unwrap_or_default(), false)
+    }
+
+    /// Returns Vault items from `/simc` when present, falling back to parsed `manual_vault_text`.
+    pub fn effective_vault_items(&self, parsed: &ParsedSimc) -> Vec<BagItem> {
+        if !parsed.vault_items.is_empty() {
+            return parsed.vault_items.clone();
+        }
+        if let Some(ref key) = self.weekly_plan_char_key()
+            && let Some(st) = self.weekly_plan_store.characters.get(key)
+            && !st.manual_vault_text.trim().is_empty()
+        {
+            return parse_vault_text(&st.manual_vault_text);
+        }
+        Vec::new()
+    }
+
+    /// Returns a cheap `Arc` clone of the shared `RaidbotsCatalog`, if already loaded off-thread.
+    pub fn raidbots_catalog(&self) -> Option<Arc<engine::raidbots_catalog::RaidbotsCatalog>> {
+        self.reload
+            .as_ref()
+            .and_then(ReloadHandle::raidbots_catalog)
+    }
+
+    /// Launches an isolated Great Vault or Crest Upgrade simulation inside `sim_job`, honoring
+    /// `install_in_progress` and publishing strictly under `<app_data>/WeeklyPlan/<char_key>/` (`WP-F8`).
+    pub fn try_start_weekly_plan_sim(&mut self, kind: WeeklyPlanSimKind, ctx: &egui::Context) {
+        if self.install_in_progress || self.sim_job.is_active() {
+            return;
+        }
+        self.sim_ui.refresh_parsed_simc();
+        let Some(simc_bin) = self.simc_binary_fresh() else {
+            self.weekly_plan_error = Some(InlineError {
+                message: copy::ERR_MISSING_SIMC.into(),
+                details: None,
+                kind: ErrorKind::MissingSimc,
+            });
+            return;
+        };
+        let parsed = match &self.sim_ui.parsed_cache {
+            Some(Ok(p)) => p.clone(),
+            _ => {
+                self.weekly_plan_error = Some(InlineError {
+                    message: copy::ERR_INVALID_SIMC.into(),
+                    details: None,
+                    kind: ErrorKind::SimProcess,
+                });
+                return;
+            }
+        };
+        if let engine::simc_profile::SpecSimSupport::UnsupportedHealer {
+            spec_display,
+            message,
+        } = engine::simc_profile::check_spec_sim_support(&parsed)
+        {
+            self.weekly_plan_error = Some(InlineError {
+                message,
+                details: Some(format!(
+                    "Unsupported healer spec blocked pre-flight: {spec_display}"
+                )),
+                kind: ErrorKind::SimProcess,
+            });
+            return;
+        }
+        let Some(char_key) = self.weekly_plan_char_key() else {
+            return;
+        };
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let vault_items = if kind == WeeklyPlanSimKind::Vault {
+            self.effective_vault_items(&parsed)
+        } else {
+            Vec::new()
+        };
+        let loot_spec = Some(self.effective_loot_spec(&parsed));
+        let simc_version = self.detected_simc.as_ref().and_then(|d| d.version.clone());
+        let raw_stages = match self.focus {
+            Focus::MPlus => vec![Tag::Route],
+            Focus::Raid => vec![Tag::T1],
+            Focus::Both => vec![Tag::Route, Tag::T1],
+        };
+        let effective_stages =
+            engine::protocol::normalize_stages_for_class(&parsed.class_token, &raw_stages);
+
+        self.weekly_plan_error = None;
+        self.weekly_plan_running_kind = Some(kind);
+        self.sim_ui.sim_progress = Some(SimProgress {
+            stage_idx: 1,
+            stage_total: effective_stages.len().max(1),
+            stage_label: format!(
+                "{} ({})",
+                kind.label(),
+                effective_stages
+                    .first()
+                    .map(|t| t.long())
+                    .unwrap_or("Dungeon Route")
+            ),
+            elapsed_secs: 0,
+            log_tail: Vec::new(),
+        });
+        let req = WeeklyPlanSimRequest {
+            simc_bin,
+            root,
+            app_data: self.app_data.clone(),
+            parsed,
+            char_key,
+            kind,
+            focus: self.focus,
+            loot_spec,
+            simc_version,
+            vault_items,
+            upgrade_catalog: self.upgrade_catalog.clone(),
+            catalog: None,
+            reload: self.reload.clone(),
+        };
+        let wake_ctx = ctx.clone();
+        self.sim_job
+            .set(sim_runner::start_weekly_plan_sim(req, move || {
+                wake_ctx.request_repaint();
+            }));
+    }
+
+    /// Launches a Droptimizer run from Weekly Plan under the character's effective loot spec (`DN2`)
+    /// and active top-bar `focus`.
+    pub fn try_start_droptimizer_from_weekly_plan(&mut self, ctx: &egui::Context) {
+        if self.install_in_progress || self.sim_job.is_active() {
+            return;
+        }
+        self.sim_ui.refresh_parsed_simc();
+        let Some(simc_bin) = self.simc_binary_fresh() else {
+            self.weekly_plan_error = Some(InlineError {
+                message: copy::ERR_MISSING_SIMC.into(),
+                details: None,
+                kind: ErrorKind::MissingSimc,
+            });
+            return;
+        };
+        let parsed = match &self.sim_ui.parsed_cache {
+            Some(Ok(p)) => p.clone(),
+            _ => {
+                self.weekly_plan_error = Some(InlineError {
+                    message: copy::ERR_INVALID_SIMC.into(),
+                    details: None,
+                    kind: ErrorKind::SimProcess,
+                });
+                return;
+            }
+        };
+        if let engine::simc_profile::SpecSimSupport::UnsupportedHealer {
+            spec_display,
+            message,
+        } = engine::simc_profile::check_spec_sim_support(&parsed)
+        {
+            self.weekly_plan_error = Some(InlineError {
+                message,
+                details: Some(format!(
+                    "Unsupported healer spec blocked pre-flight: {spec_display}"
+                )),
+                kind: ErrorKind::SimProcess,
+            });
+            return;
+        }
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let raw_stages = match self.focus {
+            Focus::MPlus => vec![Tag::Route],
+            Focus::Raid => vec![Tag::T1],
+            Focus::Both => vec![Tag::Route, Tag::T1],
+        };
+        let effective_stages =
+            engine::protocol::normalize_stages_for_class(&parsed.class_token, &raw_stages);
+        let eff_loot = self.effective_loot_spec(&parsed);
+
+        self.weekly_plan_error = None;
+        self.weekly_plan_running_kind = None;
+        self.sim_ui.local_error = None;
+        self.sim_ui.sim_progress = Some(SimProgress {
+            stage_idx: 1,
+            stage_total: effective_stages.len().max(1),
+            stage_label: effective_stages
+                .first()
+                .map(|t| t.long().to_string())
+                .unwrap_or_else(|| "Dungeon Route".into()),
+            elapsed_secs: 0,
+            log_tail: Vec::new(),
+        });
+        let req = SimRequest {
+            simc_bin,
+            root,
+            parsed,
+            sim_type: engine::protocol::SimType::Droptimizer,
+            drop_ilvl: Some(self.sim_ui.drop_ilvl),
+            loot_spec_override: Some(eff_loot),
+            stages: effective_stages,
+            catalog: None,
+            reload: self.reload.clone(),
+        };
+        let wake_ctx = ctx.clone();
+        self.sim_job.set(sim_runner::start_local_sim(req, move || {
+            wake_ctx.request_repaint();
+        }));
     }
 
     pub fn save_settings(&mut self) {
@@ -777,6 +1076,7 @@ impl WorkspaceState {
         };
         let effective_stages =
             engine::protocol::normalize_stages_for_class(&parsed.class_token, &self.sim_ui.stages);
+        self.weekly_plan_running_kind = None;
         self.sim_ui.local_error = None;
         self.sim_ui.sim_progress = Some(SimProgress {
             stage_idx: 1,
@@ -788,6 +1088,12 @@ impl WorkspaceState {
             elapsed_secs: 0,
             log_tail: Vec::new(),
         });
+        let loot_spec_override = self.weekly_plan_char_key().and_then(|k| {
+            self.weekly_plan_store
+                .characters
+                .get(&k)
+                .and_then(|c| c.loot_spec_override.clone())
+        });
         let req = SimRequest {
             simc_bin,
             root,
@@ -795,6 +1101,7 @@ impl WorkspaceState {
             sim_type: self.sim_ui.sim_type,
             drop_ilvl: (self.sim_ui.sim_type == engine::protocol::SimType::Droptimizer)
                 .then_some(self.sim_ui.drop_ilvl),
+            loot_spec_override,
             stages: effective_stages,
             catalog: None,
             reload: self.reload.clone(),
@@ -808,6 +1115,7 @@ impl WorkspaceState {
     pub fn cancel_local_sim(&mut self) {
         self.sim_job.cancel();
         self.sim_ui.sim_progress = None;
+        self.weekly_plan_running_kind = None;
         self.pending_toast = Some((copy::ERR_CANCELLED.into(), false));
     }
 
@@ -949,6 +1257,11 @@ impl WorkspaceState {
                         let prev_char_key = self.chars.get(self.char_idx).map(|c| c.key.clone());
                         self.chars = s.chars;
                         self.raidbots = s.raidbots;
+                        self.has_bonuses = s.has_bonuses;
+                        self.upgrade_catalog = s.upgrade_catalog;
+                        for (k, v) in s.weekly_plan_results {
+                            self.weekly_plan_results.insert(k, v);
+                        }
                         self.loaded = true;
                         self.char_idx = prev_char_key
                             .as_deref()
@@ -1170,6 +1483,7 @@ impl WorkspaceState {
             }) => {
                 self.sim_ui.sim_progress = None;
                 self.sim_ui.local_error = None;
+                self.weekly_plan_running_kind = None;
                 self.pending_select = Some(PendingSelect {
                     char_key,
                     run_id,
@@ -1182,27 +1496,50 @@ impl WorkspaceState {
                 }
                 true
             }
+            JobEvent::Msg(SimMsg::WeeklyPlanCompleted {
+                kind,
+                char_key,
+                result,
+            }) => {
+                self.sim_ui.sim_progress = None;
+                self.weekly_plan_running_kind = None;
+                self.weekly_plan_error = None;
+                self.weekly_plan_results.insert((char_key, kind), result);
+                self.pending_toast = Some((format!("{} sim complete", kind.label()), false));
+                true
+            }
             JobEvent::Msg(SimMsg::Cancelled) => {
                 self.sim_ui.sim_progress = None;
+                self.weekly_plan_running_kind = None;
                 self.pending_toast = Some((copy::ERR_CANCELLED.into(), false));
                 true
             }
             JobEvent::Msg(SimMsg::Failed { message, details }) => {
                 self.sim_ui.sim_progress = None;
-                self.sim_ui.local_error = Some(InlineError {
+                let err = InlineError {
                     message,
                     details: Some(details),
                     kind: ErrorKind::SimProcess,
-                });
+                };
+                if self.weekly_plan_running_kind.take().is_some() {
+                    self.weekly_plan_error = Some(err);
+                } else {
+                    self.sim_ui.local_error = Some(err);
+                }
                 true
             }
             JobEvent::Disconnected => {
                 self.sim_ui.sim_progress = None;
-                self.sim_ui.local_error = Some(InlineError {
+                let err = InlineError {
                     message: copy::ERR_SIM_PROCESS.into(),
                     details: Some("local sim worker disconnected unexpectedly".into()),
                     kind: ErrorKind::SimProcess,
-                });
+                };
+                if self.weekly_plan_running_kind.take().is_some() {
+                    self.weekly_plan_error = Some(err);
+                } else {
+                    self.sim_ui.local_error = Some(err);
+                }
                 true
             }
         });
@@ -1287,7 +1624,7 @@ impl WorkspaceState {
                 self.gear_sel.insert(key, r);
             }
             self.ensure_visible_runs_focused();
-            if self.args.tab.is_none() && self.chars.is_empty() {
+            if self.args.tab.is_none() && self.chars.is_empty() && self.tab != Tab::WeeklyPlan {
                 self.tab = Tab::Sim;
             }
         }
@@ -1720,7 +2057,11 @@ mod tests {
         ws.chars.push(CharData {
             key: "rogue/subtlety_nemreaper".into(),
             dir: PathBuf::new(),
-            runs: vec![Arc::new(RunData { run, report })],
+            runs: vec![Arc::new(RunData {
+                run,
+                report,
+                droptimizer_info: None,
+            })],
         });
 
         let (s1, n1) = ws.ksl().unwrap();
@@ -1898,7 +2239,11 @@ mod tests {
         ws.chars.push(CharData {
             key: "rogue/sub".into(),
             dir: PathBuf::new(),
-            runs: vec![Arc::new(RunData { run, report })],
+            runs: vec![Arc::new(RunData {
+                run,
+                report,
+                droptimizer_info: None,
+            })],
         });
 
         assert_eq!(ws.target_ids(), BTreeSet::from([158367]));
@@ -2022,6 +2367,9 @@ mod tests {
                 make_char("rogue/sub_c"),
             ],
             raidbots: true,
+            has_bonuses: false,
+            upgrade_catalog: None,
+            weekly_plan_results: BTreeMap::new(),
         }))
         .unwrap();
         ws.poll();
@@ -2031,6 +2379,9 @@ mod tests {
         tx.send(Msg::Snapshot(model::Snapshot {
             chars: vec![make_char("deathknight/frost_a"), make_char("rogue/sub_c")],
             raidbots: true,
+            has_bonuses: false,
+            upgrade_catalog: None,
+            weekly_plan_results: BTreeMap::new(),
         }))
         .unwrap();
         ws.poll();
@@ -2040,6 +2391,9 @@ mod tests {
         tx.send(Msg::Snapshot(model::Snapshot {
             chars: vec![make_char("deathknight/frost_a"), make_char("hunter/mm_b")],
             raidbots: true,
+            has_bonuses: false,
+            upgrade_catalog: None,
+            weekly_plan_results: BTreeMap::new(),
         }))
         .unwrap();
         ws.poll();
@@ -2103,9 +2457,16 @@ mod tests {
                 chars: vec![CharData {
                     key: "rogue/subtlety_nem".into(),
                     dir: PathBuf::new(),
-                    runs: vec![Arc::new(RunData { run, report })],
+                    runs: vec![Arc::new(RunData {
+                        run,
+                        report,
+                        droptimizer_info: None,
+                    })],
                 }],
                 raidbots: true,
+                has_bonuses: false,
+                upgrade_catalog: None,
+                weekly_plan_results: BTreeMap::new(),
             }))
             .unwrap();
         ws.poll();
@@ -2162,7 +2523,11 @@ mod tests {
                 },
                 Focus::MPlus,
             );
-            Arc::new(RunData { run, report })
+            Arc::new(RunData {
+                run,
+                report,
+                droptimizer_info: None,
+            })
         };
 
         let mut ws = WorkspaceState::default();
@@ -2511,5 +2876,103 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wp_f8_weekly_plan_completed_isolated_from_run_selection_and_honors_install_latch() {
+        use engine::weekly_plan::{
+            WEEKLY_PLAN_RESULT_VERSION, WeeklyPlanSimKind, WeeklyPlanSimResult,
+        };
+        use std::sync::mpsc::channel;
+
+        let ctx = egui::Context::default();
+        let (tx_sim, rx_sim) = channel::<SimMsg>();
+        let mut ws = WorkspaceState::default();
+        ws.gear_sel
+            .insert("rogue/subtlety_nem".into(), "existing_run".into());
+        ws.sim_job.set(SimJobHandle::from_rx_for_test(rx_sim));
+        ws.weekly_plan_running_kind = Some(WeeklyPlanSimKind::Vault);
+
+        // Active sim_job blocks starting another Weekly Plan sim or update install.
+        assert!(!ws.can_install_update_now());
+        ws.try_start_weekly_plan_sim(WeeklyPlanSimKind::Crests, &ctx);
+        assert!(ws.weekly_plan_error.is_none());
+
+        let result = WeeklyPlanSimResult {
+            version: WEEKLY_PLAN_RESULT_VERSION,
+            kind: WeeklyPlanSimKind::Vault,
+            char_key: "rogue/subtlety_nem".into(),
+            generated_at_ymd: "2026-12-26".into(),
+            focus: "m+".into(),
+            input_fingerprint: "v1:deadbeef00000002".into(),
+            simc_version: Some("1210-01".into()),
+            loot_spec: Some("subtlety".into()),
+            skipped_choices: Vec::new(),
+            entries: Vec::new(),
+        };
+        tx_sim
+            .send(SimMsg::WeeklyPlanCompleted {
+                kind: WeeklyPlanSimKind::Vault,
+                char_key: "rogue/subtlety_nem".into(),
+                result: result.clone(),
+            })
+            .unwrap();
+        ws.poll();
+
+        assert!(!ws.sim_job.is_active());
+        assert!(ws.weekly_plan_running_kind.is_none());
+        assert!(
+            ws.pending_select.is_none(),
+            "WeeklyPlanCompleted must NEVER alter pending_select or normal run selection"
+        );
+        assert_eq!(
+            ws.gear_sel.get("rogue/subtlety_nem").map(String::as_str),
+            Some("existing_run")
+        );
+        assert_eq!(
+            ws.weekly_plan_results
+                .get(&("rogue/subtlety_nem".into(), WeeklyPlanSimKind::Vault)),
+            Some(&result)
+        );
+
+        // install_in_progress blocks both try_start_weekly_plan_sim and try_start_droptimizer_from_weekly_plan.
+        ws.install_in_progress = true;
+        ws.try_start_weekly_plan_sim(WeeklyPlanSimKind::Vault, &ctx);
+        ws.try_start_droptimizer_from_weekly_plan(&ctx);
+        assert!(!ws.sim_job.is_active());
+        assert!(ws.weekly_plan_error.is_none());
+    }
+
+    #[test]
+    fn f6_cancel_local_sim_clears_weekly_plan_running_kind_so_next_sim_error_routes_to_local_error()
+    {
+        use engine::weekly_plan::WeeklyPlanSimKind;
+        use std::sync::mpsc::channel;
+
+        let (_tx_wp, rx_wp) = channel::<SimMsg>();
+        let mut ws = WorkspaceState::default();
+        ws.sim_job.set(SimJobHandle::from_rx_for_test(rx_wp));
+        ws.weekly_plan_running_kind = Some(WeeklyPlanSimKind::Vault);
+
+        // Cancel the Weekly Plan sim -> weekly_plan_running_kind MUST be cleared immediately.
+        ws.cancel_local_sim();
+        assert!(ws.weekly_plan_running_kind.is_none());
+
+        // Subsequent Sim & Import failure MUST route to sim_ui.local_error, NOT weekly_plan_error.
+        let (tx_sim, rx_sim) = channel::<SimMsg>();
+        ws.sim_job.set(SimJobHandle::from_rx_for_test(rx_sim));
+        tx_sim
+            .send(SimMsg::Failed {
+                message: "Sim & Import error".into(),
+                details: "exit code 1".into(),
+            })
+            .unwrap();
+        ws.poll();
+
+        assert!(ws.weekly_plan_error.is_none());
+        assert_eq!(
+            ws.sim_ui.local_error.as_ref().map(|e| e.message.as_str()),
+            Some("Sim & Import error")
+        );
     }
 }

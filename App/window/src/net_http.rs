@@ -15,9 +15,11 @@ const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub const RAIDBOTS_EQUIPPABLE_PATH: &str = "/static/data/live/equippable-items.json";
 pub const RAIDBOTS_INSTANCES_PATH: &str = "/static/data/live/instances.json";
+pub const RAIDBOTS_BONUSES_PATH: &str = "/static/data/live/bonuses.json";
 pub const RAIDBOTS_EQUIPPABLE_URL: &str =
     "https://www.raidbots.com/static/data/live/equippable-items.json";
 pub const RAIDBOTS_INSTANCES_URL: &str = "https://www.raidbots.com/static/data/live/instances.json";
+pub const RAIDBOTS_BONUSES_URL: &str = "https://www.raidbots.com/static/data/live/bonuses.json";
 
 pub const ALLOWED_GITHUB_HOSTS: [&str; 2] = ["api.github.com", "github.com"];
 
@@ -53,7 +55,10 @@ pub fn is_valid_raidbots_report_id(id: &str) -> bool {
 
 /// Returns true iff `path` is one of the exact allowlisted Raidbots endpoints.
 pub fn is_allowed_raidbots_path(path: &str) -> bool {
-    if path == RAIDBOTS_EQUIPPABLE_PATH || path == RAIDBOTS_INSTANCES_PATH {
+    if path == RAIDBOTS_EQUIPPABLE_PATH
+        || path == RAIDBOTS_INSTANCES_PATH
+        || path == RAIDBOTS_BONUSES_PATH
+    {
         return true;
     }
     if let Some(rest) = path.strip_prefix("/simbot/report/")
@@ -146,6 +151,7 @@ pub fn validate_https_url(raw: &str, policy: UrlPolicy<'_>) -> Result<Url, Strin
                 UrlPolicy::RaidbotsStatic(expected_path) => {
                     if expected_path != RAIDBOTS_EQUIPPABLE_PATH
                         && expected_path != RAIDBOTS_INSTANCES_PATH
+                        && expected_path != RAIDBOTS_BONUSES_PATH
                     {
                         return Err("unknown Raidbots static endpoint policy".into());
                     }
@@ -1168,5 +1174,39 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err2, FetchError::TooLarge(8)));
+    }
+
+    #[test]
+    fn raidbots_bonuses_static_policy_allows_exact_https_and_rejects_mismatches() {
+        assert!(is_allowed_raidbots_path(RAIDBOTS_BONUSES_PATH));
+        assert!(
+            validate_https_url(
+                RAIDBOTS_BONUSES_URL,
+                UrlPolicy::RaidbotsStatic(RAIDBOTS_BONUSES_PATH),
+            )
+            .is_ok()
+        );
+        assert!(validate_https_url(RAIDBOTS_BONUSES_URL, UrlPolicy::StrictRaidbotsHttps).is_ok());
+        assert!(
+            validate_https_url(
+                RAIDBOTS_BONUSES_URL,
+                UrlPolicy::RaidbotsStatic(RAIDBOTS_INSTANCES_PATH),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_https_url(
+                "http://www.raidbots.com/static/data/live/bonuses.json",
+                UrlPolicy::RaidbotsStatic(RAIDBOTS_BONUSES_PATH),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_https_url(
+                "https://www.raidbots.com/static/data/live/bonuses.json?v=1",
+                UrlPolicy::RaidbotsStatic(RAIDBOTS_BONUSES_PATH),
+            )
+            .is_err()
+        );
     }
 }
