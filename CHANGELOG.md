@@ -2,6 +2,15 @@
 
 All notable changes to **Nem Sim Coach** are documented in this file.
 
+## [1.2.0] - 2026-12-28
+
+### External Data & Catalogs
+- Added Raidbots static JSON catalog integration (`talents.json`, `equippable-items-full.json` with signed `i32` expansion support across all 111,326 items, `enchantments.json`, and `bonuses.json`) alongside `wago.tools/api/builds` drift detection with ETag `304` revalidation, payload validation self-healing, and offline fallback.
+- Added Bloodmallet `/chart/get` JSON integration (trinkets, races, and polymorphic `secondary_distributions`) with HTTP `200` `status == "error"` handling and `>= 12h` (`43200s`) TTL caching.
+
+### Testing
+- Expanded the workspace test suite to `246` passing tests with offline fixtures and guard-mutation coverage.
+
 ## [1.1.0] - 2026-12-27
 
 ### Weekly Plan Tab

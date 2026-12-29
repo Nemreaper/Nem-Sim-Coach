@@ -145,6 +145,13 @@ pub fn weekly_plan_store_path(app_data: &Path) -> PathBuf {
     app_data.join("weekly_plan.json")
 }
 
+/// Canonical root directory for R7 (Raidbots CDN / Wago builds) and R11 (Bloodmallet) disk caches
+/// (`<app_data>/cache`).
+#[allow(dead_code)]
+pub fn cdn_cache_root(app_data: &Path) -> PathBuf {
+    app_data.join("cache")
+}
+
 /// Loads `WeeklyPlanStore` from `path`. Missing file returns `WeeklyPlanStore::default()`
 /// (`version: 1`). Corrupt JSON or unknown schema `version != 1` atomically backs up the bad
 /// payload to `<path>.corrupt` (overwriting any prior `.corrupt` cleanly per `WP-N2`) and returns

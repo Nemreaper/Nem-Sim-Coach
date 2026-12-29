@@ -6,6 +6,7 @@
 mod app;
 mod app_state;
 mod atomic_fs;
+mod cdn_cache;
 mod draw;
 mod engine_mgr;
 mod model;

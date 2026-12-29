@@ -212,6 +212,56 @@ impl<'a> Scanner<'a> {
         Ok(val as u32)
     }
 
+    /// Reads a signed `i32` JSON integer directly without serde overhead.
+    #[inline]
+    pub fn read_i32(&mut self) -> Result<i32, String> {
+        self.skip_ws();
+        let bytes = self.buf;
+        let start = self.pos;
+        let mut i = start;
+        let neg = if bytes.get(i) == Some(&b'-') {
+            i += 1;
+            true
+        } else {
+            false
+        };
+        let digits_start = i;
+        let max_mag = if neg {
+            (i32::MAX as u64) + 1
+        } else {
+            i32::MAX as u64
+        };
+        let mut val: u64 = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_digit() {
+                val = val * 10 + u64::from(b - b'0');
+                if val > max_mag {
+                    return Err(format!("i32 overflow at byte {start}"));
+                }
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i == digits_start {
+            return Err(format!("expected signed integer at byte {start}"));
+        }
+        if matches!(bytes.get(i), Some(b'.' | b'e' | b'E')) {
+            return Err(format!("expected integer, found float at byte {start}"));
+        }
+        self.pos = i;
+        if neg {
+            if val == (i32::MAX as u64) + 1 {
+                Ok(i32::MIN)
+            } else {
+                Ok(-(val as i32))
+            }
+        } else {
+            Ok(val as i32)
+        }
+    }
+
     /// Skips any JSON value (object, array, string, number, bool, null) without heap allocation.
     #[inline]
     pub fn skip_value(&mut self) -> Result<(), String> {
@@ -606,6 +656,41 @@ mod tests {
                 Scanner::new(bad_num).read_u32().is_err(),
                 "expected read_u32 error for {:?}",
                 String::from_utf8_lossy(bad_num)
+            );
+        }
+
+        // read_i32 valid values: negative, zero, positive, and extremes.
+        for (raw, expected) in [
+            (&b"0"[..], 0),
+            (&b"-0"[..], 0),
+            (&b"-3"[..], -3),
+            (&b"42"[..], 42),
+            (&b"2147483647"[..], i32::MAX),
+            (&b"-2147483648"[..], i32::MIN),
+        ] {
+            let mut sc = Scanner::new(raw);
+            assert_eq!(sc.read_i32().unwrap(), expected);
+            sc.expect_eof().unwrap();
+        }
+
+        // read_i32 edge cases: overflow, underflow, leading '+', bare '-', float, exponent, non-int.
+        for bad_i32 in [
+            &b"2147483648"[..],
+            &b"-2147483649"[..],
+            &b"+3"[..],
+            &b"-"[..],
+            &b"-a"[..],
+            &b"1.5"[..],
+            &b"-1.5"[..],
+            &b"1e3"[..],
+            &b"-1E3"[..],
+            &b"abc"[..],
+            &b""[..],
+        ] {
+            assert!(
+                Scanner::new(bad_i32).read_i32().is_err(),
+                "expected read_i32 error for {:?}",
+                String::from_utf8_lossy(bad_i32)
             );
         }
 

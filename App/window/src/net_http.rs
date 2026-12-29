@@ -14,12 +14,17 @@ pub const UPDATER_PER_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub const RAIDBOTS_EQUIPPABLE_PATH: &str = "/static/data/live/equippable-items.json";
+pub const RAIDBOTS_EQUIPPABLE_FULL_PATH: &str = engine::raidbots_cdn::RAIDBOTS_EQUIPPABLE_FULL_PATH;
 pub const RAIDBOTS_INSTANCES_PATH: &str = "/static/data/live/instances.json";
-pub const RAIDBOTS_BONUSES_PATH: &str = "/static/data/live/bonuses.json";
+pub const RAIDBOTS_BONUSES_PATH: &str = engine::raidbots_cdn::RAIDBOTS_BONUSES_PATH;
+pub const RAIDBOTS_TALENTS_PATH: &str = engine::raidbots_cdn::RAIDBOTS_TALENTS_PATH;
+pub const RAIDBOTS_ENCHANTMENTS_PATH: &str = engine::raidbots_cdn::RAIDBOTS_ENCHANTMENTS_PATH;
 pub const RAIDBOTS_EQUIPPABLE_URL: &str =
     "https://www.raidbots.com/static/data/live/equippable-items.json";
 pub const RAIDBOTS_INSTANCES_URL: &str = "https://www.raidbots.com/static/data/live/instances.json";
-pub const RAIDBOTS_BONUSES_URL: &str = "https://www.raidbots.com/static/data/live/bonuses.json";
+pub const RAIDBOTS_BONUSES_URL: &str = engine::raidbots_cdn::RAIDBOTS_BONUSES_URL;
+pub const WAGO_BUILDS_PATH: &str = engine::raidbots_cdn::WAGO_BUILDS_PATH;
+pub const WAGO_BUILDS_URL: &str = engine::raidbots_cdn::WAGO_BUILDS_URL;
 
 pub const ALLOWED_GITHUB_HOSTS: [&str; 2] = ["api.github.com", "github.com"];
 
@@ -46,6 +51,11 @@ pub enum UrlPolicy<'a> {
     RaidbotsReport(&'a str),
     /// Strict HTTPS-only for `api.github.com` / `github.com` release metadata and release pages.
     GitHubReleases,
+    /// Strict HTTPS-only for `https://wago.tools/api/builds` with no query string or fragment.
+    WagoBuilds,
+    /// Strict HTTPS-only for `https://bloodmallet.com/chart/get/{chart}/{fightStyle}/{wowClass}/{wowSpec}`
+    /// with validated path slugs and no query string or fragment.
+    BloodmalletChart,
 }
 
 /// Returns true iff `id` is a valid Raidbots report ID (10..=64 ASCII alphanumeric chars).
@@ -53,12 +63,22 @@ pub fn is_valid_raidbots_report_id(id: &str) -> bool {
     (10..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// Returns true iff `path` is one of the exact allowlisted Raidbots static catalog paths.
+pub fn is_allowed_raidbots_static_path(path: &str) -> bool {
+    matches!(
+        path,
+        RAIDBOTS_EQUIPPABLE_PATH
+            | RAIDBOTS_EQUIPPABLE_FULL_PATH
+            | RAIDBOTS_INSTANCES_PATH
+            | RAIDBOTS_BONUSES_PATH
+            | RAIDBOTS_TALENTS_PATH
+            | RAIDBOTS_ENCHANTMENTS_PATH
+    )
+}
+
 /// Returns true iff `path` is one of the exact allowlisted Raidbots endpoints.
 pub fn is_allowed_raidbots_path(path: &str) -> bool {
-    if path == RAIDBOTS_EQUIPPABLE_PATH
-        || path == RAIDBOTS_INSTANCES_PATH
-        || path == RAIDBOTS_BONUSES_PATH
-    {
+    if is_allowed_raidbots_static_path(path) {
         return true;
     }
     if let Some(rest) = path.strip_prefix("/simbot/report/")
@@ -67,6 +87,28 @@ pub fn is_allowed_raidbots_path(path: &str) -> bool {
         return is_valid_raidbots_report_id(id);
     }
     false
+}
+
+/// Returns true iff `path` is a valid Bloodmallet public JSON chart path
+/// (`/chart/get/{chart}/{fightStyle}/{wowClass}/{wowSpec}`).
+pub fn is_allowed_bloodmallet_chart_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/chart/get/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let (Some(chart), Some(fight_style), Some(wow_class), Some(wow_spec), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    engine::bloodmallet::BloodmalletChartKind::parse_slug(chart).is_some()
+        && engine::bloodmallet::is_valid_bloodmallet_slug(fight_style)
+        && engine::bloodmallet::is_valid_bloodmallet_slug(wow_class)
+        && engine::bloodmallet::is_valid_bloodmallet_slug(wow_spec)
 }
 
 /// Validates a URL against the strict HTTPS-only host, scheme, port, userinfo, endpoint, and
@@ -127,6 +169,40 @@ pub fn validate_https_url(raw: &str, policy: UrlPolicy<'_>) -> Result<Url, Strin
             }
             Ok(url)
         }
+        UrlPolicy::WagoBuilds => {
+            if host != "wago.tools" {
+                return Err(format!("host '{host}' is not in Wago allowlist"));
+            }
+            if url.query().is_some() {
+                return Err("Wago URLs must not contain a query string".into());
+            }
+            if url.fragment().is_some() {
+                return Err("Wago URLs must not contain a fragment".into());
+            }
+            if path != WAGO_BUILDS_PATH {
+                return Err(format!(
+                    "Wago path '{path}' does not match expected '{WAGO_BUILDS_PATH}'"
+                ));
+            }
+            Ok(url)
+        }
+        UrlPolicy::BloodmalletChart => {
+            if host != "bloodmallet.com" {
+                return Err(format!("host '{host}' is not in Bloodmallet allowlist"));
+            }
+            if url.query().is_some() {
+                return Err("Bloodmallet URLs must not contain a query string".into());
+            }
+            if url.fragment().is_some() {
+                return Err("Bloodmallet URLs must not contain a fragment".into());
+            }
+            if !is_allowed_bloodmallet_chart_path(path) {
+                return Err(format!(
+                    "Bloodmallet path '{path}' is not an allowed /chart/get/{{chart}}/{{fightStyle}}/{{wowClass}}/{{wowSpec}} endpoint"
+                ));
+            }
+            Ok(url)
+        }
         UrlPolicy::StrictRaidbotsHttps
         | UrlPolicy::RaidbotsStatic(_)
         | UrlPolicy::RaidbotsReport(_) => {
@@ -149,10 +225,7 @@ pub fn validate_https_url(raw: &str, policy: UrlPolicy<'_>) -> Result<Url, Strin
                     Ok(url)
                 }
                 UrlPolicy::RaidbotsStatic(expected_path) => {
-                    if expected_path != RAIDBOTS_EQUIPPABLE_PATH
-                        && expected_path != RAIDBOTS_INSTANCES_PATH
-                        && expected_path != RAIDBOTS_BONUSES_PATH
-                    {
+                    if !is_allowed_raidbots_static_path(expected_path) {
                         return Err("unknown Raidbots static endpoint policy".into());
                     }
                     if path != expected_path {
@@ -174,7 +247,9 @@ pub fn validate_https_url(raw: &str, policy: UrlPolicy<'_>) -> Result<Url, Strin
                     }
                     Ok(url)
                 }
-                UrlPolicy::GitHubReleases => unreachable!(),
+                UrlPolicy::GitHubReleases | UrlPolicy::WagoBuilds | UrlPolicy::BloodmalletChart => {
+                    unreachable!()
+                }
             }
         }
     }
@@ -459,6 +534,7 @@ fn call_get_cancellable(
     req_agent: &ureq::Agent,
     url: &str,
     accept: Option<String>,
+    if_none_match: Option<String>,
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Result<ureq::http::Response<ureq::Body>, FetchError> {
@@ -469,6 +545,9 @@ fn call_get_cancellable(
         let mut req = call_agent.get(&url_owned).header("User-Agent", USER_AGENT);
         if let Some(accept_val) = accept {
             req = req.header("Accept", &accept_val);
+        }
+        if let Some(etag) = if_none_match {
+            req = req.header("If-None-Match", &etag);
         }
         let _ = tx.send(req.call());
     });
@@ -514,21 +593,34 @@ fn call_get_cancellable(
     }
 }
 
-fn fetch_to_writer_with_url<W, F>(
+/// Result of an ETag-conditional HTTPS fetch (`If-None-Match`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConditionalFetchResult {
+    NotModified { etag: Option<String> },
+    Modified { bytes: u64, etag: Option<String> },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_to_writer_conditional_with_url<W, F>(
     agent: &ureq::Agent,
     mut current: Url,
     policy: UrlPolicy<'_>,
     opts: FetchOptions<'_>,
+    if_none_match: Option<&str>,
     cancel: &AtomicBool,
     writer: &mut W,
     on_progress: F,
-) -> Result<u64, FetchError>
+) -> Result<ConditionalFetchResult, FetchError>
 where
     W: Write,
     F: FnMut(u64, Option<u64>),
 {
     let req_agent = ureq::Agent::new_with_config(agent.config().clone());
     let deadline = Instant::now() + opts.overall_timeout;
+    let inm = if_none_match
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     for hop in 0..=MAX_REDIRECTS {
         if cancel.load(Ordering::Relaxed) {
             return Err(FetchError::Cancelled);
@@ -539,7 +631,14 @@ where
         let accept = opts.accept_for_host.and_then(|(accept_host, accept_val)| {
             (current.host_str() == Some(accept_host)).then(|| accept_val.to_owned())
         });
-        let resp = call_get_cancellable(&req_agent, current.as_str(), accept, cancel, deadline)?;
+        let resp = call_get_cancellable(
+            &req_agent,
+            current.as_str(),
+            accept,
+            inm.clone(),
+            cancel,
+            deadline,
+        )?;
         let status = resp.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_REDIRECTS {
@@ -552,6 +651,15 @@ where
                 .ok_or_else(|| FetchError::Policy("redirect missing Location header".into()))?;
             current = validate_redirect_hop(&current, loc, policy).map_err(FetchError::Policy)?;
             continue;
+        }
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if status == 304 {
+            return Ok(ConditionalFetchResult::NotModified { etag });
         }
         if !(200..300).contains(&status) {
             return Err(FetchError::HttpStatus(status, current.to_string()));
@@ -567,7 +675,7 @@ where
             return Err(FetchError::TooLarge(opts.max_bytes));
         }
         let reader = resp.into_body().into_reader();
-        return stream_reader_cancellable(
+        let bytes = stream_reader_cancellable(
             reader,
             writer,
             opts.max_bytes,
@@ -576,9 +684,72 @@ where
             deadline,
             on_progress,
             move || req_agent.shutdown(),
-        );
+        )?;
+        return Ok(ConditionalFetchResult::Modified { bytes, etag });
     }
     Err(FetchError::Policy("too many redirects".into()))
+}
+
+fn fetch_to_writer_with_url<W, F>(
+    agent: &ureq::Agent,
+    current: Url,
+    policy: UrlPolicy<'_>,
+    opts: FetchOptions<'_>,
+    cancel: &AtomicBool,
+    writer: &mut W,
+    on_progress: F,
+) -> Result<u64, FetchError>
+where
+    W: Write,
+    F: FnMut(u64, Option<u64>),
+{
+    match fetch_to_writer_conditional_with_url(
+        agent,
+        current,
+        policy,
+        opts,
+        None,
+        cancel,
+        writer,
+        on_progress,
+    )? {
+        ConditionalFetchResult::Modified { bytes, .. } => Ok(bytes),
+        ConditionalFetchResult::NotModified { .. } => Err(FetchError::HttpStatus(
+            304,
+            "unexpected 304 without If-None-Match".into(),
+        )),
+    }
+}
+
+/// Streams an HTTPS URL into `writer` with optional `If-None-Match` ETag revalidation,
+/// enforcing allowlist, 5-hop redirect validation, dynamic `USER_AGENT`, byte cap, and rapid
+/// cancellation.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_to_writer_conditional<W, F>(
+    agent: &ureq::Agent,
+    initial_url: &str,
+    policy: UrlPolicy<'_>,
+    opts: FetchOptions<'_>,
+    if_none_match: Option<&str>,
+    cancel: &AtomicBool,
+    writer: &mut W,
+    on_progress: F,
+) -> Result<ConditionalFetchResult, FetchError>
+where
+    W: Write,
+    F: FnMut(u64, Option<u64>),
+{
+    let current = validate_https_url(initial_url, policy).map_err(FetchError::Policy)?;
+    fetch_to_writer_conditional_with_url(
+        agent,
+        current,
+        policy,
+        opts,
+        if_none_match,
+        cancel,
+        writer,
+        on_progress,
+    )
 }
 
 /// Streams an HTTPS URL into `writer` while enforcing allowlist, 5-hop redirect validation,
@@ -1208,5 +1379,68 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn r7_and_r11_https_url_policies_enforce_exact_endpoints_and_reject_html_routes() {
+        // R7 Raidbots static endpoints
+        for (url, path) in [
+            (
+                engine::raidbots_cdn::RAIDBOTS_TALENTS_URL,
+                RAIDBOTS_TALENTS_PATH,
+            ),
+            (
+                engine::raidbots_cdn::RAIDBOTS_EQUIPPABLE_FULL_URL,
+                RAIDBOTS_EQUIPPABLE_FULL_PATH,
+            ),
+            (
+                engine::raidbots_cdn::RAIDBOTS_ENCHANTMENTS_URL,
+                RAIDBOTS_ENCHANTMENTS_PATH,
+            ),
+            (RAIDBOTS_BONUSES_URL, RAIDBOTS_BONUSES_PATH),
+        ] {
+            assert!(validate_https_url(url, UrlPolicy::RaidbotsStatic(path)).is_ok());
+            assert!(validate_https_url(url, UrlPolicy::StrictRaidbotsHttps).is_ok());
+        }
+
+        // R7 Wago builds endpoint
+        assert!(validate_https_url(WAGO_BUILDS_URL, UrlPolicy::WagoBuilds).is_ok());
+        for bad_wago in [
+            "http://wago.tools/api/builds",
+            "https://wago.tools/db2",
+            "https://wago.tools/api/builds?product=wow",
+            "https://evil.example/api/builds",
+        ] {
+            assert!(
+                validate_https_url(bad_wago, UrlPolicy::WagoBuilds).is_err(),
+                "expected Wago policy to reject '{bad_wago}'"
+            );
+        }
+
+        // R11 Bloodmallet real JSON endpoint vs deprecated HTML .json route
+        for ok_bm in [
+            "https://bloodmallet.com/chart/get/trinkets/castingpatchwerk/rogue/subtlety",
+            "https://bloodmallet.com/chart/get/races/castingpatchwerk/rogue/subtlety",
+            "https://bloodmallet.com/chart/get/secondary_distributions/castingpatchwerk/hunter/beast_mastery",
+        ] {
+            assert!(
+                validate_https_url(ok_bm, UrlPolicy::BloodmalletChart).is_ok(),
+                "expected Bloodmallet policy to allow '{ok_bm}'"
+            );
+        }
+        for bad_bm in [
+            // Deprecated HTML route (must never be allowed!)
+            "https://bloodmallet.com/chart/rogue/subtlety/trinkets/castingpatchwerk.json",
+            "http://bloodmallet.com/chart/get/trinkets/castingpatchwerk/rogue/subtlety",
+            "https://bloodmallet.com/chart/get/unknown_chart/castingpatchwerk/rogue/subtlety",
+            "https://bloodmallet.com/chart/get/trinkets/castingpatchwerk/rogue/subtlety?x=1",
+            "https://bloodmallet.com/chart/get/trinkets/castingpatchwerk/rogue",
+            "https://evil.example/chart/get/trinkets/castingpatchwerk/rogue/subtlety",
+        ] {
+            assert!(
+                validate_https_url(bad_bm, UrlPolicy::BloodmalletChart).is_err(),
+                "expected Bloodmallet policy to reject '{bad_bm}'"
+            );
+        }
     }
 }
