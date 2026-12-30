@@ -893,7 +893,7 @@ impl App {
                                 pos2(dps_right, y + 9.0),
                                 Align2::RIGHT_CENTER,
                                 &thousands(b.mean),
-                                monob(15.0),
+                                monob(14.0),
                                 INK,
                                 120.0,
                             );
@@ -1619,6 +1619,7 @@ mod layout_tests {
         let mut out = ctx.run_ui(raw, |ui| {
             app.run_ui_for_test(ui);
         });
+        out.textures_delta.clear();
         assert!(
             app.brand_icon.is_some(),
             "top_bar must upload the real PNG brand icon texture"
@@ -1642,6 +1643,5 @@ mod layout_tests {
             texts.iter().any(|t| t == "Nem ") && texts.iter().any(|t| t == "Sim Coach"),
             "top_bar must render the split 'Nem ' + 'Sim Coach' wordmark in the brand lockup"
         );
-        out.textures_delta.clear();
     }
 }

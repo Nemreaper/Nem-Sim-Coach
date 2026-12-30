@@ -405,26 +405,7 @@ fn hero_card(
             if let Some(ts) = &row.talents {
                 let bx = (title_r.right() + 12.0).min(x + text_w - 96.0);
                 let br = Rect::from_min_size(pos2(bx, title_r.center().y - 13.0), vec2(96.0, 26.0));
-                let resp = ui
-                    .interact(
-                        br,
-                        ui.scope_id().with("hero-copy-tal"),
-                        egui::Sense::click(),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Copy recommended talent import string");
-                p.rect_filled(br, 4.0, if resp.hovered() { ORANGE_HI } else { ORANGE });
-                if resp.has_focus() {
-                    focus_ring(&p, br, 4.0);
-                }
-                p.text(
-                    br.center(),
-                    Align2::CENTER_CENTER,
-                    "COPY BUILD",
-                    monob(12.0),
-                    BG,
-                );
-                if resp.clicked() {
+                if draw_hero_copy_build_btn(ui, &p, br, "Copy recommended talent import string") {
                     *copied_tal = Some((row.title.clone(), ts.clone()));
                 }
             }
@@ -531,26 +512,7 @@ fn hero_card(
             if let Some(ts) = &row.talents {
                 let bx = (title_r.right() + 12.0).min(x + text_w - 96.0);
                 let br = Rect::from_min_size(pos2(bx, title_r.center().y - 13.0), vec2(96.0, 26.0));
-                let resp = ui
-                    .interact(
-                        br,
-                        ui.scope_id().with("hero-copy-tal"),
-                        egui::Sense::click(),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Copy talent import string from this row");
-                p.rect_filled(br, 4.0, if resp.hovered() { ORANGE_HI } else { ORANGE });
-                if resp.has_focus() {
-                    focus_ring(&p, br, 4.0);
-                }
-                p.text(
-                    br.center(),
-                    Align2::CENTER_CENTER,
-                    "COPY BUILD",
-                    monob(12.0),
-                    BG,
-                );
-                if resp.clicked() {
+                if draw_hero_copy_build_btn(ui, &p, br, "Copy talent import string from this row") {
                     *copied_tal = Some((row.title.clone(), ts.clone()));
                 }
             }
@@ -1023,6 +985,64 @@ fn row_tooltip(ui: &mut Ui, row: &Row) {
     }
 }
 
+/// Subtle ember bordered CTA for the Overview hero so KeystoneLoot's `COPY STRING` remains
+/// the sole solid `#FF6A00` CTA on Overview (F14).
+fn draw_hero_copy_build_btn(ui: &mut Ui, p: &egui::Painter, br: Rect, tooltip: &str) -> bool {
+    let resp = ui
+        .interact(
+            br,
+            ui.scope_id().with("hero-copy-tal"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let fill = if resp.hovered() {
+        SURFACE_HI
+    } else {
+        ORANGE_BG
+    };
+    let border = if resp.hovered() { ORANGE_HI } else { BRONZE };
+    let fg = if resp.hovered() {
+        ORANGE_HI
+    } else {
+        ORANGE_TEXT
+    };
+    p.rect_filled(br, 4.0, fill);
+    p.rect_stroke(br, 4.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    if resp.has_focus() {
+        focus_ring(p, br, 4.0);
+    }
+    p.text(
+        br.center(),
+        Align2::CENTER_CENTER,
+        "COPY BUILD",
+        monob(12.0),
+        fg,
+    );
+    resp.clicked()
+}
+
+fn farm_max_best(farms: &[rank::FarmSource]) -> f64 {
+    farms
+        .iter()
+        .filter(|f| f.upgrades > 0 && f.best.is_finite() && f.best > 0.0)
+        .map(|f| f.best)
+        .fold(0.0_f64, f64::max)
+}
+
+fn farm_bar_width(gain: f64, max_gain: f64, track_width: f32) -> f32 {
+    if !gain.is_finite()
+        || !max_gain.is_finite()
+        || gain <= 0.0
+        || max_gain <= 0.0
+        || track_width <= 0.0
+    {
+        return 0.0;
+    }
+    let ratio = (gain / max_gain).clamp(0.0, 1.0);
+    (track_width as f64 * ratio) as f32
+}
+
 /// Farm Next list on the overview. Returns `Some(Some(source_name))` when a source is clicked,
 /// or `Some(None)` when the "+N more on Farm Targets" footer is clicked.
 fn farm_next(ui: &mut Ui, r: Rect, farms: &[rank::FarmSource]) -> Option<Option<String>> {
@@ -1040,7 +1060,7 @@ fn farm_next(ui: &mut Ui, r: Rect, farms: &[rank::FarmSource]) -> Option<Option<
     );
     hline(&p, r.left(), r.right(), r.top() + HEAD_H);
     let mut y = r.top() + HEAD_H;
-    let max_best = farms.iter().map(|f| f.best).fold(0.01, f64::max);
+    let max_best = farm_max_best(farms);
     let mut clicked: Option<Option<String>> = None;
     if farms.is_empty() {
         paragraph(
@@ -1157,9 +1177,10 @@ fn farm_next(ui: &mut Ui, r: Rect, farms: &[rank::FarmSource]) -> Option<Option<
         let bar = Rect::from_min_size(pos2(nx, y + 56.0), vec2(right - nx, 4.0));
         p.rect_filled(bar, 2.0, WELL);
         if !dim && f.best > 0.0 {
-            let ratio = (f.best / max_best).clamp(0.0, 1.0);
-            let w = (bar.width() as f64 * ratio).max(2.0) as f32;
-            p.rect_filled(Rect::from_min_size(bar.min, vec2(w, 4.0)), 2.0, WIN);
+            let w = farm_bar_width(f.best, max_best, bar.width());
+            if w > 0.0 {
+                p.rect_filled(Rect::from_min_size(bar.min, vec2(w, 4.0)), 2.0, WIN);
+            }
         }
         hline(&p, rr.left(), rr.right(), rr.bottom());
         if resp.clicked() {
@@ -2607,5 +2628,222 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn f14_overview_hero_copy_build_is_demoted_so_copy_string_is_sole_solid_orange_cta() {
+        let mut app = populated_app();
+        // Ensure the talent run outscores gear runs and carries a talent string so Overview
+        // renders the HeroChoice::Talent `COPY BUILD` button alongside KeystoneLoot `COPY STRING`.
+        if let Some(ch) = app.chars.first_mut() {
+            // Keep `scan` (which has M+ dungeon drop targets for KeystoneLoot COPY STRING) as the
+            // active gear run rather than `topgear_new` (which has only a combo row).
+            ch.runs.retain(|r| r.run.id != "topgear_new");
+            for r in &mut ch.runs {
+                let mut run = (**r).clone();
+                run.report.spec = "Subtlety Rogue".into();
+                if run.report.kind == RunKind::Talents
+                    && let Some(top) = run.report.rows.first_mut()
+                {
+                    top.talents = Some("C4P_TRICKSTER_AOE".into());
+                    for d in top.deltas.values_mut() {
+                        d.pct = 6.5;
+                    }
+                    if let Some(s) = &mut top.score {
+                        s.pct = 6.5;
+                    }
+                }
+                *r = Arc::new(run);
+            }
+        }
+        app.set_focus(Focus::MPlus);
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.run_ui_for_test(ui);
+        });
+        out.textures_delta.clear();
+
+        let mut copy_build_center = None;
+        let mut copy_string_center = None;
+        let mut filled_rects: Vec<(Rect, egui::Color32, Stroke)> = Vec::new();
+
+        fn walk(
+            shape: &egui::Shape,
+            copy_build_center: &mut Option<egui::Pos2>,
+            copy_string_center: &mut Option<egui::Pos2>,
+            filled_rects: &mut Vec<(Rect, egui::Color32, Stroke)>,
+        ) {
+            match shape {
+                egui::Shape::Text(ts) => {
+                    let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                    if ts.galley.job.text == "COPY BUILD" {
+                        *copy_build_center = Some(rect.center());
+                    } else if ts.galley.job.text == "COPY STRING" {
+                        *copy_string_center = Some(rect.center());
+                    }
+                }
+                egui::Shape::Rect(rs) => {
+                    filled_rects.push((rs.rect, rs.fill, rs.stroke));
+                }
+                egui::Shape::Vec(children) => {
+                    for ch in children {
+                        walk(ch, copy_build_center, copy_string_center, filled_rects);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for cs in &out.shapes {
+            walk(
+                &cs.shape,
+                &mut copy_build_center,
+                &mut copy_string_center,
+                &mut filled_rects,
+            );
+        }
+
+        let cb = copy_build_center.expect("Overview talent-win hero must render COPY BUILD");
+        let cs = copy_string_center.expect("Overview rail must render COPY STRING");
+
+        let cb_orange_fill = filled_rects
+            .iter()
+            .any(|(r, fill, _)| r.contains(cb) && *fill == ORANGE);
+        assert!(
+            !cb_orange_fill,
+            "Overview hero COPY BUILD must not use solid ORANGE fill"
+        );
+        let cb_ember_fill = filled_rects
+            .iter()
+            .any(|(r, fill, _)| r.contains(cb) && *fill == ORANGE_BG);
+        let cb_border = filled_rects
+            .iter()
+            .any(|(r, _, stroke)| r.contains(cb) && stroke.width >= 1.0 && stroke.color == BRONZE);
+        assert!(
+            cb_ember_fill && cb_border,
+            "Overview hero COPY BUILD must render as a subtle ember bordered button (ORANGE_BG + BRONZE border)"
+        );
+
+        let cs_orange_fill = filled_rects
+            .iter()
+            .any(|(r, fill, _)| r.contains(cs) && *fill == ORANGE);
+        assert!(
+            cs_orange_fill,
+            "KeystoneLoot COPY STRING must remain solid ORANGE CTA on Overview"
+        );
+    }
+
+    #[test]
+    fn f15_farm_next_bars_stay_proportional_for_tiny_gains_and_safe_at_zero() {
+        let tiny_farms = vec![
+            rank::FarmSource {
+                name: "Maisara Caverns".into(),
+                kind: SourceKind::Dungeon,
+                upgrades: 2,
+                noise: 0,
+                best: 0.008,
+                sum: 0.012,
+                rows: Vec::new(),
+            },
+            rank::FarmSource {
+                name: "Seat of the Triumvirate".into(),
+                kind: SourceKind::Dungeon,
+                upgrades: 1,
+                noise: 0,
+                best: 0.004,
+                sum: 0.004,
+                rows: Vec::new(),
+            },
+            rank::FarmSource {
+                name: "Windrunner Spire".into(),
+                kind: SourceKind::Dungeon,
+                upgrades: 1,
+                noise: 0,
+                best: 0.000_01,
+                sum: 0.000_01,
+                rows: Vec::new(),
+            },
+            rank::FarmSource {
+                name: "Zero Noise".into(),
+                kind: SourceKind::Dungeon,
+                upgrades: 0,
+                noise: 3,
+                best: 0.0,
+                sum: 0.0,
+                rows: Vec::new(),
+            },
+        ];
+
+        let max_best = farm_max_best(&tiny_farms);
+        assert!(
+            (max_best - 0.008).abs() < 1e-12,
+            "max_best must not be floored at 0.01, got {max_best}"
+        );
+        let w_top = farm_bar_width(0.008, max_best, 200.0);
+        let w_half = farm_bar_width(0.004, max_best, 200.0);
+        let w_micro = farm_bar_width(0.000_01, max_best, 200.0);
+        assert!(
+            (w_top - 200.0).abs() < 1e-4,
+            "top bar must span full track: {w_top}"
+        );
+        assert!(
+            (w_half - 100.0).abs() < 1e-4,
+            "half-gain bar must be strictly 50% width: {w_half}"
+        );
+        assert!(
+            (w_micro - 0.25).abs() < 1e-4 && w_micro < 2.0,
+            "micro-gain bar must remain strictly proportional without 2px floor: {w_micro}"
+        );
+
+        // Zero, negative, and NaN inputs must return 0.0 safely without NaN/panic.
+        assert_eq!(farm_bar_width(0.005, 0.0, 200.0), 0.0);
+        assert_eq!(farm_bar_width(0.0, 0.0, 200.0), 0.0);
+        assert_eq!(farm_bar_width(-0.01, 0.01, 200.0), 0.0);
+        assert_eq!(farm_bar_width(f64::NAN, 0.01, 200.0), 0.0);
+        assert_eq!(farm_bar_width(0.01, f64::NAN, 200.0), 0.0);
+        assert_eq!(farm_max_best(&[]), 0.0);
+
+        // Verify painted WIN bar widths in headless farm_next render.
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 360.0));
+            let _ = farm_next(ui, r, &tiny_farms[..2]);
+        });
+        out.textures_delta.clear();
+
+        let mut win_bars: Vec<f32> = Vec::new();
+        fn collect_win_bars(shape: &egui::Shape, out: &mut Vec<f32>) {
+            match shape {
+                egui::Shape::Rect(rs) if rs.fill == WIN && (rs.rect.height() - 4.0).abs() < 0.1 => {
+                    out.push(rs.rect.width());
+                }
+                egui::Shape::Vec(children) => {
+                    for ch in children {
+                        collect_win_bars(ch, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            collect_win_bars(&cs.shape, &mut win_bars);
+        }
+        assert_eq!(win_bars.len(), 2, "expected 2 painted WIN bars");
+        let ratio = win_bars[1] / win_bars[0];
+        assert!(
+            (ratio - 0.5).abs() < 1e-3,
+            "painted Farm Next bar widths must preserve 0.004/0.008 == 0.5 ratio, got {ratio:.4} ({:?})",
+            win_bars
+        );
     }
 }

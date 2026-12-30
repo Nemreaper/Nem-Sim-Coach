@@ -238,7 +238,7 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                             });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let x_btn =
-                                egui::Button::new(RichText::new("×").font(semi(15.0)).color(MUTED))
+                                egui::Button::new(RichText::new("×").font(semi(16.0)).color(MUTED))
                                     .fill(Color32::TRANSPARENT)
                                     .stroke(Stroke::NONE);
                             if ui
@@ -478,7 +478,7 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let x_btn =
-                                egui::Button::new(RichText::new("×").font(semi(15.0)).color(MUTED))
+                                egui::Button::new(RichText::new("×").font(semi(16.0)).color(MUTED))
                                     .fill(Color32::TRANSPARENT)
                                     .stroke(Stroke::NONE);
                             if ui
@@ -696,7 +696,7 @@ fn draw_engine_setup_card(app: &mut App, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(copy::SETUP_HEADLINE)
-                        .font(display(17.0))
+                        .font(display(16.0))
                         .color(INK),
                 );
                 if !downloading && !checking {

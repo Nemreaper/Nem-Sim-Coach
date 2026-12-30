@@ -208,11 +208,13 @@ pub fn install(ctx: &egui::Context) {
     }
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, INK2);
-    visuals.widgets.inactive.bg_fill = SURFACE2;
+    // Scrollbar handles read `bg_fill` when `scroll.foreground_color = false` (F16: #424242 / #9E9E9E).
+    // Buttons and selectable controls read `weak_bg_fill` (kept on SURFACE2 / SURFACE_HI).
+    visuals.widgets.inactive.bg_fill = BORDER_HI;
     visuals.widgets.inactive.weak_bg_fill = SURFACE2;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_HI);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, INK);
-    visuals.widgets.hovered.bg_fill = SURFACE_HI;
+    visuals.widgets.hovered.bg_fill = MUTED;
     visuals.widgets.hovered.weak_bg_fill = SURFACE_HI;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_HI);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, INK);
@@ -341,13 +343,46 @@ mod tests {
     }
 
     #[test]
+    fn scrollbar_handle_colors_use_locked_nem_obsidian_tokens() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let style = ctx.global_style();
+        assert!(
+            !style.spacing.scroll.foreground_color,
+            "scrollbars must read widget bg_fill rather than fg_stroke"
+        );
+        assert_eq!(
+            style.visuals.widgets.inactive.bg_fill,
+            Color32::from_rgb(0x42, 0x42, 0x42),
+            "inactive scrollbar handle must be locked Nem-Obsidian BORDER_HI (#424242)"
+        );
+        assert_eq!(
+            style.visuals.widgets.hovered.bg_fill,
+            Color32::from_rgb(0x9E, 0x9E, 0x9E),
+            "hovered scrollbar handle must be locked Nem-Obsidian MUTED (#9E9E9E)"
+        );
+        assert_eq!(
+            style.visuals.widgets.inactive.weak_bg_fill, SURFACE2,
+            "standard inactive widget fill must remain SURFACE2"
+        );
+        assert_eq!(
+            style.visuals.widgets.hovered.weak_bg_fill, SURFACE_HI,
+            "standard hovered widget fill must remain SURFACE_HI"
+        );
+    }
+
+    fn is_on_canonical_type_scale(val: f32) -> bool {
+        val.fract() == 0.0 && (matches!(val as u32, 12 | 13 | 14 | 16) || val >= 20.0)
+    }
+
+    #[test]
     fn typography_floor_enforces_minimum_12px_across_ui_sources_and_styles() {
         let ctx = egui::Context::default();
         install(&ctx);
         for (style, font) in &ctx.global_style().text_styles {
             assert!(
-                font.size >= 12.0,
-                "TextStyle::{style:?} must be >= 12.0px, got {:.2}px",
+                is_on_canonical_type_scale(font.size),
+                "TextStyle::{style:?} must be on canonical 5-step integer scale (12/13/14/16/20+), got {:.2}px",
                 font.size
             );
         }
@@ -440,11 +475,11 @@ mod tests {
                             }
                             if has_dot && let Ok(val) = size_expr[start..i].parse::<f32>() {
                                 checked_calls += 1;
-                                if val < 12.0 || val.fract() != 0.0 {
+                                if !is_on_canonical_type_scale(val) {
                                     let line_no =
                                         prod[..pos].bytes().filter(|&b| b == b'\n').count() + 1;
                                     violations.push(format!(
-                                        "{fname}:{line_no}: {helper}{args}) uses {val}px (must be integer >= 12.0px)"
+                                        "{fname}:{line_no}: {helper}{args}) uses {val}px (must be on 5-step integer scale: 12, 13, 14, 16, or 20+)"
                                     ));
                                 }
                             }

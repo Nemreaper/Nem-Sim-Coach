@@ -326,7 +326,7 @@ fn draw_header_card(app: &mut App, ui: &mut Ui, parsed: &ParsedSimc, char_key: &
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new(&parsed.character_name)
-                    .font(display(18.0))
+                    .font(display(20.0))
                     .color(class_color(&parsed.class_display)),
             );
             ui.label(

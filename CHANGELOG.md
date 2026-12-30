@@ -2,6 +2,13 @@
 
 All notable changes to **Nem Sim Coach** are documented in this file.
 
+## [1.2.2] - 2026-12-30
+
+### UI & Visual Polish
+- Locked Nem-Obsidian `#424242` / `#9E9E9E` scrollbar handles across scrollable panels.
+- Demoted the talent-win Overview hero `COPY BUILD` CTA so KeystoneLoot `COPY STRING` remains the sole solid Blaze Orange CTA.
+- Enforced strictly proportional Farm Next bars for small `< 0.01%` upgrade gains and aligned the full 5-step integer typography scale across all views.
+
 ## [1.2.1] - 2026-12-29
 
 ### UI & Visual Polish
