@@ -1599,7 +1599,7 @@ mod layout_tests {
             assets: Vec::new(),
         };
         app.updater.last_known_release = Some(release.clone());
-        app.updater.phase = UpdatePhase::Available(release);
+        app.updater.phase = UpdatePhase::Available(release.clone());
 
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut out = ctx.run_ui(
@@ -1685,7 +1685,11 @@ mod layout_tests {
             "clicking stationary Update button must arm auto-install once staged"
         );
 
-        // Next frame renders disabled stationary Updating… label.
+        // Next frame renders the stationary in-place update state with no dropdown or GitHub link.
+        // On Windows (while the download thread is in flight) this stays Downloading -> "Updating…".
+        // On macOS CI runners executing outside a `.app` bundle, `resolve_macos_bundle` fails
+        // immediately without network I/O, transitioning to a retryable DownloadOrInstall Error ->
+        // stationary "Retry update". Both outcomes stay strictly in-place.
         let mut busy_out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -1698,9 +1702,84 @@ mod layout_tests {
         let busy_texts = collect_texts_from_shapes(&busy_out.shapes);
         busy_out.textures_delta.clear();
         assert!(
-            busy_texts.iter().any(|t| t == updater::copy::BTN_UPDATING),
-            "in-progress update must render stationary Updating… button: {busy_texts:?}"
+            !busy_texts
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains("github")),
+            "post-click update UI must never render any GitHub option: {busy_texts:?}"
         );
+        match &app.updater.phase {
+            UpdatePhase::Downloading { .. } => {
+                assert!(
+                    busy_texts.iter().any(|t| t == updater::copy::BTN_UPDATING),
+                    "in-progress update must render stationary Updating… button: {busy_texts:?}"
+                );
+            }
+            UpdatePhase::Error {
+                message,
+                kind: updater::UpdateErrorKind::DownloadOrInstall,
+                retryable: true,
+                ..
+            } => {
+                #[cfg(target_os = "macos")]
+                assert!(
+                    message.contains(".app bundle"),
+                    "macOS non-bundle immediate failure must explain `.app bundle` requirement, got: {message}"
+                );
+                let _ = message;
+                assert!(
+                    busy_texts
+                        .iter()
+                        .any(|t| t == updater::copy::BTN_RETRY_UPDATE),
+                    "retryable download/install error must render stationary Retry update button: {busy_texts:?}"
+                );
+            }
+            other => panic!(
+                "unexpected phase after clicking stationary Update button: {other:?} (texts: {busy_texts:?})"
+            ),
+        }
+
+        // Explicitly verify stationary Downloading ("Updating…") and Installing ("Installing…")
+        // rendering deterministically on all platforms with no background thread race and no GitHub links.
+        for (phase, expected_label) in [
+            (
+                UpdatePhase::Downloading {
+                    release: release.clone(),
+                    progress: crate::self_update::DownloadProgress {
+                        downloaded_bytes: 512,
+                        total_bytes: Some(1024),
+                    },
+                },
+                updater::copy::BTN_UPDATING,
+            ),
+            (
+                UpdatePhase::Installing { release },
+                updater::copy::BTN_INSTALLING,
+            ),
+        ] {
+            let mut render_app = for_layout_test();
+            render_app.updater.phase = phase;
+            let mut state_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    render_app.run_ui_for_test(ui);
+                },
+            );
+            let state_texts = collect_texts_from_shapes(&state_out.shapes);
+            state_out.textures_delta.clear();
+            assert!(
+                state_texts.iter().any(|t| t == expected_label),
+                "stationary update button must render '{expected_label}': {state_texts:?}"
+            );
+            assert!(
+                !state_texts
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase().contains("github")),
+                "stationary update state '{expected_label}' must never render any GitHub option: {state_texts:?}"
+            );
+        }
     }
 
     #[test]
