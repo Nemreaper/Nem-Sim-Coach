@@ -145,19 +145,20 @@ pub fn overview(app: &mut App, ui: &mut Ui, body: Rect) {
 
 fn stat_weights_bar(ui: &mut Ui, r: Rect, stage_label: &str, weights: &[(String, f64)]) {
     let p = ui.painter();
-    card(p, r);
+    p.rect_filled(r, 8.0, SURFACE);
+    p.rect_stroke(r, 8.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
     let cy = r.center().y;
     let hx = r.left() + 16.0;
-    let h_galley = p.layout_job(job("STAT WEIGHTS", display(12.5), ORANGE, 1.4));
+    let h_galley = p.layout_job(job("STAT WEIGHTS", display(12.0), INK, 1.4));
     let hw = h_galley.size().x;
-    p.galley(pos2(hx, cy - h_galley.size().y / 2.0), h_galley, ORANGE);
+    p.galley(pos2(hx, cy - h_galley.size().y / 2.0), h_galley, INK);
 
     let stage_r = text_at(
         p,
         pos2(r.right() - 16.0, cy),
         Align2::RIGHT_CENTER,
         stage_label,
-        bf(12.5),
+        bf(12.0),
         INK2,
         240.0,
     );
@@ -177,6 +178,19 @@ fn stat_weights_bar(ui: &mut Ui, r: Rect, stage_label: &str, weights: &[(String,
         INK,
         vw,
     );
+}
+
+/// Concise uppercase tile header label so every stage (including Dungeon Slice) fits at 1180px+.
+fn tile_label(t: Tag) -> &'static str {
+    match t {
+        Tag::T1 => "1 TARGET",
+        Tag::T2 => "2 TARGET",
+        Tag::T3 => "3 TARGET",
+        Tag::T5 => "5 TARGET",
+        Tag::T8 => "8 TARGET",
+        Tag::Route => "M+ ROUTE",
+        Tag::Slice => "SLICE",
+    }
 }
 
 fn no_gear(ui: &mut Ui, body: Rect) {
@@ -315,7 +329,7 @@ fn hero_card(
                 gear_rep.run_id.to_uppercase(),
                 ymd(gear_run.run.modified)
             ),
-            display(12.5),
+            display(12.0),
             INK2,
             text_w,
         );
@@ -340,7 +354,7 @@ fn hero_card(
                     gear_rep.run_id,
                     ymd(gear_run.run.modified)
                 ),
-                bf(14.5),
+                bf(14.0),
                 INK2,
             )],
         );
@@ -348,8 +362,8 @@ fn hero_card(
     };
 
     let b = badge(&p, pos2(x, r.top() + 18.0), "#1 ACTION");
-    let eyebrow_font = display(if compact { 11.5 } else { 12.5 });
-    let eyebrow_spacing = if compact { 0.5 } else { 1.1 };
+    let eyebrow_font = display(12.0);
+    let eyebrow_spacing = if compact { 0.5 } else { 1.0 };
     let hero_row: &Row = match choice {
         HeroChoice::Talent { run: tr, row } => {
             let eyebrow = if compact {
@@ -366,7 +380,7 @@ fn hero_card(
                 )
             };
             let ey_g = {
-                let mut j = job(&eyebrow, eyebrow_font, ORANGE, eyebrow_spacing);
+                let mut j = job(&eyebrow, eyebrow_font, BRONZE, eyebrow_spacing);
                 j.wrap.max_width = (text_w - b.width() - 10.0).max(60.0);
                 j.wrap.break_anywhere = true;
                 j.wrap.overflow_character = Some('…');
@@ -375,7 +389,7 @@ fn hero_card(
             p.galley(
                 pos2(b.right() + 10.0, b.center().y - ey_g.size().y / 2.0),
                 ey_g,
-                ORANGE,
+                BRONZE,
             );
             let title = format!("Switch to {}", row.title);
             let copy_reserve = if row.talents.is_some() { 108.0 } else { 0.0 };
@@ -384,7 +398,7 @@ fn hero_card(
                 pos2(x, r.top() + 50.0),
                 Align2::LEFT_TOP,
                 &title,
-                display(if compact { 21.5 } else { 26.0 }),
+                display(if compact { 20.0 } else { 22.0 }),
                 INK,
                 (text_w - copy_reserve).max(140.0),
             );
@@ -407,7 +421,7 @@ fn hero_card(
                     br.center(),
                     Align2::CENTER_CENTER,
                     "COPY BUILD",
-                    monob(11.5),
+                    monob(12.0),
                     BG,
                 );
                 if resp.clicked() {
@@ -425,10 +439,10 @@ fn hero_card(
                         gear_run.run.id,
                         ymd(gear_run.run.modified)
                     ),
-                    bf(13.5),
+                    bf(13.0),
                     INK2,
                 ));
-                parts.push((gtitle, semi(13.5), INK));
+                parts.push((gtitle, semi(13.0), INK));
                 if !gpct.is_empty() {
                     parts.push((format!(" ({gpct})."), monob(13.0), WIN));
                 }
@@ -439,7 +453,7 @@ fn hero_card(
                         tr.run.id,
                         ymd(tr.run.modified)
                     ),
-                    bf(13.5),
+                    bf(13.0),
                     INK2,
                 ));
             }
@@ -464,7 +478,7 @@ fn hero_card(
                     pos2(x, ly),
                     Align2::LEFT_TOP,
                     &link_txt,
-                    semi(12.5),
+                    semi(12.0),
                     INFO,
                     text_w,
                 );
@@ -493,7 +507,7 @@ fn hero_card(
                 ymd(gear_run.run.modified)
             );
             let ey_g = {
-                let mut j = job(&eyebrow, eyebrow_font, ORANGE, eyebrow_spacing);
+                let mut j = job(&eyebrow, eyebrow_font, BRONZE, eyebrow_spacing);
                 j.wrap.max_width = (text_w - b.width() - 10.0).max(60.0);
                 j.wrap.break_anywhere = true;
                 j.wrap.overflow_character = Some('…');
@@ -502,7 +516,7 @@ fn hero_card(
             p.galley(
                 pos2(b.right() + 10.0, b.center().y - ey_g.size().y / 2.0),
                 ey_g,
-                ORANGE,
+                BRONZE,
             );
             let copy_reserve = if row.talents.is_some() { 108.0 } else { 0.0 };
             let title_r = text_at(
@@ -510,7 +524,7 @@ fn hero_card(
                 pos2(x, r.top() + 50.0),
                 Align2::LEFT_TOP,
                 &title,
-                display(if compact { 21.5 } else { 26.0 }),
+                display(if compact { 20.0 } else { 22.0 }),
                 INK,
                 (text_w - copy_reserve).max(140.0),
             );
@@ -533,7 +547,7 @@ fn hero_card(
                     br.center(),
                     Align2::CENTER_CENTER,
                     "COPY BUILD",
-                    monob(11.5),
+                    monob(12.0),
                     BG,
                 );
                 if resp.clicked() {
@@ -565,7 +579,7 @@ fn hero_card(
             if !hidden_losses.is_empty() {
                 parts.push((
                     format!("Loss on {}. ", hidden_losses.join(", ")),
-                    semi(13.5),
+                    semi(13.0),
                     LOSS,
                 ));
             } else if let (Some(tr), Some(trow)) = (tal_run, tal_top)
@@ -577,10 +591,10 @@ fn hero_card(
                         tr.run.id,
                         ymd(tr.run.modified)
                     ),
-                    bf(13.5),
+                    bf(13.0),
                     INK2,
                 ));
-                parts.push((format!("Switch to {}", trow.title), semi(13.5), INK));
+                parts.push((format!("Switch to {}", trow.title), semi(13.0), INK));
                 parts.push((format!(" ({}).", gain_text(ts.pct)), monob(13.0), WIN));
             } else {
                 let next = farms.iter().find(|f| {
@@ -623,7 +637,7 @@ fn hero_card(
                     pos2(x, ly),
                     Align2::LEFT_TOP,
                     &link_txt,
-                    semi(12.5),
+                    semi(12.0),
                     INFO,
                     text_w,
                 );
@@ -646,7 +660,7 @@ fn hero_card(
         }
     };
 
-    // Fight-style tiles (responsive label sizing so label and ±err never collide at 1180x720).
+    // Fight-style tiles (concise labels so label and ±err never clip or collide at 1180x720+).
     let ftag = focus_tag(active_rep, focus);
     let mut tx = r.right() - 20.0 - tiles_w + 8.0;
     let axis = Axis::fit(hero_row.deltas.values().map(|d| (d.pct, d.err)));
@@ -654,56 +668,57 @@ fn hero_card(
     for t in tiles {
         let tr = Rect::from_min_size(pos2(tx, r.top() + 30.0), vec2(tile_w, 82.0));
         let hot = Some(t) == ftag && focus != Focus::Both;
-        p.rect_filled(tr, 4.0, WELL);
+        p.rect_filled(tr, 8.0, if hot { ORANGE_BG } else { WELL });
         p.rect_stroke(
             tr,
-            4.0,
+            8.0,
             Stroke::new(1.0, if hot { ORANGE } else { BORDER }),
             StrokeKind::Inside,
         );
+        let tile_pad = 9.0;
         let err_r = hero_row.deltas.get(&t).map(|d| {
             text_at(
                 &p,
-                pos2(tr.right() - 9.0, tr.top() + 15.0),
+                pos2(tr.right() - tile_pad, tr.top() + 15.0),
                 Align2::RIGHT_CENTER,
                 &format!("±{:.2}", d.err),
-                mono(if tight_tile { 10.0 } else { 10.5 }),
+                mono(12.0),
                 MUTED,
                 52.0,
             )
         });
         let lbl_max_w = err_r
-            .map(|er| (er.left() - (tr.left() + 9.0) - 6.0).max(36.0))
-            .unwrap_or(tile_w - 18.0);
+            .map(|er| (er.left() - (tr.left() + tile_pad) - 4.0).max(36.0))
+            .unwrap_or(tile_w - 2.0 * tile_pad);
         let mut lbl_job = job(
-            &t.long().to_uppercase(),
-            semi(if tight_tile { 10.0 } else { 10.5 }),
-            INK2,
-            if tight_tile { 0.5 } else { 1.1 },
+            tile_label(t),
+            semi(12.0),
+            MUTED,
+            if tight_tile { 0.0 } else { 0.4 },
         );
         lbl_job.wrap.max_width = lbl_max_w;
         lbl_job.wrap.break_anywhere = true;
         lbl_job.wrap.overflow_character = Some('…');
         let lbl_g = p.layout_job(lbl_job);
         p.galley(
-            pos2(tr.left() + 9.0, tr.top() + 15.0 - lbl_g.size().y / 2.0),
+            pos2(tr.left() + tile_pad, tr.top() + 15.0 - lbl_g.size().y / 2.0),
             lbl_g,
-            INK2,
+            MUTED,
         );
 
         if let Some(d) = hero_row.deltas.get(&t) {
             text_at(
                 &p,
-                pos2(tr.left() + 9.0, tr.top() + 41.0),
+                pos2(tr.left() + tile_pad, tr.top() + 41.0),
                 Align2::LEFT_CENTER,
                 &gain_text(d.pct),
-                monob(if tight_tile { 19.5 } else { 21.0 }),
+                monob(if tight_tile { 20.0 } else { 22.0 }),
                 gain_color(d.pct, d.noise()),
-                tile_w - 18.0,
+                tile_w - 2.0 * tile_pad,
             );
             let wr = Rect::from_min_size(
-                pos2(tr.left() + 9.0, tr.top() + 60.0),
-                vec2(tile_w - 18.0, 16.0),
+                pos2(tr.left() + tile_pad, tr.top() + 60.0),
+                vec2(tile_w - 2.0 * tile_pad, 16.0),
             );
             let c = if hot {
                 ORANGE
@@ -741,7 +756,7 @@ fn gains_table(
 ) {
     let p = ui.painter().clone();
     card(&p, r);
-    heading(&p, pos2(r.left() + 16.0, r.top() + 17.0), title, ORANGE);
+    heading(&p, pos2(r.left() + 16.0, r.top() + 17.0), title, INK);
     text_at(
         &p,
         pos2(r.right() - 16.0, r.top() + 24.0),
@@ -757,20 +772,23 @@ fn gains_table(
     // Only expand to per-style whiskers when there is generous horizontal room (wide Upgrades).
     let multi_wh = whiskers_all && r.width() >= 1320.0;
     let show_single_wh = !multi_wh && r.width() >= 700.0;
-    let right_edge = r.right() - 22.0;
+    // Identical 10px side padding across header and all rows inside the 10px card gutter.
+    let row_inset = 10.0;
+    let row_pad = 10.0;
+    let item_x = r.left() + row_inset + row_pad;
+    let right_edge = r.right() - row_inset - row_pad;
     let pill_w = 96.0;
-    let val_w = if r.width() < 640.0 { 56.0 } else { 62.0 };
+    let val_w = if r.width() < 640.0 { 56.0 } else { 64.0 };
     let wh_w = if multi_wh {
         136.0
     } else {
         (r.width() * 0.16).clamp(112.0, 200.0)
     };
 
-    let item_x = r.left() + 16.0;
     let mut x = right_edge - pill_w - 10.0;
     let single_wh_rect: Option<(f32, f32)> = if show_single_wh {
         let wl = x - wh_w;
-        x = wl - 28.0;
+        x = wl - 24.0;
         Some((wl, wl + wh_w))
     } else {
         None
@@ -804,7 +822,15 @@ fn gains_table(
     let mut colx: Vec<(Tag, f32, Option<Rect>)> = Vec::new();
     caption(&p, pos2(item_x, y_head), Align2::LEFT_CENTER, "ITEM");
     for (t, vr, wh) in &specs {
-        caption(&p, pos2(*vr, y_head), Align2::RIGHT_CENTER, t.short());
+        let is_sort_col = Some(*t) == ftag && focus != Focus::Both;
+        if is_sort_col {
+            let lbl = format!("{} ▾", t.short());
+            let g = p.layout_job(job(&lbl, semi(12.0), BRONZE, 0.8));
+            let hr = Align2::RIGHT_CENTER.anchor_size(pos2(*vr, y_head), g.size());
+            p.galley(hr.min, g, BRONZE);
+        } else {
+            caption(&p, pos2(*vr, y_head), Align2::RIGHT_CENTER, t.short());
+        }
         if let Some((a, b)) = wh {
             let wr = Rect::from_min_max(pos2(*a, y_head - 8.0), pos2(*b, y_head + 8.0));
             whisker_ticks(&p, wr, shared_axis, y_head);
@@ -819,10 +845,11 @@ fn gains_table(
         let wr = Rect::from_min_max(pos2(a, y_head - 8.0), pos2(b, y_head + 8.0));
         whisker_ticks(&p, wr, shared_axis, y_head);
     }
+    caption(&p, pos2(right_edge, y_head), Align2::RIGHT_CENTER, "SOURCE");
     hline(&p, r.left(), r.right(), r.top() + HEAD_H + COLS_H);
     let list = Rect::from_min_max(
         pos2(r.left() + 1.0, r.top() + HEAD_H + COLS_H + 1.0),
-        pos2(r.right() - 1.0, r.bottom() - 1.0),
+        pos2(r.right() - 1.0, r.bottom() - 8.0),
     );
     let top_name = rank::best_row(rep).map(|x| x.name.clone());
     at(ui, list, |ui| {
@@ -854,10 +881,20 @@ fn gains_table(
                     let p = ui.painter().clone();
                     let is_top = top_name.as_deref() == Some(&row.name);
                     if is_top {
-                        p.rect_filled(rr, 0.0, ORANGE_BG);
+                        // Non-shifting #1 highlight card with 3px overlay orange left bar.
+                        let hi = Rect::from_min_max(
+                            pos2(r.left() + row_inset, rr.top() + 2.0),
+                            pos2(r.right() - row_inset, rr.bottom() - 2.0),
+                        );
+                        p.rect_filled(hi, 6.0, ORANGE_BG);
                         p.rect_filled(
-                            Rect::from_min_size(rr.min, vec2(3.0, rr.height())),
-                            0.0,
+                            Rect::from_min_size(hi.min, vec2(3.0, hi.height())),
+                            egui::CornerRadius {
+                                nw: 6,
+                                sw: 6,
+                                ne: 0,
+                                se: 0,
+                            },
                             ORANGE,
                         );
                     }
@@ -868,7 +905,7 @@ fn gains_table(
                         pos2(item_x, rr.top() + 16.0),
                         Align2::LEFT_CENTER,
                         &row.title,
-                        semi(14.5),
+                        semi(14.0),
                         tc,
                         item_w,
                     );
@@ -877,7 +914,7 @@ fn gains_table(
                         pos2(item_x, rr.top() + 34.0),
                         Align2::LEFT_CENTER,
                         &row.subtitle,
-                        bf(12.5),
+                        bf(12.0),
                         sc,
                         item_w,
                     );
@@ -890,7 +927,7 @@ fn gains_table(
                                 pos2(*vr, cy),
                                 Align2::RIGHT_CENTER,
                                 &gain_text(d.pct),
-                                monob(13.5),
+                                monob(13.0),
                                 gain_color(d.pct, dn || noise),
                                 val_w,
                             );
@@ -939,9 +976,12 @@ fn gains_table(
                         col,
                         dashed,
                     );
-                    hline(&p, rr.left(), rr.right(), rr.bottom());
+                    if !is_top {
+                        hline(&p, r.left() + row_inset, r.right() - row_inset, rr.bottom());
+                    }
                     resp.on_hover_ui(|ui| row_tooltip(ui, row));
                 }
+                ui.add_space(6.0);
             });
     });
 }
@@ -988,12 +1028,7 @@ fn row_tooltip(ui: &mut Ui, row: &Row) {
 fn farm_next(ui: &mut Ui, r: Rect, farms: &[rank::FarmSource]) -> Option<Option<String>> {
     let p = ui.painter().clone();
     card(&p, r);
-    heading(
-        &p,
-        pos2(r.left() + 16.0, r.top() + 17.0),
-        "FARM NEXT",
-        ORANGE,
-    );
+    heading(&p, pos2(r.left() + 16.0, r.top() + 17.0), "FARM NEXT", INK);
     text_at(
         &p,
         pos2(r.right() - 16.0, r.top() + 24.0),
@@ -1014,7 +1049,7 @@ fn farm_next(ui: &mut Ui, r: Rect, farms: &[rank::FarmSource]) -> Option<Option<
             r.width() - 32.0,
             &[(
                 "This run has no drops with a known source. A drop scan (every dungeon, raid and Delve item per slot) fills this list.",
-                bf(13.5),
+                bf(13.0),
                 INK2,
             )],
         );
@@ -1081,7 +1116,7 @@ fn farm_next(ui: &mut Ui, r: Rect, farms: &[rank::FarmSource]) -> Option<Option<
             pos2(nx, y + 22.0),
             Align2::LEFT_CENTER,
             &f.name,
-            semi(15.0),
+            semi(14.0),
             if dim { MUTED } else { INK },
             gr.left() - nx - 8.0,
         );
@@ -1115,14 +1150,15 @@ fn farm_next(ui: &mut Ui, r: Rect, farms: &[rank::FarmSource]) -> Option<Option<
             pos2(nx, y + 42.0),
             Align2::LEFT_CENTER,
             &sub,
-            bf(12.5),
+            bf(12.0),
             if dim { MUTED } else { INK2 },
             right - nx,
         );
         let bar = Rect::from_min_size(pos2(nx, y + 56.0), vec2(right - nx, 4.0));
         p.rect_filled(bar, 2.0, WELL);
-        if !dim {
-            let w = (bar.width() as f64 * (f.best / max_best)).max(4.0) as f32;
+        if !dim && f.best > 0.0 {
+            let ratio = (f.best / max_best).clamp(0.0, 1.0);
+            let w = (bar.width() as f64 * ratio).max(2.0) as f32;
             p.rect_filled(Rect::from_min_size(bar.min, vec2(w, 4.0)), 2.0, WIN);
         }
         hline(&p, rr.left(), rr.right(), rr.bottom());
@@ -1412,16 +1448,16 @@ pub fn farm(app: &mut App, ui: &mut Ui, body: Rect) {
                     SourceKind::Delves => "Delves",
                     k => k.label(),
                 };
-                let mut parts: Vec<(String, egui::FontId, egui::Color32)> = vec![(format!("{kind} · "), bf(13.5), INK2)];
+                let mut parts: Vec<(String, egui::FontId, egui::Color32)> = vec![(format!("{kind} · "), bf(13.0), INK2)];
                 if dim {
-                    parts.push((format!("no real upgrades · {} within noise", f.noise), bf(13.5), MUTED));
+                    parts.push((format!("no real upgrades · {} within noise", f.noise), bf(13.0), MUTED));
                 } else {
-                    parts.push(("run it for ".into(), bf(13.5), INK2));
-                    parts.push((format!("{} upgrade{}", f.upgrades, if f.upgrades == 1 { "" } else { "s" }), semi(13.5), INK));
-                    parts.push((", best ".into(), bf(13.5), INK2));
-                    parts.push((gain_text(f.best), monob(13.5), WIN));
-                    parts.push((", sum ".into(), bf(13.5), INK2));
-                    parts.push((gain_text(f.sum), monob(13.5), WIN));
+                    parts.push(("run it for ".into(), bf(13.0), INK2));
+                    parts.push((format!("{} upgrade{}", f.upgrades, if f.upgrades == 1 { "" } else { "s" }), semi(13.0), INK));
+                    parts.push((", best ".into(), bf(13.0), INK2));
+                    parts.push((gain_text(f.best), monob(13.0), WIN));
+                    parts.push((", sum ".into(), bf(13.0), INK2));
+                    parts.push((gain_text(f.sum), monob(13.0), WIN));
                 }
                 let mut jb = egui::text::LayoutJob::default();
                 for (t, fo, c) in &parts {
@@ -1473,15 +1509,15 @@ pub fn farm(app: &mut App, ui: &mut Ui, body: Rect) {
                     let tx = x + 28.0;
                     let (tc, sc) = if noise { (MUTED, MUTED) } else { (INK, INK2) };
                     let item_w = cols_x.last().map(|c| c.1 - val_w).unwrap_or(right) - tx - 10.0;
-                    text_at(&p, pos2(tx, rr.top() + 16.0), Align2::LEFT_CENTER, &row.title, semi(14.5), tc, item_w);
+                    text_at(&p, pos2(tx, rr.top() + 16.0), Align2::LEFT_CENTER, &row.title, semi(14.0), tc, item_w);
                     let boss = row.info.as_ref().and_then(|i| i.boss.clone());
                     let slot = row.slot.as_deref().map(slot_label).unwrap_or_default();
                     let sub = [boss, Some(slot)].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                    text_at(&p, pos2(tx, rr.top() + 34.0), Align2::LEFT_CENTER, &sub, bf(12.5), sc, item_w);
+                    text_at(&p, pos2(tx, rr.top() + 34.0), Align2::LEFT_CENTER, &sub, bf(12.0), sc, item_w);
                     let cy = rr.center().y;
                     for (t, cx) in &cols_x {
                         if let Some(d) = row.deltas.get(t) {
-                            text_at(&p, pos2(*cx, cy), Align2::RIGHT_CENTER, &gain_text(d.pct), monob(13.5), gain_color(d.pct, d.noise() || noise), val_w);
+                            text_at(&p, pos2(*cx, cy), Align2::RIGHT_CENTER, &gain_text(d.pct), monob(13.0), gain_color(d.pct, d.noise() || noise), val_w);
                         }
                     }
                     if let Some(d) = focus_delta(row, rep, app.focus) {
@@ -1604,7 +1640,7 @@ pub fn talents(app: &mut App, ui: &mut Ui, body: Rect) {
             br.center(),
             Align2::CENTER_CENTER,
             "COPY BUILD",
-            display(13.5),
+            display(13.0),
             BG,
         );
         if b.clicked() {
@@ -1634,7 +1670,7 @@ fn talent_table(
         &p,
         pos2(r.left() + 16.0, r.top() + 17.0),
         "TALENT BUILDS",
-        ORANGE,
+        INK,
     );
     text_at(
         &p,
@@ -1707,7 +1743,7 @@ fn talent_table(
                         pos2(x, rr.top() + 16.0),
                         Align2::LEFT_CENTER,
                         &row.title,
-                        semi(14.5),
+                        semi(14.0),
                         tc,
                         item_w,
                     );
@@ -1721,7 +1757,7 @@ fn talent_table(
                         pos2(x, rr.top() + 34.0),
                         Align2::LEFT_CENTER,
                         &sub,
-                        mono(11.5),
+                        mono(12.0),
                         sc,
                         item_w,
                     );
@@ -1733,7 +1769,7 @@ fn talent_table(
                                 pos2(*cx, cy),
                                 Align2::RIGHT_CENTER,
                                 &gain_text(d.pct),
-                                monob(13.5),
+                                monob(13.0),
                                 gain_color(d.pct, d.noise() || noise),
                                 val_w,
                             );
@@ -1782,7 +1818,7 @@ fn talent_table(
                         if b.has_focus() {
                             focus_ring(&p, br, 4.0);
                         }
-                        p.text(br.center(), Align2::CENTER_CENTER, "COPY", monob(11.5), INK);
+                        p.text(br.center(), Align2::CENTER_CENTER, "COPY", monob(12.0), INK);
                         if b.clicked() {
                             *copy = Some((row.title.clone(), ts.clone()));
                         }
@@ -1806,7 +1842,7 @@ pub fn runs(app: &mut App, ui: &mut Ui, body: Rect) {
         &p,
         pos2(body.left() + 16.0, body.top() + 17.0),
         "SIM RUNS",
-        ORANGE,
+        INK,
     );
     let sub_r = text_at(
         &p,
@@ -1893,7 +1929,7 @@ pub fn runs(app: &mut App, ui: &mut Ui, body: Rect) {
                         pos2(c_kind, cy),
                         Align2::LEFT_CENTER,
                         k,
-                        bf(13.5),
+                        bf(13.0),
                         kc,
                         100.0,
                     );
@@ -2420,5 +2456,156 @@ mod tests {
 
         // Short strings stay intact.
         assert_eq!(truncate_chars("short", 28), "short");
+    }
+
+    #[test]
+    fn f1_hero_tiles_fit_at_1180x720_with_minimum_12px_typography() {
+        struct PlacedText {
+            text: String,
+            rect: Rect,
+            min_font: f32,
+            elided: bool,
+        }
+        fn walk(shape: &egui::Shape, out: &mut Vec<PlacedText>) {
+            match shape {
+                egui::Shape::Text(ts) => {
+                    let min_font = ts
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .map(|s| s.format.font_id.size)
+                        .fold(f32::INFINITY, f32::min);
+                    let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                    let rendered: String = ts.galley.rows.iter().map(|r| r.text()).collect();
+                    let elided = rendered.contains('…') && !ts.galley.job.text.contains('…');
+                    out.push(PlacedText {
+                        text: ts.galley.job.text.clone(),
+                        rect,
+                        min_font,
+                        elided,
+                    });
+                }
+                egui::Shape::Vec(children) => {
+                    for ch in children {
+                        walk(ch, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Build a Dungeon Slice variant (no M+ Route stage) so F10/F11 are explicitly guarded.
+        let mut slice_app = populated_app();
+        if let Some(ch) = slice_app.chars.first_mut() {
+            for r in &mut ch.runs {
+                let mut run = (**r).clone();
+                if let Some(p) = run.run.stages.remove(&Tag::Route) {
+                    run.run.stages.insert(Tag::Slice, p);
+                }
+                if let Some(b) = run.report.baselines.remove(&Tag::Route) {
+                    run.report.baselines.insert(Tag::Slice, b);
+                }
+                for row in &mut run.report.rows {
+                    if let Some(d) = row.deltas.remove(&Tag::Route) {
+                        row.deltas.insert(Tag::Slice, d);
+                    }
+                }
+                *r = Arc::new(run);
+            }
+        }
+
+        for (case_name, mut app, expect_slice) in [
+            ("route", populated_app(), false),
+            ("slice", slice_app, true),
+        ] {
+            app.set_focus(Focus::Both);
+            for (w, h) in [(1180.0, 720.0), (1366.0, 768.0), (1440.0, 900.0)] {
+                let ctx = egui::Context::default();
+                install(&ctx);
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    app.run_ui_for_test(ui);
+                });
+                // Clear textures_delta immediately so assertion failures print cleanly without aborting (F12).
+                out.textures_delta.clear();
+
+                let mut texts = Vec::new();
+                for cs in &out.shapes {
+                    walk(&cs.shape, &mut texts);
+                }
+                assert!(
+                    !texts.is_empty(),
+                    "expected rendered text shapes for {case_name} at {w}x{h}"
+                );
+
+                for t in &texts {
+                    assert!(
+                        t.min_font >= 12.0,
+                        "[{case_name} {w}x{h}] rendered text '{}' has sub-12px font size {:.2}px",
+                        t.text,
+                        t.min_font
+                    );
+                }
+
+                let tile_labels: Vec<&PlacedText> = texts
+                    .iter()
+                    .filter(|t| {
+                        matches!(
+                            t.text.as_str(),
+                            "1 TARGET"
+                                | "2 TARGET"
+                                | "3 TARGET"
+                                | "5 TARGET"
+                                | "8 TARGET"
+                                | "M+ ROUTE"
+                                | "SLICE"
+                        )
+                    })
+                    .collect();
+                let tile_errs: Vec<&PlacedText> = texts
+                    .iter()
+                    .filter(|t| t.text.starts_with('±') && t.text.contains('.'))
+                    .collect();
+                assert!(
+                    !tile_labels.is_empty(),
+                    "[{case_name} {w}x{h}] expected fight-style tile labels in Overview hero"
+                );
+                if expect_slice {
+                    assert!(
+                        tile_labels.iter().any(|t| t.text == "SLICE"),
+                        "[{case_name} {w}x{h}] expected concise 'SLICE' tile label for Dungeon Slice"
+                    );
+                }
+                for lbl in &tile_labels {
+                    assert!(
+                        !lbl.elided,
+                        "[{case_name} {w}x{h}] tile label '{}' must not clip or elide",
+                        lbl.text
+                    );
+                    let pair = tile_errs
+                        .iter()
+                        .filter(|e| (e.rect.center().y - lbl.rect.center().y).abs() < 4.0)
+                        .filter(|e| {
+                            e.rect.left() > lbl.rect.left()
+                                && e.rect.left() - lbl.rect.left() < 146.0
+                        })
+                        .min_by(|a, b| a.rect.left().total_cmp(&b.rect.left()));
+                    if let Some(err) = pair {
+                        assert!(
+                            lbl.rect.right() <= err.rect.left() + 0.5,
+                            "[{case_name} {w}x{h}] tile label '{}' (right={:.1}) overlaps error '{}' (left={:.1})",
+                            lbl.text,
+                            lbl.rect.right(),
+                            err.text,
+                            err.rect.left()
+                        );
+                    }
+                }
+            }
+        }
     }
 }

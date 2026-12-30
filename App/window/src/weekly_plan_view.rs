@@ -189,11 +189,11 @@ fn draw_inline_error_card(ui: &mut Ui, err: &InlineError) -> bool {
             ui.vertical(|ui| {
                 ui.label(
                     egui::RichText::new(&err.message)
-                        .font(semi(13.5))
+                        .font(semi(13.0))
                         .color(LOSS),
                 );
                 if let Some(ref d) = err.details {
-                    ui.label(egui::RichText::new(d).font(mono(11.5)).color(INK2));
+                    ui.label(egui::RichText::new(d).font(mono(12.0)).color(INK2));
                 }
                 ui.add_space(4.0);
                 if ui.button("Dismiss").clicked() {
@@ -220,7 +220,7 @@ fn draw_amber_banner(
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.vertical(|ui| {
-                ui.label(egui::RichText::new(title).font(semi(13.5)).color(GOLD));
+                ui.label(egui::RichText::new(title).font(semi(13.0)).color(GOLD));
                 ui.label(egui::RichText::new(message).font(body(13.0)).color(INK2));
                 if let Some((btn_label, enabled)) = action {
                     ui.add_space(6.0);
@@ -228,7 +228,7 @@ fn draw_amber_banner(
                         .add_enabled(
                             enabled,
                             egui::Button::new(
-                                egui::RichText::new(btn_label).font(semi(12.5)).color(INK),
+                                egui::RichText::new(btn_label).font(semi(12.0)).color(INK),
                             ),
                         )
                         .clicked()
@@ -255,7 +255,7 @@ fn draw_info_banner(
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.vertical(|ui| {
-                ui.label(egui::RichText::new(title).font(semi(13.5)).color(ORANGE_HI));
+                ui.label(egui::RichText::new(title).font(semi(13.0)).color(ORANGE_HI));
                 ui.label(egui::RichText::new(message).font(body(13.0)).color(INK));
                 if let Some((btn_label, enabled)) = action {
                     ui.add_space(6.0);
@@ -263,7 +263,7 @@ fn draw_info_banner(
                         .add_enabled(
                             enabled,
                             egui::Button::new(
-                                egui::RichText::new(btn_label).font(semi(12.5)).color(INK),
+                                egui::RichText::new(btn_label).font(semi(12.0)).color(INK),
                             ),
                         )
                         .clicked()
@@ -292,14 +292,14 @@ fn draw_no_profile_state(app: &mut App, ui: &mut Ui) {
             egui::RichText::new(
                 "Type /simc in World of Warcraft (with Great Vault open if you want Vault choices parsed automatically), then paste it on the Sim & Import tab.",
             )
-            .font(body(13.5))
+            .font(body(13.0))
             .color(INK2),
         );
         ui.add_space(8.0);
         if ui
             .button(
                 egui::RichText::new("Open Sim & Import (Ctrl+6)")
-                    .font(semi(13.5))
+                    .font(semi(13.0))
                     .color(ORANGE_HI),
             )
             .clicked()
@@ -331,7 +331,7 @@ fn draw_header_card(app: &mut App, ui: &mut Ui, parsed: &ParsedSimc, char_key: &
             );
             ui.label(
                 egui::RichText::new(parsed.full_spec_display())
-                    .font(semi(13.5))
+                    .font(semi(13.0))
                     .color(INK2),
             );
             if let Some(ilvl) = parsed.avg_ilvl {
@@ -394,7 +394,7 @@ fn draw_header_card(app: &mut App, ui: &mut Ui, parsed: &ParsedSimc, char_key: &
                         "Loot Spec ({}):",
                         spec_display_name(&parsed.class_token, &eff_loot)
                     ))
-                    .font(semi(12.5))
+                    .font(semi(12.0))
                     .color(INK2),
                 );
             });
@@ -427,7 +427,7 @@ fn draw_vault_section(
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("1. GREAT VAULT")
-                    .font(display(13.5))
+                    .font(display(13.0))
                     .color(ORANGE),
             );
             ui.label(
@@ -452,7 +452,7 @@ fn draw_vault_section(
                         can_run,
                         egui::Button::new(
                             egui::RichText::new("Run Great Vault Sim")
-                                .font(semi(12.5))
+                                .font(semi(12.0))
                                 .color(INK),
                         ),
                     )
@@ -494,7 +494,7 @@ fn draw_vault_section(
             );
             ui.horizontal(|ui| {
                 if ui
-                    .button(egui::RichText::new("Parse Vault").font(semi(12.5)).color(INK))
+                    .button(egui::RichText::new("Parse Vault").font(semi(12.0)).color(INK))
                     .clicked()
                 {
                     let parsed_count = commit_manual_vault_draft(app, char_key);
@@ -528,7 +528,7 @@ fn draw_vault_section(
                     "Last Vault sim: {} · Focus: {}",
                     res.generated_at_ymd, res.focus
                 ))
-                .font(mono(11.5))
+                .font(mono(12.0))
                 .color(MUTED),
             );
 
@@ -562,12 +562,12 @@ fn draw_vault_section(
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     egui::RichText::new("VAULT WINNER")
-                                        .font(monob(11.5))
+                                        .font(monob(12.0))
                                         .color(ORANGE_HI),
                                 );
                                 ui.label(
                                     egui::RichText::new(&entry.label)
-                                        .font(semi(14.5))
+                                        .font(semi(14.0))
                                         .color(INK),
                                 );
                                 ui.label(
@@ -605,7 +605,7 @@ fn draw_vault_section(
                                 egui::RichText::new(
                                     "All Vault choices were legally simulated and none beat the 2σ sim-noise threshold.",
                                 )
-                                .font(body(12.5))
+                                .font(body(12.0))
                                 .color(INK2),
                             );
                         });
@@ -621,7 +621,7 @@ fn draw_vault_section(
                                 egui::RichText::new(
                                     "Inconclusive — Take Tokens suppressed because one or more choices were skipped",
                                 )
-                                .font(semi(13.5))
+                                .font(semi(13.0))
                                 .color(GOLD),
                             );
                         });
@@ -631,7 +631,7 @@ fn draw_vault_section(
                         egui::RichText::new(
                             "No Great Vault choices were simulated in the last run.",
                         )
-                        .font(body(12.5))
+                        .font(body(12.0))
                         .color(MUTED),
                     );
                 }
@@ -651,7 +651,7 @@ fn draw_vault_section(
                                 "Skipped Vault choices ({} — Take Tokens suppressed):",
                                 res.skipped_choices.len()
                             ))
-                            .font(semi(12.5))
+                            .font(semi(12.0))
                             .color(GOLD),
                         );
                         for sk in &res.skipped_choices {
@@ -677,10 +677,10 @@ fn draw_vault_section(
                     .striped(true)
                     .spacing([16.0, 4.0])
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new("CHOICE").font(semi(11.0)).color(MUTED));
-                        ui.label(egui::RichText::new("SLOT").font(semi(11.0)).color(MUTED));
-                        ui.label(egui::RichText::new("GAIN").font(semi(11.0)).color(MUTED));
-                        ui.label(egui::RichText::new("SIGNAL").font(semi(11.0)).color(MUTED));
+                        ui.label(egui::RichText::new("CHOICE").font(semi(12.0)).color(MUTED));
+                        ui.label(egui::RichText::new("SLOT").font(semi(12.0)).color(MUTED));
+                        ui.label(egui::RichText::new("GAIN").font(semi(12.0)).color(MUTED));
+                        ui.label(egui::RichText::new("SIGNAL").font(semi(12.0)).color(MUTED));
                         ui.end_row();
 
                         for e in &sorted {
@@ -713,7 +713,7 @@ fn draw_vault_section(
                                 )
                             };
                             ui.label(egui::RichText::new(dps_txt).font(monob(12.0)).color(dps_col));
-                            ui.label(egui::RichText::new(sig_txt).font(mono(11.5)).color(sig_col));
+                            ui.label(egui::RichText::new(sig_txt).font(mono(12.0)).color(sig_col));
                             ui.end_row();
                         }
                     });
@@ -763,7 +763,7 @@ fn draw_mplus_section(
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("2. MYTHIC+ DUNGEON EXPECTED VALUE")
-                    .font(display(13.5))
+                    .font(display(13.0))
                     .color(ORANGE),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -773,7 +773,7 @@ fn draw_mplus_section(
                         can_run,
                         egui::Button::new(
                             egui::RichText::new("Run Droptimizer")
-                                .font(semi(12.5))
+                                .font(semi(12.0))
                                 .color(INK),
                         ),
                     )
@@ -809,14 +809,14 @@ fn draw_mplus_section(
             MplusPlanResult::NoDroptimizerRun => {
                 ui.label(
                     egui::RichText::new("No M+ Droptimizer run yet for this character and focus.")
-                        .font(semi(13.5))
+                        .font(semi(13.0))
                         .color(INK2),
                 );
                 ui.label(
                     egui::RichText::new(
                         "Click Run Droptimizer above to simulate all active Season 2 Mythic+ drops under your effective loot spec.",
                     )
-                    .font(body(12.5))
+                    .font(body(12.0))
                     .color(MUTED),
                 );
             }
@@ -824,13 +824,13 @@ fn draw_mplus_section(
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(format!("Run: {}", plan.run_id))
-                            .font(mono(11.5))
+                            .font(mono(12.0))
                             .color(INK2),
                     );
                     if let Some(ilvl) = plan.drop_ilvl {
                         ui.label(
                             egui::RichText::new(format!("Drop ilvl {ilvl}"))
-                                .font(monob(11.5))
+                                .font(monob(12.0))
                                 .color(INFO),
                         );
                     }
@@ -840,14 +840,14 @@ fn draw_mplus_section(
                                 "Simmed spec: {}",
                                 spec_display_name(&parsed.class_token, sspec)
                             ))
-                            .font(mono(11.5))
+                            .font(mono(12.0))
                             .color(INK2),
                         );
                     }
                     if plan.mode == MplusRankingMode::TopGainFallback {
                         ui.label(
                             egui::RichText::new("Mode: Top Gain fallback")
-                                .font(monob(11.5))
+                                .font(monob(12.0))
                                 .color(GOLD),
                         );
                     }
@@ -881,7 +881,7 @@ fn draw_mplus_section(
                     egui::RichText::new(
                         "Assumes 2 drops per 5-player timed key (0.40 drop chance per player; Any-Upgrade % <= 40.0%). Only real gains above 2σ sim noise count toward EV.",
                     )
-                    .font(body(11.5))
+                    .font(body(12.0))
                     .color(MUTED),
                 );
                 ui.add_space(4.0);
@@ -891,16 +891,16 @@ fn draw_mplus_section(
                     .striped(true)
                     .spacing([14.0, 4.0])
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new("DUNGEON").font(semi(11.0)).color(MUTED));
-                        ui.label(egui::RichText::new("EV / RUN").font(semi(11.0)).color(MUTED));
+                        ui.label(egui::RichText::new("DUNGEON").font(semi(12.0)).color(MUTED));
+                        ui.label(egui::RichText::new("EV / RUN").font(semi(12.0)).color(MUTED));
                         ui.label(
                             egui::RichText::new("ANY-UPGRADE %")
-                                .font(semi(11.0))
+                                .font(semi(12.0))
                                 .color(MUTED),
                         );
-                        ui.label(egui::RichText::new("TOP GAIN").font(semi(11.0)).color(MUTED));
-                        ui.label(egui::RichText::new("POOL").font(semi(11.0)).color(MUTED));
-                        ui.label(egui::RichText::new("STATUS").font(semi(11.0)).color(MUTED));
+                        ui.label(egui::RichText::new("TOP GAIN").font(semi(12.0)).color(MUTED));
+                        ui.label(egui::RichText::new("POOL").font(semi(12.0)).color(MUTED));
+                        ui.label(egui::RichText::new("STATUS").font(semi(12.0)).color(MUTED));
                         ui.end_row();
 
                         for d in &plan.dungeons {
@@ -951,7 +951,7 @@ fn draw_mplus_section(
                             };
                             ui.label(
                                 egui::RichText::new(d.status.label())
-                                    .font(mono(11.5))
+                                    .font(mono(12.0))
                                     .color(st_col),
                             );
                             ui.end_row();
@@ -981,7 +981,7 @@ fn draw_crest_section(
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("3. MISTCREST UPGRADES (+1 RANK)")
-                    .font(display(13.5))
+                    .font(display(13.0))
                     .color(ORANGE),
             );
             let source_badge = if is_override {
@@ -993,7 +993,7 @@ fn draw_crest_section(
             };
             ui.label(
                 egui::RichText::new(source_badge.0)
-                    .font(monob(11.5))
+                    .font(monob(12.0))
                     .color(source_badge.1),
             );
             if is_override && ui.small_button("Reset to /simc").clicked() {
@@ -1013,7 +1013,7 @@ fn draw_crest_section(
                         can_run,
                         egui::Button::new(
                             egui::RichText::new("Run Crest Upgrade Sim")
-                                .font(semi(12.5))
+                                .font(semi(12.0))
                                 .color(INK),
                         ),
                     )
@@ -1065,7 +1065,7 @@ fn draw_crest_section(
             egui::RichText::new(
                 "Flat 20 Mistcrests per +1 rank used as a conservative upper bound (high-watermark discounted slots may cost less in-game). Evaluates +1 rank per equipped combat slot (max 16 profilesets).",
             )
-            .font(body(11.5))
+            .font(body(12.0))
             .color(MUTED),
         );
 
@@ -1076,7 +1076,7 @@ fn draw_crest_section(
                     "Last Crest sim: {} · Focus: {}",
                     res.generated_at_ymd, res.focus
                 ))
-                .font(mono(11.5))
+                .font(mono(12.0))
                 .color(MUTED),
             );
 
@@ -1101,7 +1101,7 @@ fn draw_crest_section(
                     egui::RichText::new(
                         "All equipped combat slots are max rank (6/6) or non-upgradeable.",
                     )
-                    .font(body(12.5))
+                    .font(body(12.0))
                     .color(MUTED),
                 );
             } else {
@@ -1110,15 +1110,15 @@ fn draw_crest_section(
                     .striped(true)
                     .spacing([14.0, 4.0])
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new("UPGRADE").font(semi(11.0)).color(MUTED));
+                        ui.label(egui::RichText::new("UPGRADE").font(semi(12.0)).color(MUTED));
                         ui.label(
                             egui::RichText::new("REAL DPS / 20")
-                                .font(semi(11.0))
+                                .font(semi(12.0))
                                 .color(MUTED),
                         );
-                        ui.label(egui::RichText::new("GAIN").font(semi(11.0)).color(MUTED));
-                        ui.label(egui::RichText::new("COST").font(semi(11.0)).color(MUTED));
-                        ui.label(egui::RichText::new("STATUS").font(semi(11.0)).color(MUTED));
+                        ui.label(egui::RichText::new("GAIN").font(semi(12.0)).color(MUTED));
+                        ui.label(egui::RichText::new("COST").font(semi(12.0)).color(MUTED));
+                        ui.label(egui::RichText::new("STATUS").font(semi(12.0)).color(MUTED));
                         ui.end_row();
 
                         for row in &plan.rows {
@@ -1173,7 +1173,7 @@ fn draw_crest_section(
                                     ("No upgrade".to_string(), LOSS)
                                 }
                             };
-                            ui.label(egui::RichText::new(st_txt).font(monob(11.5)).color(st_col));
+                            ui.label(egui::RichText::new(st_txt).font(monob(12.0)).color(st_col));
                             ui.end_row();
                         }
                     });
@@ -1189,7 +1189,7 @@ fn draw_crest_section(
                         rem.get(CURRENCY_HERO_MISTCREST).unwrap_or(0),
                         rem.get(CURRENCY_MYTH_MISTCREST).unwrap_or(0),
                     ))
-                    .font(mono(11.5))
+                    .font(mono(12.0))
                     .color(INK2),
                 );
             }
@@ -1199,7 +1199,7 @@ fn draw_crest_section(
                 egui::RichText::new(
                     "Run Crest Upgrade Sim to rank equipped slots by real DPS per 20 Mistcrests.",
                 )
-                .font(body(12.5))
+                .font(body(12.0))
                 .color(MUTED),
             );
         }

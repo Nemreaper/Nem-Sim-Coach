@@ -209,7 +209,7 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         ui.label(
                             RichText::new(updater::copy::version_available(release.version))
-                                .font(semi(13.5))
+                                .font(semi(13.0))
                                 .color(INK),
                         );
                         Frame::new()
@@ -257,7 +257,7 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         if !release.summary.is_empty() {
-                            ui.label(RichText::new(&release.summary).font(body(12.5)).color(INK2));
+                            ui.label(RichText::new(&release.summary).font(body(12.0)).color(INK2));
                         }
                         if info_link_btn(ui, updater::copy::LINK_RELEASE_NOTES).clicked() {
                             app.open_github_release(ui, Some(&release.release_notes_url));
@@ -325,7 +325,7 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                         } else {
                             format!("Downloading {}…", release.tag)
                         };
-                        ui.label(RichText::new(title).font(semi(13.5)).color(INK));
+                        ui.label(RichText::new(title).font(semi(13.0)).color(INK));
                         if !cancelling {
                             ui.label(
                                 RichText::new(progress.format_label())
@@ -368,7 +368,7 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                         status_dot(ui, ORANGE);
                         ui.label(
                             RichText::new(updater::copy::STATUS_VERIFYING)
-                                .font(semi(13.5))
+                                .font(semi(13.0))
                                 .color(INK),
                         );
                         ui.label(RichText::new(&release.tag).font(mono(12.0)).color(INK2));
@@ -392,7 +392,7 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                         status_dot(ui, WIN);
                         ui.label(
                             RichText::new(updater::copy::ready_to_install(&release.tag))
-                                .font(semi(13.5))
+                                .font(semi(13.0))
                                 .color(INK),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -441,7 +441,7 @@ pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
                         status_dot(ui, ORANGE);
                         ui.label(
                             RichText::new(updater::copy::STATUS_INSTALLING)
-                                .font(semi(13.5))
+                                .font(semi(13.0))
                                 .color(INK),
                         );
                         ui.label(
@@ -562,7 +562,7 @@ pub fn draw_setup_banner(app: &mut App, ui: &mut Ui) -> f32 {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             status_dot(ui, GOLD);
-            ui.label(RichText::new(msg).font(semi(13.5)).color(INK));
+            ui.label(RichText::new(msg).font(semi(13.0)).color(INK));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if secondary_btn(ui, "Dismiss").clicked() {
                     app.dismiss_setup_banner();
@@ -662,7 +662,7 @@ fn draw_engine_setup_card(app: &mut App, ui: &mut Ui) {
                 status_dot(ui, simc_col);
                 ui.label(
                     RichText::new("SimulationCraft (simc)")
-                        .font(semi(13.5))
+                        .font(semi(13.0))
                         .color(INK),
                 );
                 ui.label(
@@ -676,7 +676,7 @@ fn draw_engine_setup_card(app: &mut App, ui: &mut Ui) {
                 status_dot(ui, rb_col);
                 ui.label(
                     RichText::new("Raidbots Item Data")
-                        .font(semi(13.5))
+                        .font(semi(13.0))
                         .color(INK),
                 );
                 let rb_meta = match &data_state {
@@ -741,7 +741,7 @@ fn draw_engine_setup_card(app: &mut App, ui: &mut Ui) {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(copy::ATTRIBUTION_NOTE)
-                    .font(body(11.5))
+                    .font(body(12.0))
                     .color(MUTED),
             );
 
@@ -778,7 +778,7 @@ fn draw_app_update_footer_row(app: &mut App, ui: &mut Ui) {
             UpdatePhase::Checking { .. } => {
                 ui.label(
                     RichText::new(updater::copy::STATUS_CHECKING)
-                        .font(body(12.5))
+                        .font(body(12.0))
                         .color(ORANGE),
                 );
             }
@@ -786,7 +786,7 @@ fn draw_app_update_footer_row(app: &mut App, ui: &mut Ui) {
                 status_dot(ui, WIN);
                 ui.label(
                     RichText::new(updater::copy::up_to_date(version))
-                        .font(body(12.5))
+                        .font(body(12.0))
                         .color(INK2),
                 );
             }
@@ -794,7 +794,7 @@ fn draw_app_update_footer_row(app: &mut App, ui: &mut Ui) {
                 status_dot(ui, ORANGE);
                 ui.label(
                     RichText::new(updater::copy::version_available(r.version))
-                        .font(semi(12.5))
+                        .font(semi(12.0))
                         .color(ORANGE_HI),
                 );
             }
@@ -806,7 +806,7 @@ fn draw_app_update_footer_row(app: &mut App, ui: &mut Ui) {
                         release.tag,
                         progress.format_label()
                     ))
-                    .font(body(12.5))
+                    .font(body(12.0))
                     .color(ORANGE),
                 );
             }
@@ -814,7 +814,7 @@ fn draw_app_update_footer_row(app: &mut App, ui: &mut Ui) {
                 status_dot(ui, ORANGE);
                 ui.label(
                     RichText::new(updater::copy::STATUS_VERIFYING)
-                        .font(body(12.5))
+                        .font(body(12.0))
                         .color(ORANGE),
                 );
             }
@@ -822,7 +822,7 @@ fn draw_app_update_footer_row(app: &mut App, ui: &mut Ui) {
                 status_dot(ui, WIN);
                 ui.label(
                     RichText::new(format!("{} ready to install", release.tag))
-                        .font(semi(12.5))
+                        .font(semi(12.0))
                         .color(WIN),
                 );
             }
@@ -830,7 +830,7 @@ fn draw_app_update_footer_row(app: &mut App, ui: &mut Ui) {
                 status_dot(ui, ORANGE);
                 ui.label(
                     RichText::new(updater::copy::STATUS_INSTALLING)
-                        .font(body(12.5))
+                        .font(body(12.0))
                         .color(ORANGE),
                 );
             }
@@ -878,7 +878,7 @@ fn draw_simc_setup_row(app: &mut App, ui: &mut Ui, state: &SimcState, min_h: f32
                 status_dot(ui, dot_col);
                 ui.label(
                     RichText::new("SimulationCraft (simc)")
-                        .font(semi(13.5))
+                        .font(semi(13.0))
                         .color(INK),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -898,7 +898,7 @@ fn draw_simc_setup_row(app: &mut App, ui: &mut Ui, state: &SimcState, min_h: f32
                     ui.add_space(3.0);
                     ui.label(
                         RichText::new(format!("{prefix} · {}", path.display()))
-                            .font(mono(11.5))
+                            .font(mono(12.0))
                             .color(INK2),
                     );
                 }
@@ -909,7 +909,7 @@ fn draw_simc_setup_row(app: &mut App, ui: &mut Ui, state: &SimcState, min_h: f32
                             "Detected candidate · {} — click Verify & Use to confirm",
                             path.display()
                         ))
-                        .font(mono(11.5))
+                        .font(mono(12.0))
                         .color(GOLD),
                     );
                 }
@@ -919,7 +919,7 @@ fn draw_simc_setup_row(app: &mut App, ui: &mut Ui, state: &SimcState, min_h: f32
                         Some(custom) => format!("Saved path not found: {}", custom.display()),
                         None => "Install from simulationcraft.org or browse to simc".to_string(),
                     };
-                    ui.label(RichText::new(sub).font(mono(11.5)).color(
+                    ui.label(RichText::new(sub).font(mono(12.0)).color(
                         if app.settings.custom_simc_path.is_some() {
                             GOLD
                         } else {
@@ -931,7 +931,7 @@ fn draw_simc_setup_row(app: &mut App, ui: &mut Ui, state: &SimcState, min_h: f32
                     ui.add_space(3.0);
                     ui.label(
                         RichText::new("Scanning standard local paths…")
-                            .font(mono(11.5))
+                            .font(mono(12.0))
                             .color(MUTED),
                     );
                 }
@@ -992,7 +992,7 @@ fn draw_raidbots_setup_row(app: &mut App, ui: &mut Ui, state: &DataState, min_h:
                 status_dot(ui, dot_col);
                 ui.label(
                     RichText::new("Raidbots Item Data")
-                        .font(semi(13.5))
+                        .font(semi(13.0))
                         .color(INK),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1005,7 +1005,7 @@ fn draw_raidbots_setup_row(app: &mut App, ui: &mut Ui, state: &DataState, min_h:
                 Some(d) => format!("rb_equippable-items.json, rb_instances.json · Updated {d}"),
                 None => "rb_equippable-items.json, rb_instances.json".to_string(),
             };
-            ui.label(RichText::new(sub).font(mono(11.5)).color(
+            ui.label(RichText::new(sub).font(mono(12.0)).color(
                 if matches!(state, DataState::Ready(_)) {
                     INK2
                 } else {
@@ -1098,7 +1098,7 @@ fn draw_workspace_card(app: &mut App, ui: &mut Ui, compact_h: bool) {
                         for (t, lbl) in tabs {
                             let active = app.sim_ui.input_tab == t;
                             let btn = egui::Button::new(
-                                RichText::new(lbl).font(semi(13.5)).color(if active {
+                                RichText::new(lbl).font(semi(13.0)).color(if active {
                                     BG
                                 } else {
                                     INK2
@@ -1133,7 +1133,7 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Paste /simc output from the SimulationCraft WoW addon")
-                .font(semi(13.5))
+                .font(semi(13.0))
                 .color(INK),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1193,11 +1193,11 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
                         app.sim_ui.reject_oversized_simc_text(actual);
                     }
                     let edit = egui::TextEdit::multiline(&mut app.sim_ui.simc_text)
-                        .font(mono(12.5))
+                        .font(mono(12.0))
                         .text_color(INK)
                         .hint_text(
                             RichText::new(copy::SIMC_PLACEHOLDER)
-                                .font(mono(12.5))
+                                .font(mono(12.0))
                                 .color(MUTED),
                         )
                         .frame(Frame::NONE)
@@ -1256,7 +1256,7 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new(&message).font(body(12.5)).color(INK));
+                            ui.label(RichText::new(&message).font(body(12.0)).color(INK));
                         });
                     blocked_healer_msg = Some(message);
                 }
@@ -1272,7 +1272,7 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 status_dot(ui, GOLD);
-                                ui.label(RichText::new(headline).font(semi(12.5)).color(GOLD));
+                                ui.label(RichText::new(headline).font(semi(12.0)).color(GOLD));
                                 ui.label(RichText::new("·").color(MUTED));
                                 ui.label(RichText::new(detail).font(body(12.0)).color(INK2));
                             });
@@ -1288,7 +1288,7 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
                 .corner_radius(CornerRadius::same(5))
                 .inner_margin(Margin::symmetric(10, 5))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(msg).font(body(12.5)).color(GOLD));
+                    ui.label(RichText::new(msg).font(body(12.0)).color(GOLD));
                 });
         }
         None => {}
@@ -1300,10 +1300,10 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
     // Row A — Sim Type
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-        ui.label(RichText::new("SIM TYPE").font(semi(11.5)).color(MUTED));
+        ui.label(RichText::new("SIM TYPE").font(semi(12.0)).color(MUTED));
         for st in SimType::ALL {
             let on = app.sim_ui.sim_type == st;
-            let btn = egui::Button::new(RichText::new(st.label()).font(semi(12.5)).color(if on {
+            let btn = egui::Button::new(RichText::new(st.label()).font(semi(12.0)).color(if on {
                 BG
             } else {
                 INK2
@@ -1333,7 +1333,7 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            ui.label(RichText::new("DROP TRACK").font(semi(11.5)).color(MUTED));
+            ui.label(RichText::new("DROP TRACK").font(semi(12.0)).color(MUTED));
             for track in DropTrack::PRESETS {
                 let on = app.sim_ui.drop_track == track;
                 let lbl = format!("{} ({})", track.label(), track.default_ilvl());
@@ -1370,7 +1370,7 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
     // Row B — Fight Stages + Presets
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        ui.label(RichText::new("STAGES").font(semi(11.5)).color(MUTED));
+        ui.label(RichText::new("STAGES").font(semi(12.0)).color(MUTED));
 
         let presets: [(&str, &[Tag]); 3] = [
             ("M+ + Raid (Default)", &[Tag::T1, Tag::T5, Tag::Route]),
@@ -1418,7 +1418,7 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
         ];
         for (tag, label) in stage_defs {
             let on = app.sim_ui.stages.contains(&tag);
-            let btn = egui::Button::new(RichText::new(label).font(semi(12.5)).color(if on {
+            let btn = egui::Button::new(RichText::new(label).font(semi(12.0)).color(if on {
                 INK
             } else {
                 MUTED
@@ -1451,7 +1451,7 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
             RichText::new(
                 "Demon Hunter M+ sims run as M+ Route (DungeonRoute) because SimulationCraft marks DungeonSlice inaccurate for Demon Hunters.",
             )
-            .font(body(11.5))
+            .font(body(12.0))
             .color(GOLD),
         );
     }
@@ -1511,7 +1511,7 @@ fn draw_local_sim_tab(app: &mut App, ui: &mut Ui, compact_h: bool) {
                         "Runs locally on your CPU · {stage_n} stage{} selected",
                         if stage_n == 1 { "" } else { "s" }
                     ))
-                    .font(body(12.5))
+                    .font(body(12.0))
                     .color(MUTED),
                 );
             });
@@ -1561,7 +1561,7 @@ fn draw_sim_progress_strip(app: &mut App, ui: &mut Ui) {
                     let bar_w = (ui.available_width() - 96.0).max(160.0);
                     ui.vertical(|ui| {
                         ui.set_width(bar_w);
-                        ui.label(RichText::new(status_line).font(mono(12.5)).color(INK));
+                        ui.label(RichText::new(status_line).font(mono(12.0)).color(INK));
                         ui.add_space(5.0);
                         draw_progress_bar(ui, bar_w, 8.0, frac);
                     });
@@ -1587,7 +1587,7 @@ fn draw_sim_progress_strip(app: &mut App, ui: &mut Ui) {
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(log_tail.join("\n"))
-                                        .font(mono(11.0))
+                                        .font(mono(12.0))
                                         .color(INK2),
                                 );
                             });
@@ -1607,7 +1607,7 @@ fn draw_sim_progress_strip(app: &mut App, ui: &mut Ui) {
 fn draw_import_raidbots_tab(app: &mut App, ui: &mut Ui) {
     ui.label(
         RichText::new("Raidbots report URL")
-            .font(semi(13.5))
+            .font(semi(13.0))
             .color(INK),
     );
     ui.add_space(6.0);
@@ -1650,7 +1650,7 @@ fn draw_import_raidbots_tab(app: &mut App, ui: &mut Ui) {
         } else {
             copy::BTN_IMPORT_REPORT
         };
-        let btn = egui::Button::new(RichText::new(lbl).font(semi(13.5)).color(if !fetching {
+        let btn = egui::Button::new(RichText::new(lbl).font(semi(13.0)).color(if !fetching {
             BG
         } else {
             INK2
@@ -1737,7 +1737,7 @@ fn draw_inline_error(app: &mut App, ui: &mut Ui, err: &InlineError, is_setup: bo
                     .id_salt("err_details_scroll")
                     .max_height(100.0)
                     .show(ui, |ui| {
-                        ui.label(RichText::new(details).font(mono(11.0)).color(INK2));
+                        ui.label(RichText::new(details).font(mono(12.0)).color(INK2));
                     });
             }
             ui.add_space(6.0);
@@ -1826,7 +1826,7 @@ fn status_pill(ui: &mut Ui, text: &str, color: Color32) {
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).font(monob(11.0)).color(color));
+            ui.label(RichText::new(text).font(monob(12.0)).color(color));
         });
 }
 
@@ -1916,7 +1916,7 @@ fn secondary_btn(ui: &mut Ui, text: &str) -> egui::Response {
 }
 
 fn secondary_btn_enabled(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(text).font(semi(12.5)).color(if enabled {
+    let btn = egui::Button::new(RichText::new(text).font(semi(12.0)).color(if enabled {
         INK
     } else {
         MUTED
@@ -1934,7 +1934,7 @@ fn subtle_outline_btn(ui: &mut Ui, text: &str) -> egui::Response {
 }
 
 fn subtle_outline_btn_enabled(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(text).font(body(12.5)).color(if enabled {
+    let btn = egui::Button::new(RichText::new(text).font(body(12.0)).color(if enabled {
         INK2
     } else {
         MUTED
@@ -1948,7 +1948,7 @@ fn subtle_outline_btn_enabled(ui: &mut Ui, text: &str, enabled: bool) -> egui::R
 }
 
 fn cancel_btn(ui: &mut Ui, text: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(text).font(semi(12.5)).color(LOSS))
+    let btn = egui::Button::new(RichText::new(text).font(semi(12.0)).color(LOSS))
         .fill(SURFACE2)
         .stroke(Stroke::new(1.0, BORDER_HI))
         .corner_radius(CornerRadius::same(4))
@@ -1957,14 +1957,14 @@ fn cancel_btn(ui: &mut Ui, text: &str) -> egui::Response {
 }
 
 fn subtle_link_btn(ui: &mut Ui, text: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(text).font(body(12.5)).color(MUTED))
+    let btn = egui::Button::new(RichText::new(text).font(body(12.0)).color(MUTED))
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::NONE);
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn info_link_btn(ui: &mut Ui, text: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(text).font(semi(12.5)).color(INFO))
+    let btn = egui::Button::new(RichText::new(text).font(semi(12.0)).color(INFO))
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::NONE);
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)

@@ -14,7 +14,7 @@ use crate::self_update::{
 };
 use crate::sim_runner::{self, SimJobHandle, SimMsg, SimRequest, WeeklyPlanSimRequest};
 use crate::sim_view::{DownloadProgress, ErrorKind, InlineError, SimProgress, SimUiState};
-use crate::theme::{GOLD, INFO, INK, INK2, LOSS, MUTED, WIN, class_color};
+use crate::theme::{GOLD, INFO, INK, INK2, LOSS, MUTED, WIN, readable_class_color};
 use crate::updater::{self, UpdateErrorKind, UpdatePhase, UpdaterController};
 use eframe::egui::{self, Color32};
 use engine::items::SourceKind;
@@ -1958,7 +1958,7 @@ pub fn row_tag(r: &Row) -> (&'static str, Color32, bool) {
     match r.origin {
         Origin::Owned => ("IN BAGS", INFO, false),
         Origin::Drop => match r.info.as_ref().map(|i| i.kind) {
-            Some(SourceKind::Raid) => ("RAID", GOLD, false),
+            Some(SourceKind::Raid) => ("RAID", INK2, false),
             Some(SourceKind::Delves) => ("DELVES", INK2, false),
             _ => ("DROP", INK2, false),
         },
@@ -1974,7 +1974,7 @@ pub fn row_tag(r: &Row) -> (&'static str, Color32, bool) {
 /// Class color from SimC's spec text, e.g. "Subtlety Rogue".
 pub fn spec_color(spec: &str) -> Color32 {
     engine::wow::class_from_spec_text(spec)
-        .map(|c| class_color(c.display))
+        .map(|c| readable_class_color(c.display))
         .unwrap_or(INK)
 }
 

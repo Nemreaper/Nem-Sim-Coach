@@ -17,8 +17,43 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const RAIL_W: f32 = 316.0;
-pub const TOP_H: f32 = 60.0;
+pub const TOP_H: f32 = 52.0;
 pub const PAD: f32 = 20.0;
+pub const BRAND_ICON_SIZE: f32 = 28.0;
+
+/// Machined obsidian Emerald `Nem Sim Coach` app icon PNG embedded for the top-left brand lockup.
+pub(crate) const BRAND_ICON_PNG: &[u8] = include_bytes!("../assets/icon_256.png");
+
+/// Decodes the embedded Emerald `Nem Sim Coach` PNG into an egui `ColorImage`.
+pub(crate) fn brand_icon_image() -> egui::ColorImage {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(BRAND_ICON_PNG));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec
+        .read_info()
+        .expect("embedded icon_256.png must have a valid PNG header");
+    let buf_size = reader
+        .output_buffer_size()
+        .expect("embedded icon_256.png must report a valid buffer size");
+    let mut buf = vec![0u8; buf_size];
+    let info = reader
+        .next_frame(&mut buf)
+        .expect("embedded icon_256.png must decode cleanly");
+    let pixels = &buf[..info.buffer_size()];
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => pixels.to_vec(),
+        png::ColorType::Rgb => pixels
+            .chunks_exact(3)
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => pixels
+            .chunks_exact(2)
+            .flat_map(|c| [c[0], c[0], c[0], c[1]])
+            .collect(),
+        png::ColorType::Grayscale => pixels.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        other => panic!("unsupported icon_256.png color type: {other:?}"),
+    };
+    egui::ColorImage::from_rgba_unmultiplied([info.width as usize, info.height as usize], &rgba)
+}
 
 struct Shot {
     path: PathBuf,
@@ -30,6 +65,7 @@ pub struct App {
     pub state: WorkspaceState,
     toast: Option<(String, f64, bool)>,
     shot: Option<Shot>,
+    brand_icon: Option<egui::TextureHandle>,
     frames: u64,
 }
 
@@ -55,13 +91,31 @@ impl App {
             requested: false,
             done: Arc::new(AtomicBool::new(false)),
         });
+        let brand_icon = Some(cc.egui_ctx.load_texture(
+            "nem-sim-coach-brand-icon",
+            brand_icon_image(),
+            egui::TextureOptions::LINEAR,
+        ));
         let state = WorkspaceState::start_desktop(&cc.egui_ctx, args);
         App {
             state,
             toast: None,
             shot,
+            brand_icon,
             frames: 0,
         }
+    }
+
+    fn ensure_brand_icon(&mut self, ctx: &egui::Context) -> egui::TextureId {
+        self.brand_icon
+            .get_or_insert_with(|| {
+                ctx.load_texture(
+                    "nem-sim-coach-brand-icon",
+                    brand_icon_image(),
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+            .id()
     }
 
     pub fn pick_existing_simc(&mut self, ui: &Ui) {
@@ -145,6 +199,7 @@ impl App {
             state,
             toast: None,
             shot: None,
+            brand_icon: None,
             frames: 0,
         }
     }
@@ -228,15 +283,18 @@ impl App {
             .frame(Frame::new().fill(BG))
             .show(ui, |ui| {
                 let full = ui.max_rect();
+                let top = Rect::from_min_size(full.min, vec2(full.width(), TOP_H));
+                at(ui, top, |ui| self.top_bar(ui, top));
                 let rail = Rect::from_min_max(
-                    pos2(full.right() - RAIL_W, full.top()),
+                    pos2(full.right() - RAIL_W, top.bottom()),
                     full.right_bottom(),
                 );
-                let main = Rect::from_min_max(full.min, pos2(rail.left(), full.bottom()));
+                let main = Rect::from_min_max(
+                    pos2(full.left(), top.bottom()),
+                    pos2(rail.left(), full.bottom()),
+                );
                 at(ui, rail, |ui| self.rail(ui, rail));
-                let top = Rect::from_min_size(main.min, vec2(main.width(), TOP_H));
-                at(ui, top, |ui| self.top_bar(ui, top));
-                let mut body_top = top.bottom();
+                let mut body_top = top.bottom() + 12.0;
                 if self.updater.drawer_open {
                     let drawer_bounds = Rect::from_min_max(
                         pos2(main.left() + PAD, body_top),
@@ -329,16 +387,46 @@ fn empty(ui: &mut Ui, r: Rect, title: &str, body: &str) {
 }
 
 fn body_font() -> egui::FontId {
-    body(14.5)
+    body(14.0)
 }
 
 impl App {
     fn top_bar(&mut self, ui: &mut Ui, r: Rect) {
+        let icon_tex_id = self.ensure_brand_icon(ui.ctx());
         let p = ui.painter().clone();
-        let y0 = r.top() + 14.0;
-        let compact = r.width() < 960.0;
+        p.rect_filled(r, 0.0, RAIL);
+        p.line_segment(
+            [
+                pos2(r.left(), r.bottom() - 0.5),
+                pos2(r.right(), r.bottom() - 0.5),
+            ],
+            Stroke::new(1.0, BORDER),
+        );
+        let cy = r.center().y;
+        let compact = r.width() < 1260.0;
 
-        // Pre-measure right-side controls so all 7 tabs adaptively fit with zero overlap at 1180x720.
+        // Top-left brand lockup: 28x28 Emerald PNG app icon + 16px Bold "Nem Sim Coach"
+        // ("Nem " in INK, "Sim Coach" in ORANGE with normal word spacing).
+        let icon_r = Rect::from_min_size(
+            pos2(r.left() + 16.0, cy - BRAND_ICON_SIZE / 2.0),
+            vec2(BRAND_ICON_SIZE, BRAND_ICON_SIZE),
+        );
+        p.image(
+            icon_tex_id,
+            icon_r,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        let mut title_x = icon_r.right() + 12.0;
+        for (word, col) in [("Nem ", INK), ("Sim Coach", ORANGE)] {
+            let g = p.layout_no_wrap(word.to_owned(), display(16.0), col);
+            let w = g.size().x;
+            p.galley(pos2(title_x, cy - g.size().y / 2.0), g, col);
+            title_x += w;
+        }
+        let tabs_left = title_x + 16.0;
+
+        // Pre-measure right-side utility controls so all 7 tabs fit cleanly with zero overlap at 1180x720.
         let engine_ok = self.simc_ready() && self.raidbots_files_ready();
         let status_label = if self.is_downloading() {
             "Sync…"
@@ -356,32 +444,68 @@ impl App {
         } else {
             GOLD
         };
-        let label_g = p.layout_no_wrap(status_label.to_owned(), monob(11.5), dot_col);
-        let pill_w = label_g.size().x + 26.0;
-        let pill_r =
-            Rect::from_min_size(pos2(r.right() - PAD - pill_w, y0 + 4.0), vec2(pill_w, 26.0));
+        let label_g = p.layout_no_wrap(status_label.to_owned(), semi(13.0), INK);
+        let pill_w = label_g.size().x + 28.0;
+        let pill_r = Rect::from_min_size(
+            pos2(r.right() - 16.0 - pill_w, cy - 16.0),
+            vec2(pill_w, 32.0),
+        );
         let items = ["M+", "Raid", "Both"];
-        let sw = segmented_width(&p, &items).max(144.0);
-        let sr = Rect::from_min_size(pos2(pill_r.left() - 10.0 - sw, y0 + 3.0), vec2(sw, 28.0));
+        let sw = segmented_width(&p, &items).max(148.0);
+        let sr = Rect::from_min_size(pos2(pill_r.left() - 10.0 - sw, cy - 16.0), vec2(sw, 32.0));
 
-        let avail_tabs_w = (sr.left() - (r.left() + PAD) - 8.0).max(200.0);
+        let update_pill = self.updater.top_bar_pill_text();
+        let rank_by_w = p
+            .layout_no_wrap("RANK BY".to_owned(), semi(12.0), MUTED)
+            .size()
+            .x;
+        let up_pill_w = update_pill
+            .as_ref()
+            .map(|t| p.layout_no_wrap(t.clone(), semi(12.0), ORANGE_HI).size().x + 28.0);
+        let right_reserved = match up_pill_w {
+            Some(uw) => sr.left() - uw - 12.0,
+            None => sr.left() - 8.0,
+        };
+
+        // Primary navigation tabs inside canonical 38px #090909 well (8px radius, 3px pad) + 32px tabs.
         let raw_widths: Vec<f32> = Tab::ALL
             .into_iter()
             .map(|t| tab_width(&p, t.label()))
             .collect();
-        let raw_total: f32 =
-            raw_widths.iter().sum::<f32>() + (Tab::ALL.len().saturating_sub(1) as f32) * 2.0;
-        let tab_scale = if raw_total > avail_tabs_w {
-            (avail_tabs_w - (Tab::ALL.len().saturating_sub(1) as f32) * 2.0)
+        let tab_gap = 2.0;
+        let pill_pad = 3.0;
+        let raw_inner: f32 =
+            raw_widths.iter().sum::<f32>() + (Tab::ALL.len().saturating_sub(1) as f32) * tab_gap;
+        let max_pill_w = (right_reserved - tabs_left - 8.0).max(200.0);
+        let avail_inner_w = (max_pill_w - 2.0 * pill_pad).max(194.0);
+        let tab_scale = if raw_inner > avail_inner_w {
+            (avail_inner_w - (Tab::ALL.len().saturating_sub(1) as f32) * tab_gap)
                 / raw_widths.iter().sum::<f32>()
         } else {
             1.0
         };
+        let tab_widths: Vec<f32> = raw_widths
+            .iter()
+            .map(|w| (w * tab_scale).floor().max(40.0))
+            .collect();
+        let tabs_inner_w: f32 =
+            tab_widths.iter().sum::<f32>() + (Tab::ALL.len().saturating_sub(1) as f32) * tab_gap;
+        let nav_pill_r = Rect::from_min_size(
+            pos2(tabs_left, cy - 19.0),
+            vec2(tabs_inner_w + 2.0 * pill_pad, 38.0),
+        );
+        p.rect_filled(nav_pill_r, 8.0, WELL);
+        p.rect_stroke(
+            nav_pill_r,
+            8.0,
+            Stroke::new(1.0, BORDER),
+            StrokeKind::Inside,
+        );
 
-        let mut x = r.left() + PAD;
+        let mut x = nav_pill_r.left() + pill_pad;
         for (idx, t) in Tab::ALL.into_iter().enumerate() {
-            let w = (raw_widths[idx] * tab_scale).floor().max(40.0);
-            let tr = Rect::from_min_size(pos2(x, y0), vec2(w, 34.0));
+            let w = tab_widths[idx];
+            let tr = Rect::from_min_size(pos2(x, nav_pill_r.top() + pill_pad), vec2(w, 32.0));
             let resp = tab(ui, tr, t.label(), self.tab == t, t.label()).on_hover_text(format!(
                 "{} (Ctrl+{})",
                 t.label(),
@@ -390,10 +514,10 @@ impl App {
             if resp.clicked() {
                 self.tab = t;
             }
-            x += w + 2.0;
+            x += w + tab_gap;
         }
 
-        // Rightmost: compact Engine Status Dot pill (green dot + "simc", orange "Sync…/Scan…", or amber "Setup").
+        // Rightmost utility ghost button: Engine status ("simc", "Sync…", "Scan…", or "Setup").
         let status_resp = ui
             .interact(
                 pill_r,
@@ -408,30 +532,37 @@ impl App {
             });
         p.rect_filled(
             pill_r,
-            4.0,
+            6.0,
             if status_resp.hovered() {
-                SURFACE2
+                SURFACE_HI
             } else {
-                WELL
+                egui::Color32::TRANSPARENT
             },
         );
         p.rect_stroke(
             pill_r,
-            4.0,
-            Stroke::new(1.0, dot_col.gamma_multiply(0.55)),
+            6.0,
+            Stroke::new(
+                1.0,
+                if status_resp.hovered() {
+                    BORDER_HI
+                } else {
+                    BORDER
+                },
+            ),
             StrokeKind::Inside,
         );
         if status_resp.has_focus() {
-            focus_ring(&p, pill_r, 4.0);
+            focus_ring(&p, pill_r, 6.0);
         }
-        p.circle_filled(pos2(pill_r.left() + 10.0, pill_r.center().y), 3.5, dot_col);
+        p.circle_filled(pos2(pill_r.left() + 11.0, pill_r.center().y), 3.5, dot_col);
         p.galley(
             pos2(
-                pill_r.left() + 18.0,
+                pill_r.left() + 20.0,
                 pill_r.center().y - label_g.size().y / 2.0,
             ),
             label_g,
-            dot_col,
+            if status_resp.hovered() { INK } else { INK2 },
         );
         if status_resp.clicked() {
             self.tab = Tab::Sim;
@@ -448,18 +579,10 @@ impl App {
         if let Some(i) = segmented(ui, sr, &items, on, "focus") {
             self.set_focus([Focus::MPlus, Focus::Raid, Focus::Both][i]);
         }
-        let update_pill = self.updater.top_bar_pill_text();
-        let rank_by_w = p
-            .layout_no_wrap("RANK BY".to_owned(), semi(12.0), INK2)
-            .size()
-            .x;
-        let up_pill_w = update_pill
-            .as_ref()
-            .map(|t| p.layout_no_wrap(t.clone(), semi(12.5), ORANGE_HI).size().x + 28.0);
         let show_rank_by = !compact
             && match up_pill_w {
-                Some(uw) => x + 8.0 + uw + 8.0 + rank_by_w + 10.0 <= sr.left(),
-                None => true,
+                Some(uw) => nav_pill_r.right() + 12.0 + uw + 8.0 + rank_by_w + 10.0 <= sr.left(),
+                None => nav_pill_r.right() + 12.0 + rank_by_w + 10.0 <= sr.left(),
             };
         let mut right_anchor = sr.left();
         if show_rank_by {
@@ -469,13 +592,14 @@ impl App {
                 Align2::RIGHT_CENTER,
                 "RANK BY",
                 semi(12.0),
-                INK2,
+                MUTED,
                 90.0,
             );
             right_anchor = lbl_r.left();
         }
         if let (Some(up_text), Some(uw)) = (update_pill, up_pill_w) {
-            let up_r = Rect::from_min_size(pos2(right_anchor - 8.0 - uw, y0 + 4.0), vec2(uw, 26.0));
+            let up_r =
+                Rect::from_min_size(pos2(right_anchor - 8.0 - uw, cy - 14.0), vec2(uw, 28.0));
             let up_resp = ui
                 .interact(
                     up_r,
@@ -485,14 +609,14 @@ impl App {
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text("View app update details");
             let fill = if up_resp.hovered() || self.updater.drawer_open {
-                SURFACE2
+                SURFACE_HI
             } else {
-                ORANGE_BG
+                egui::Color32::TRANSPARENT
             };
             let stroke_col = if up_resp.hovered() || self.updater.drawer_open {
                 ORANGE_HI
             } else {
-                ORANGE
+                ORANGE.gamma_multiply(0.7)
             };
             p.rect_filled(up_r, 5.0, fill);
             p.rect_stroke(up_r, 5.0, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
@@ -500,7 +624,7 @@ impl App {
                 focus_ring(&p, up_r, 5.0);
             }
             p.circle_filled(pos2(up_r.left() + 10.0, up_r.center().y), 3.5, ORANGE);
-            let g = p.layout_no_wrap(up_text, semi(12.5), ORANGE_HI);
+            let g = p.layout_no_wrap(up_text, semi(12.0), ORANGE_HI);
             p.galley(
                 pos2(up_r.left() + 18.0, up_r.center().y - g.size().y / 2.0),
                 g,
@@ -516,35 +640,11 @@ impl App {
         let p = ui.painter().clone();
         p.rect_filled(r, 0.0, RAIL);
         p.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0, BORDER));
-        let bx = r.left() + 20.0;
-        let bright = r.right() - 20.0;
-        // Brand row (pinned above scroll area).
-        mark(&p, pos2(bx + 11.0, r.top() + 29.0), 11.0);
-        p.galley(
-            pos2(bx + 30.0, r.top() + 20.0),
-            p.layout_job(job("SIM COACH", display(15.0), INK, 2.2)),
-            INK,
-        );
-        text_at(
-            &p,
-            pos2(bright, r.top() + 29.0),
-            Align2::RIGHT_CENTER,
-            env!("CARGO_PKG_VERSION"),
-            mono(11.5),
-            MUTED,
-            80.0,
-        );
-        let top_div = r.top() + 58.0;
-        p.line_segment(
-            [pos2(r.left(), top_div), pos2(r.right(), top_div)],
-            Stroke::new(1.0, BORDER),
-        );
         let Some((name, spec)) = self.cur().map(|c| (c.name(), c.spec())) else {
             return;
         };
 
-        let scroll_bounds =
-            Rect::from_min_max(pos2(r.left() + 1.0, top_div + 1.0), r.right_bottom());
+        let scroll_bounds = Rect::from_min_max(pos2(r.left() + 1.0, r.top()), r.right_bottom());
         let mut clicked_char: Option<usize> = None;
         let mut copied_ksl: Option<(String, usize)> = None;
         at(ui, scroll_bounds, |ui| {
@@ -589,7 +689,7 @@ impl App {
                         let mut j = egui::text::LayoutJob::single_section(
                             detail.clone(),
                             egui::TextFormat {
-                                font_id: body(13.5),
+                                font_id: body(13.0),
                                 color: INK2,
                                 ..Default::default()
                             },
@@ -618,7 +718,7 @@ impl App {
                             let mut j = egui::text::LayoutJob::single_section(
                                 e.clone(),
                                 egui::TextFormat {
-                                    font_id: body(12.5),
+                                    font_id: body(12.0),
                                     color: LOSS,
                                     ..Default::default()
                                 },
@@ -629,11 +729,17 @@ impl App {
                         .sum();
 
                     let note = if !self.status.is_empty() {
-                        self.status.clone()
+                        format!("{} · v{}", self.status, env!("CARGO_PKG_VERSION"))
                     } else if self.raidbots {
-                        "Item names and sources from Raidbots data and candidates.json.".to_string()
+                        format!(
+                            "Item names and sources from Raidbots data and candidates.json. · v{}",
+                            env!("CARGO_PKG_VERSION")
+                        )
                     } else {
-                        "Item names from candidates.json.".to_string()
+                        format!(
+                            "Item names from candidates.json. · v{}",
+                            env!("CARGO_PKG_VERSION")
+                        )
                     };
                     let note_galley = {
                         let mut j = egui::text::LayoutJob::single_section(
@@ -754,7 +860,7 @@ impl App {
                             .map(|b| {
                                 p.layout_no_wrap(
                                     format!("±{}", thousands(b.err)),
-                                    mono(11.5),
+                                    mono(12.0),
                                     MUTED,
                                 )
                                 .size()
@@ -778,7 +884,7 @@ impl App {
                                 pos2(right, y + 9.0),
                                 Align2::RIGHT_CENTER,
                                 &format!("±{}", thousands(b.err)),
-                                mono(11.5),
+                                mono(12.0),
                                 MUTED,
                                 max_err_w + 4.0,
                             );
@@ -800,26 +906,21 @@ impl App {
                         Stroke::new(1.0, BORDER),
                     );
 
-                    // KeystoneLoot box (symmetrical 12px horizontal insets inside card).
+                    // KeystoneLoot box (neutral SURFACE card with 1px BORDER; COPY STRING is sole solid ORANGE CTA).
                     y += 16.0;
                     let ksl = self.ksl();
                     let n_targets = ksl.as_ref().map(|k| k.1).unwrap_or(0);
                     let box_r = Rect::from_min_size(pos2(x - 6.0, y), vec2(w + 12.0, 128.0));
-                    p.rect_filled(box_r, 5.0, ORANGE_BG);
-                    p.rect_stroke(
-                        box_r,
-                        5.0,
-                        Stroke::new(1.0, ORANGE.gamma_multiply(0.55)),
-                        StrokeKind::Inside,
-                    );
+                    p.rect_filled(box_r, 10.0, SURFACE);
+                    p.rect_stroke(box_r, 10.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
                     let ksl_pad = 12.0;
                     let ksl_in_left = box_r.left() + ksl_pad;
                     let ksl_in_right = box_r.right() - ksl_pad;
                     let ksl_in_w = box_r.width() - 2.0 * ksl_pad;
                     p.galley(
                         pos2(ksl_in_left, y + 12.0),
-                        p.layout_job(job("KEYSTONELOOT", display(12.5), ORANGE, 1.6)),
-                        ORANGE,
+                        p.layout_job(job("KEYSTONELOOT", display(12.0), INK, 1.4)),
+                        INK,
                     );
                     text_at(
                         &p,
@@ -834,7 +935,7 @@ impl App {
                         100.0,
                     );
                     let btn =
-                        Rect::from_min_size(pos2(ksl_in_left, y + 38.0), vec2(ksl_in_w, 44.0));
+                        Rect::from_min_size(pos2(ksl_in_left, y + 38.0), vec2(ksl_in_w, 40.0));
                     let enabled = ksl.is_ok();
                     let resp = ui
                         .interact(btn, ui.scope_id().with("copy-ksl"), egui::Sense::click())
@@ -851,17 +952,17 @@ impl App {
                     } else {
                         ORANGE
                     };
-                    p.rect_filled(btn, 4.0, fill);
+                    p.rect_filled(btn, 6.0, fill);
                     if resp.has_focus() {
-                        focus_ring(&p, btn, 4.0);
+                        focus_ring(&p, btn, 6.0);
                     }
                     let lbl_g = p.layout_job(job(
                         if enabled { "COPY STRING" } else { "NO TARGETS" },
-                        display(14.5),
-                        if enabled { BG } else { MUTED },
-                        1.8,
+                        display(14.0),
+                        if enabled { WELL } else { MUTED },
+                        1.4,
                     ));
-                    p.galley(btn.center() - lbl_g.size() / 2.0, lbl_g, BG);
+                    p.galley(btn.center() - lbl_g.size() / 2.0, lbl_g, WELL);
                     let preview = match &ksl {
                         Ok((s, _)) => s.clone(),
                         Err(e) => e.clone(),
@@ -871,7 +972,7 @@ impl App {
                         pos2(ksl_in_left, y + 104.0),
                         Align2::LEFT_CENTER,
                         &preview,
-                        mono(11.5),
+                        mono(12.0),
                         INK2,
                         ksl_in_w,
                     );
@@ -888,7 +989,7 @@ impl App {
 
                     // Talents verdict (with run ID & date so separate-run provenance is explicit).
                     y += 16.0;
-                    heading(&p, pos2(x, y), "TALENTS", ORANGE);
+                    heading(&p, pos2(x, y), "TALENTS", INK);
                     y += 26.0;
                     if let Some(tr) = &tal_run {
                         text_at(
@@ -896,7 +997,7 @@ impl App {
                             pos2(x, y),
                             Align2::LEFT_TOP,
                             &format!("{} · {}", tr.run.id, ymd(tr.run.modified)),
-                            mono(11.5),
+                            mono(12.0),
                             MUTED,
                             w,
                         );
@@ -907,12 +1008,12 @@ impl App {
                         pos2(x, y),
                         Align2::LEFT_TOP,
                         &verdict,
-                        semi(14.5),
+                        semi(14.0),
                         INK,
                         w,
                     );
                     y += 22.0;
-                    let h = paragraph(&p, pos2(x, y), w, &[(&detail, body(13.5), INK2)]);
+                    let h = paragraph(&p, pos2(x, y), w, &[(&detail, body(13.0), INK2)]);
                     y += h + 16.0;
                     p.line_segment(
                         [pos2(canvas.left(), y), pos2(canvas.right(), y)],
@@ -921,7 +1022,7 @@ impl App {
 
                     // Active run.
                     y += 16.0;
-                    heading(&p, pos2(x, y), "ACTIVE RUN", ORANGE);
+                    heading(&p, pos2(x, y), "ACTIVE RUN", INK);
                     y += 26.0;
                     if let Some(g) = self.gear() {
                         let line =
@@ -946,14 +1047,14 @@ impl App {
                                 pos2(right, y),
                                 Align2::RIGHT_TOP,
                                 "done",
-                                semi(13.5),
+                                semi(13.0),
                                 WIN,
                                 50.0,
                             );
                             y += 24.0;
                         }
                         for e in &stage_errors {
-                            let h = paragraph(&p, pos2(x, y), w, &[(e, body(12.5), LOSS)]);
+                            let h = paragraph(&p, pos2(x, y), w, &[(e, body(12.0), LOSS)]);
                             y += h + 4.0;
                         }
                     }
@@ -1138,6 +1239,7 @@ mod layout_tests {
                 state: WorkspaceState::default(),
                 toast: None,
                 shot: None,
+                brand_icon: None,
                 frames: 0,
             }
         }
@@ -1478,5 +1580,68 @@ mod layout_tests {
             (40.0..=80.0).contains(&banner_h),
             "setup banner should return its unclipped measured height, got {banner_h:.1}px"
         );
+    }
+
+    #[test]
+    fn top_bar_chrome_is_52px_and_embeds_real_emerald_png_brand_icon() {
+        assert_eq!(TOP_H, 52.0, "Nem Desktop Suite top bar height must be 52px");
+        assert_eq!(
+            BRAND_ICON_SIZE, 28.0,
+            "Nem Desktop Suite top-left brand icon must be 28x28px"
+        );
+        assert!(
+            BRAND_ICON_PNG.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "embedded brand icon must be a real PNG asset"
+        );
+
+        let img = brand_icon_image();
+        assert_eq!(img.width(), 256);
+        assert_eq!(img.height(), 256);
+        assert!(
+            img.pixels().iter().any(|px| px.a() > 0),
+            "brand icon must contain visible pixels"
+        );
+        assert!(
+            img.pixels()
+                .iter()
+                .any(|px| px.g() > 140 && px.g() > px.r().saturating_add(40) && px.g() > px.b()),
+            "brand icon must contain Emerald accent pixels"
+        );
+
+        // Headless shell renders the 52px top bar with the embedded PNG icon and Nem Sim Coach title.
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut app = for_layout_test();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1180.0, 720.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.run_ui_for_test(ui);
+        });
+        assert!(
+            app.brand_icon.is_some(),
+            "top_bar must upload the real PNG brand icon texture"
+        );
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                egui::Shape::Vec(children) => {
+                    for ch in children {
+                        collect(ch, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            collect(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t == "Nem ") && texts.iter().any(|t| t == "Sim Coach"),
+            "top_bar must render the split 'Nem ' + 'Sim Coach' wordmark in the brand lockup"
+        );
+        out.textures_delta.clear();
     }
 }

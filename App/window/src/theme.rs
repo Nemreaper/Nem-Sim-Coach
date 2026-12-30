@@ -4,29 +4,35 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
-/// Nem Obsidian main canvas.
-pub const BG: Color32 = Color32::from_rgb(0x10, 0x13, 0x19);
-pub const SURFACE: Color32 = Color32::from_rgb(0x16, 0x1B, 0x23);
-pub const SURFACE2: Color32 = Color32::from_rgb(0x1D, 0x24, 0x30);
-pub const WELL: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x11);
+/// Nem-Obsidian neutral surface ladder (zero cool-navy drift).
+pub const WELL: Color32 = Color32::from_rgb(0x09, 0x09, 0x09);
+pub const BG: Color32 = Color32::from_rgb(0x0D, 0x0D, 0x0D);
 /// Top bar and rails.
-pub const RAIL: Color32 = Color32::from_rgb(0x0D, 0x10, 0x15);
-pub const BORDER: Color32 = Color32::from_rgb(0x26, 0x2F, 0x3F);
-pub const BORDER_HI: Color32 = Color32::from_rgb(0x34, 0x41, 0x56);
-pub const ROW_LINE: Color32 = Color32::from_rgb(0x1F, 0x26, 0x32);
-/// Subtle ±2σ noise band behind whisker zero lines (distinct on SURFACE without competing with data).
-pub const GRID: Color32 = Color32::from_rgb(0x2B, 0x35, 0x48);
-pub const INK: Color32 = Color32::from_rgb(0xF5, 0xF7, 0xFA);
-pub const INK2: Color32 = Color32::from_rgb(0xA6, 0xB1, 0xC2);
-/// Subdued secondary ink calibrated to >= 4.8:1 WCAG AA contrast on SURFACE, SURFACE2, and ORANGE_BG.
-pub const MUTED: Color32 = Color32::from_rgb(0x83, 0x90, 0xA6);
+pub const RAIL: Color32 = Color32::from_rgb(0x11, 0x11, 0x11);
+pub const SURFACE: Color32 = Color32::from_rgb(0x16, 0x16, 0x16);
+pub const SURFACE2: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x1E);
+/// Hover fill for buttons and selectable rows.
+pub const SURFACE_HI: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
+pub const ROW_LINE: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
+pub const BORDER: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x2D);
+pub const BORDER_HI: Color32 = Color32::from_rgb(0x42, 0x42, 0x42);
+/// Subtle ±2σ noise band behind whisker zero lines (matches SURFACE_HI chart grid).
+pub const GRID: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
+pub const INK: Color32 = Color32::from_rgb(0xF3, 0xF3, 0xF3);
+pub const INK2: Color32 = Color32::from_rgb(0xC8, 0xC8, 0xC8);
+/// Subdued secondary ink calibrated to >= 6.3:1 WCAG AA+ contrast on SURFACE, SURFACE2, and ORANGE_BG.
+pub const MUTED: Color32 = Color32::from_rgb(0x9E, 0x9E, 0x9E);
 /// Muted ink for small-sample rows.
-pub const INK3: Color32 = Color32::from_rgb(0x96, 0xA0, 0xB2);
+pub const INK3: Color32 = Color32::from_rgb(0x9E, 0x9E, 0x9E);
 /// Nem Blaze Orange: only the active focal point.
 pub const ORANGE: Color32 = Color32::from_rgb(0xFF, 0x6A, 0x00);
 pub const ORANGE_HI: Color32 = Color32::from_rgb(0xFF, 0x85, 0x33);
-/// Orange at 12% over a card.
-pub const ORANGE_BG: Color32 = Color32::from_rgb(0x2A, 0x20, 0x1C);
+/// Warm ember label text on ORANGE_BG pills (e.g. `#1 ACTION`).
+pub const ORANGE_TEXT: Color32 = Color32::from_rgb(0xFF, 0x94, 0x47);
+/// Secondary warm highlight, passive status text, active sort header, eyebrow accent.
+pub const BRONZE: Color32 = Color32::from_rgb(0xE0, 0x95, 0x48);
+/// Subtle 12% ember tint for active rows/tabs.
+pub const ORANGE_BG: Color32 = Color32::from_rgb(0x26, 0x18, 0x10);
 pub const GOLD: Color32 = Color32::from_rgb(0xF5, 0xB8, 0x41);
 pub const INFO: Color32 = Color32::from_rgb(0x52, 0xD0, 0xF0);
 pub const WIN: Color32 = Color32::from_rgb(0x38, 0xD3, 0x99);
@@ -37,6 +43,18 @@ pub fn class_color(class: &str) -> Color32 {
     engine::wow::lookup_class_by_display(class)
         .map(|c| Color32::from_rgb(c.color_rgb.0, c.color_rgb.1, c.color_rgb.2))
         .unwrap_or(INK3)
+}
+
+/// Lifts dark WoW class colors (Death Knight, Demon Hunter, Shaman, Warlock) for crisp contrast on
+/// Nem-Obsidian `#111111` / `#161616` surfaces while keeping bright class colors verbatim.
+pub fn readable_class_color(class: &str) -> Color32 {
+    match class {
+        "Death Knight" => Color32::from_rgb(0xE6, 0x52, 0x6A),
+        "Demon Hunter" => Color32::from_rgb(0xC7, 0x63, 0xEB),
+        "Shaman" => Color32::from_rgb(0x4B, 0xA3, 0xFF),
+        "Warlock" => Color32::from_rgb(0xA4, 0xA5, 0xF9),
+        _ => class_color(class),
+    }
 }
 
 pub fn body(size: f32) -> FontId {
@@ -142,12 +160,29 @@ pub fn install(ctx: &egui::Context) {
             "barlow",
         ),
     ];
+    // Symbol fallback font(s) so UI glyphs (`▶`, `⏸`, `▾`, `‹`, `›`, `−`) never render as missing
+    // boxes in Proportional/semi/display families on Windows.
+    let mut symbol_fallbacks: Vec<String> = Vec::new();
+    for (name, file) in [
+        ("system-sym-mono", "CascadiaMono.ttf"),
+        ("system-sym-ui", "seguisym.ttf"),
+    ] {
+        if let Some(data) = system_font(file, None) {
+            fonts.font_data.insert(name.into(), Arc::new(data));
+            symbol_fallbacks.push(name.into());
+        }
+    }
     for (i, (family, file, weight, fallback, last)) in families.into_iter().enumerate() {
         let mut chain = vec![fallback.to_string(), last.to_string()];
         if let Some(data) = system_font(file, weight) {
             let name = format!("system-{i}");
             fonts.font_data.insert(name.clone(), Arc::new(data));
             chain.insert(0, name);
+        }
+        for sym in &symbol_fallbacks {
+            if !chain.contains(sym) {
+                chain.push(sym.clone());
+            }
         }
         fonts.families.insert(family, chain);
     }
@@ -160,8 +195,8 @@ pub fn install(ctx: &egui::Context) {
     visuals.extreme_bg_color = WELL;
     visuals.override_text_color = Some(INK);
     visuals.hyperlink_color = ORANGE_HI;
-    visuals.selection.bg_fill = ORANGE;
-    visuals.selection.stroke = Stroke::new(1.0, BG);
+    visuals.selection.bg_fill = ORANGE_BG;
+    visuals.selection.stroke = Stroke::new(1.0, ORANGE);
     for w in [
         &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,
@@ -169,34 +204,35 @@ pub fn install(ctx: &egui::Context) {
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        w.corner_radius = CornerRadius::same(5);
+        w.corner_radius = CornerRadius::same(6);
     }
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, INK2);
-    visuals.widgets.inactive.bg_fill = WELL;
-    visuals.widgets.inactive.weak_bg_fill = WELL;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, INK2);
-    visuals.widgets.hovered.bg_fill = SURFACE2;
-    visuals.widgets.hovered.weak_bg_fill = SURFACE2;
+    visuals.widgets.inactive.bg_fill = SURFACE2;
+    visuals.widgets.inactive.weak_bg_fill = SURFACE2;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_HI);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, INK);
+    visuals.widgets.hovered.bg_fill = SURFACE_HI;
+    visuals.widgets.hovered.weak_bg_fill = SURFACE_HI;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_HI);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, INK);
     visuals.widgets.active.bg_fill = ORANGE;
     visuals.widgets.active.weak_bg_fill = ORANGE;
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, BG);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, WELL);
     visuals.widgets.open.bg_fill = SURFACE2;
     visuals.widgets.open.weak_bg_fill = SURFACE2;
     ctx.set_visuals(visuals);
     ctx.global_style_mut(|s| {
-        s.text_styles.insert(TextStyle::Body, body(14.5));
-        s.text_styles.insert(TextStyle::Button, semi(14.0));
-        s.text_styles.insert(TextStyle::Small, body(13.0));
-        s.text_styles.insert(TextStyle::Monospace, mono(13.5));
+        s.text_styles.insert(TextStyle::Body, body(14.0));
+        s.text_styles.insert(TextStyle::Button, semi(13.0));
+        s.text_styles.insert(TextStyle::Small, body(12.0));
+        s.text_styles.insert(TextStyle::Monospace, mono(13.0));
         s.text_styles.insert(TextStyle::Heading, display(20.0));
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         s.spacing.button_padding = egui::vec2(9.0, 3.0);
         s.spacing.scroll.bar_width = 6.0;
         s.spacing.scroll.floating = false;
+        s.spacing.scroll.foreground_color = false;
         s.interaction.tooltip_delay = 0.0;
         s.interaction.show_tooltips_only_when_still = false;
     });
@@ -248,5 +284,186 @@ mod tests {
                 "MUTED must remain visually subdued below INK2"
             );
         }
+    }
+
+    #[test]
+    fn nem_obsidian_neutral_surface_ladder_has_zero_cool_navy_drift() {
+        assert_eq!(WELL, Color32::from_rgb(0x09, 0x09, 0x09));
+        assert_eq!(BG, Color32::from_rgb(0x0D, 0x0D, 0x0D));
+        assert_eq!(RAIL, Color32::from_rgb(0x11, 0x11, 0x11));
+        assert_eq!(SURFACE, Color32::from_rgb(0x16, 0x16, 0x16));
+        assert_eq!(SURFACE2, Color32::from_rgb(0x1E, 0x1E, 0x1E));
+        assert_eq!(SURFACE_HI, Color32::from_rgb(0x26, 0x26, 0x26));
+        assert_eq!(GRID, Color32::from_rgb(0x26, 0x26, 0x26));
+        assert_eq!(ROW_LINE, Color32::from_rgb(0x22, 0x22, 0x22));
+        assert_eq!(BORDER, Color32::from_rgb(0x2D, 0x2D, 0x2D));
+        assert_eq!(BORDER_HI, Color32::from_rgb(0x42, 0x42, 0x42));
+        assert_eq!(INK, Color32::from_rgb(0xF3, 0xF3, 0xF3));
+        assert_eq!(INK2, Color32::from_rgb(0xC8, 0xC8, 0xC8));
+        assert_eq!(MUTED, Color32::from_rgb(0x9E, 0x9E, 0x9E));
+        assert_eq!(INK3, Color32::from_rgb(0x9E, 0x9E, 0x9E));
+        assert_eq!(ORANGE, Color32::from_rgb(0xFF, 0x6A, 0x00));
+        assert_eq!(BRONZE, Color32::from_rgb(0xE0, 0x95, 0x48));
+        assert_eq!(ORANGE_BG, Color32::from_rgb(0x26, 0x18, 0x10));
+
+        // Every neutral surface, border, and ink token must be achromatic (R == G == B).
+        for (name, c) in [
+            ("WELL", WELL),
+            ("BG", BG),
+            ("RAIL", RAIL),
+            ("SURFACE", SURFACE),
+            ("SURFACE2", SURFACE2),
+            ("SURFACE_HI", SURFACE_HI),
+            ("GRID", GRID),
+            ("ROW_LINE", ROW_LINE),
+            ("BORDER", BORDER),
+            ("BORDER_HI", BORDER_HI),
+            ("INK", INK),
+            ("INK2", INK2),
+            ("MUTED", MUTED),
+            ("INK3", INK3),
+        ] {
+            assert!(
+                c.r() == c.g() && c.g() == c.b(),
+                "neutral token {name} must be pure obsidian grey (R==G==B), got ({}, {}, {})",
+                c.r(),
+                c.g(),
+                c.b()
+            );
+        }
+
+        // Semantic tokens remain vibrant and intact.
+        assert_eq!(WIN, Color32::from_rgb(0x38, 0xD3, 0x99));
+        assert_eq!(WIN_BORDER, Color32::from_rgb(0x23, 0x61, 0x4F));
+        assert_eq!(LOSS, Color32::from_rgb(0xF2, 0x6B, 0x6B));
+        assert_eq!(GOLD, Color32::from_rgb(0xF5, 0xB8, 0x41));
+        assert_eq!(INFO, Color32::from_rgb(0x52, 0xD0, 0xF0));
+    }
+
+    #[test]
+    fn typography_floor_enforces_minimum_12px_across_ui_sources_and_styles() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        for (style, font) in &ctx.global_style().text_styles {
+            assert!(
+                font.size >= 12.0,
+                "TextStyle::{style:?} must be >= 12.0px, got {:.2}px",
+                font.size
+            );
+        }
+
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let helpers = [
+            "body(",
+            "semi(",
+            "display(",
+            "mono(",
+            "monob(",
+            "bf(",
+            "FontId::new(",
+        ];
+        let mut checked_calls = 0usize;
+        let mut violations = Vec::new();
+
+        for entry in std::fs::read_dir(&src_dir).expect("read window/src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).expect("read source file");
+            let cutoff = content
+                .find("\n#[cfg(test)]\nmod ")
+                .or_else(|| content.find("\r\n#[cfg(test)]\r\nmod "))
+                .or_else(|| content.find("\nmod tests"))
+                .unwrap_or(content.len());
+            let prod = &content[..cutoff];
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("<unknown>");
+            let bytes = prod.as_bytes();
+
+            for helper in helpers {
+                let mut offset = 0usize;
+                while let Some(rel) = prod[offset..].find(helper) {
+                    let pos = offset + rel;
+                    let prev_ok = pos == 0
+                        || !(bytes[pos - 1].is_ascii_alphanumeric()
+                            || bytes[pos - 1] == b'_'
+                            || bytes[pos - 1] == b'.');
+                    let arg_start = pos + helper.len();
+                    offset = arg_start;
+                    if !prev_ok {
+                        continue;
+                    }
+                    // Skip helper definitions like `pub fn body(size: f32)`.
+                    let line_start = prod[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                    let prefix = prod[line_start..pos].trim_start();
+                    if prefix.starts_with("//") || prefix.contains("fn ") {
+                        continue;
+                    }
+                    // Extract balanced parentheses for the call arguments.
+                    let mut depth = 1i32;
+                    let mut end = arg_start;
+                    while end < bytes.len() && depth > 0 {
+                        match bytes[end] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        end += 1;
+                    }
+                    if depth != 0 {
+                        continue;
+                    }
+                    let args = &prod[arg_start..end - 1];
+                    // For FontId::new(size, family), only inspect the first argument.
+                    let size_expr = if helper == "FontId::new(" {
+                        args.split(',').next().unwrap_or(args)
+                    } else {
+                        args
+                    };
+                    // Scan numeric float literals in size_expr (covers plain literals and `if ... { a } else { b }`).
+                    let mut i = 0usize;
+                    let sb = size_expr.as_bytes();
+                    while i < sb.len() {
+                        if sb[i].is_ascii_digit()
+                            && (i == 0 || !(sb[i - 1].is_ascii_alphanumeric() || sb[i - 1] == b'_'))
+                        {
+                            let start = i;
+                            let mut has_dot = false;
+                            while i < sb.len() && (sb[i].is_ascii_digit() || sb[i] == b'.') {
+                                if sb[i] == b'.' {
+                                    has_dot = true;
+                                }
+                                i += 1;
+                            }
+                            if has_dot && let Ok(val) = size_expr[start..i].parse::<f32>() {
+                                checked_calls += 1;
+                                if val < 12.0 || val.fract() != 0.0 {
+                                    let line_no =
+                                        prod[..pos].bytes().filter(|&b| b == b'\n').count() + 1;
+                                    violations.push(format!(
+                                        "{fname}:{line_no}: {helper}{args}) uses {val}px (must be integer >= 12.0px)"
+                                    ));
+                                }
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            checked_calls >= 50,
+            "typography floor scanner should inspect at least 50 font calls, found {checked_calls}"
+        );
+        assert!(
+            violations.is_empty(),
+            "sub-12px font sizes violate Nem Desktop Suite typography floor:\n{}",
+            violations.join("\n")
+        );
     }
 }

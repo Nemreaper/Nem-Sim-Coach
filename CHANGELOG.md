@@ -2,6 +2,12 @@
 
 All notable changes to **Nem Sim Coach** are documented in this file.
 
+## [1.2.1] - 2026-12-29
+
+### UI & Visual Polish
+- Achieved Nem-Obsidian Desktop Suite Round 3 flagship parity: moved the brand lockup to a top-left `28x28` Emerald PNG icon with a split `Nem Sim Coach` title inside a standardized `52px` top bar with a recessed `#090909` tab well, and adopted the canonical achromatic dark surface ladder (`#090909`–`#262626`) with a hard `12px` typography floor across all views.
+- Refined the Overview, Gains, and Farm Next views: right-aligned `1T`/`5T`/`8T` Gains table columns with a bronze sort header and non-shifting row `#1` stripe, normalized Farm Next bars (`gain/max_gain`), separated the `#1 ACTION` pill and sole solid orange `COPY STRING` CTA, differentiated the neutral `RAID` badge from gold `TIER`, and shortened the `SLICE` hero tile label to fit cleanly at `1180x720` and `1366–1440px`.
+
 ## [1.2.0] - 2026-12-28
 
 ### External Data & Catalogs

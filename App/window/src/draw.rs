@@ -84,20 +84,35 @@ pub fn heading(p: &Painter, pos: Pos2, text: &str, color: Color32) -> Rect {
 
 /// Small spaced caption, e.g. column headers.
 pub fn caption(p: &Painter, pos: Pos2, anchor: Align2, text: &str) -> Rect {
-    let g = p.layout_job(job(text, semi(10.5), MUTED, 1.2));
+    let g = p.layout_job(job(text, semi(12.0), MUTED, 1.0));
     let r = anchor.anchor_size(pos, g.size());
     p.galley(r.min, g, MUTED);
     r
 }
 
 pub fn card(p: &Painter, rect: Rect) {
-    p.rect_filled(rect, 6.0, SURFACE);
-    p.rect_stroke(rect, 6.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    p.rect_filled(rect, 10.0, SURFACE);
+    p.rect_stroke(rect, 10.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
 }
 
+/// Primary hero card: neutral `SURFACE` card with `1px BORDER` perimeter and a `3px ORANGE` left
+/// accent bar.
 pub fn hot_card(p: &Painter, rect: Rect) {
-    p.rect_filled(rect, 6.0, ORANGE_BG);
-    p.rect_stroke(rect, 6.0, Stroke::new(1.5, ORANGE), StrokeKind::Inside);
+    p.rect_filled(rect, 10.0, SURFACE);
+    p.rect_stroke(rect, 10.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    p.rect_filled(
+        Rect::from_min_max(
+            pos2(rect.left(), rect.top() + 1.0),
+            pos2(rect.left() + 3.0, rect.bottom() - 1.0),
+        ),
+        egui::CornerRadius {
+            nw: 10,
+            sw: 10,
+            ne: 0,
+            se: 0,
+        },
+        ORANGE,
+    );
 }
 
 /// Crisp keyboard focus ring for custom-painted interactive controls.
@@ -112,29 +127,30 @@ pub fn focus_ring(p: &Painter, rect: Rect, rounding: f32) {
 
 /// Bordered tag, e.g. "IN BAGS". `dashed` draws the within-noise style. Returns its rect.
 pub fn pill(p: &Painter, pos: Pos2, anchor: Align2, text: &str, fg: Color32, dashed: bool) -> Rect {
-    let g = p.layout_job(job(text, monob(11.0), fg, 0.8));
+    let g = p.layout_job(job(text, monob(12.0), fg, 0.6));
     let rect = anchor.anchor_size(pos, g.size() + vec2(14.0, 6.0));
     if dashed {
         dashed_rect(p, rect, Stroke::new(1.0, BORDER_HI));
     } else {
-        p.rect_filled(rect, 3.0, WELL);
-        p.rect_stroke(
-            rect,
-            3.0,
-            Stroke::new(1.0, fg.gamma_multiply(0.55)),
-            StrokeKind::Inside,
-        );
+        p.rect_filled(rect, 4.0, WELL);
+        let stroke_col = if fg == INK2 || fg == MUTED {
+            BORDER_HI
+        } else {
+            fg.gamma_multiply(0.6)
+        };
+        p.rect_stroke(rect, 4.0, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
     }
     p.galley(rect.center() - g.size() / 2.0, g, fg);
     rect
 }
 
-/// Solid orange label, e.g. "#1 ACTION".
+/// Subtle ember badge, e.g. "#1 ACTION" (leaves solid ORANGE exclusively for primary CTAs).
 pub fn badge(p: &Painter, pos: Pos2, text: &str) -> Rect {
-    let g = p.layout_job(job(text, monob(11.5), BG, 1.2));
+    let g = p.layout_job(job(text, monob(12.0), ORANGE_TEXT, 0.8));
     let rect = Rect::from_min_size(pos, g.size() + vec2(14.0, 6.0));
-    p.rect_filled(rect, 2.0, ORANGE);
-    p.galley(rect.center() - g.size() / 2.0, g, BG);
+    p.rect_filled(rect, 4.0, ORANGE_BG);
+    p.rect_stroke(rect, 4.0, Stroke::new(1.0, ORANGE), StrokeKind::Inside);
+    p.galley(rect.center() - g.size() / 2.0, g, ORANGE_TEXT);
     rect
 }
 
@@ -151,46 +167,51 @@ pub fn dashed_rect(p: &Painter, r: Rect, s: Stroke) {
     }
 }
 
-/// Clickable text tab with an orange underline when active.
+/// Clickable text tab inside the recessed top-bar pill container with ember tint and orange
+/// bottom indicator when active.
 pub fn tab(ui: &mut Ui, rect: Rect, text: &str, on: bool, id: &str) -> Response {
     let resp = ui.interact(rect, ui.scope_id().with(("tab", id)), Sense::click());
     let p = ui.painter();
     if on {
-        p.rect_filled(rect, 4.0, SURFACE);
+        p.rect_filled(rect, 6.0, ORANGE_BG);
         p.rect_filled(
-            Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.right_bottom()),
+            Rect::from_min_max(
+                pos2(rect.left() + 4.0, rect.bottom() - 2.0),
+                pos2(rect.right() - 4.0, rect.bottom()),
+            ),
             0.0,
             ORANGE,
         );
     } else if resp.hovered() {
-        p.rect_filled(rect, 4.0, SURFACE);
+        p.rect_filled(rect, 6.0, SURFACE_HI);
     }
     if resp.has_focus() {
-        focus_ring(p, rect, 4.0);
+        focus_ring(p, rect, 6.0);
     }
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
         text,
-        semi(14.5),
-        if on { INK } else { INK2 },
+        semi(14.0),
+        if on || resp.hovered() { INK } else { MUTED },
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Width a tab needs for its text.
 pub fn tab_width(p: &Painter, text: &str) -> f32 {
-    p.layout_no_wrap(text.to_owned(), semi(14.5), INK).size().x + 28.0
+    p.layout_no_wrap(text.to_owned(), semi(14.0), INK).size().x + 24.0
 }
 
-/// Segmented control. Returns the index clicked, if any.
+/// Neutral segmented control (`SURFACE_HI` + `BORDER_HI` active segment, no competing orange bar).
+/// Returns the index clicked, if any.
 pub fn segmented(ui: &mut Ui, rect: Rect, items: &[&str], on: usize, id: &str) -> Option<usize> {
     let p = ui.painter().clone();
-    p.rect_filled(rect, 4.0, WELL);
-    p.rect_stroke(rect, 4.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    p.rect_filled(rect, 6.0, WELL);
+    p.rect_stroke(rect, 6.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
     let widths: Vec<f32> = items
         .iter()
-        .map(|t| p.layout_no_wrap((*t).to_owned(), monob(12.0), INK).size().x + 18.0)
+        .map(|t| p.layout_no_wrap((*t).to_owned(), semi(13.0), INK).size().x + 18.0)
         .collect();
     let scale = rect.width() / widths.iter().sum::<f32>();
     let mut x = rect.left();
@@ -203,27 +224,24 @@ pub fn segmented(ui: &mut Ui, rect: Rect, items: &[&str], on: usize, id: &str) -
             .interact(r, ui.scope_id().with((id, i)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         if i == on {
-            p.rect_filled(r, 3.0, SURFACE2);
-            p.rect_filled(
-                Rect::from_min_max(
-                    pos2(r.left() + 4.0, r.bottom() - 2.0),
-                    pos2(r.right() - 4.0, r.bottom()),
-                ),
-                0.0,
-                ORANGE,
-            );
+            p.rect_filled(r, 4.0, SURFACE_HI);
+            p.rect_stroke(r, 4.0, Stroke::new(1.0, BORDER_HI), StrokeKind::Inside);
         } else if resp.hovered() {
-            p.rect_filled(r, 3.0, SURFACE);
+            p.rect_filled(r, 4.0, SURFACE);
         }
         if resp.has_focus() {
-            focus_ring(&p, r, 3.0);
+            focus_ring(&p, r, 4.0);
         }
         p.text(
             r.center(),
             Align2::CENTER_CENTER,
             *t,
-            monob(12.0),
-            if i == on { INK } else { INK2 },
+            semi(13.0),
+            if i == on || resp.hovered() {
+                INK
+            } else {
+                MUTED
+            },
         );
         if resp.clicked() {
             clicked = Some(i);
@@ -236,7 +254,7 @@ pub fn segmented(ui: &mut Ui, rect: Rect, items: &[&str], on: usize, id: &str) -
 pub fn segmented_width(p: &Painter, items: &[&str]) -> f32 {
     items
         .iter()
-        .map(|t| p.layout_no_wrap((*t).to_owned(), monob(12.0), INK).size().x + 18.0)
+        .map(|t| p.layout_no_wrap((*t).to_owned(), semi(13.0), INK).size().x + 18.0)
         .sum::<f32>()
         .max(items.len() as f32 * 44.0)
 }
@@ -421,24 +439,11 @@ pub fn at<R>(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
     .inner
 }
 
-/// The Nem hex mark with an "N".
-pub fn mark(p: &Painter, c: Pos2, r: f32) {
-    let pts: Vec<Pos2> = (0..6)
-        .map(|i| {
-            let a = std::f32::consts::FRAC_PI_3 * i as f32 + std::f32::consts::FRAC_PI_6;
-            pos2(c.x + r * a.cos(), c.y + r * a.sin())
-        })
-        .collect();
-    p.add(egui::Shape::closed_line(pts, Stroke::new(2.0, ORANGE)));
-    p.text(c, Align2::CENTER_CENTER, "N", display(r * 0.95), INK);
-}
-
 /// Hover-sensitive passive display row (does not steal keyboard Tab focus).
 pub fn row_hover(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Response {
     let resp = ui.interact(rect, ui.scope_id().with(("row", id)), Sense::hover());
     if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, 0.0, SURFACE2.gamma_multiply(0.6));
+        ui.painter().rect_filled(rect, 0.0, SURFACE_HI);
     }
     resp
 }
@@ -447,8 +452,7 @@ pub fn row_hover(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::D
 pub fn row_click(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Response {
     let resp = ui.interact(rect, ui.scope_id().with(("row-click", id)), Sense::click());
     if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, 0.0, SURFACE2.gamma_multiply(0.6));
+        ui.painter().rect_filled(rect, 0.0, SURFACE_HI);
     }
     if resp.has_focus() {
         focus_ring(ui.painter(), rect.shrink(1.5), 2.0);
@@ -578,7 +582,6 @@ mod tests {
                         true,
                     );
                     badge(&p, pos2(340.0, 60.0), "#1 ACTION");
-                    mark(&p, pos2(580.0, 50.0), 12.0);
                     hline(&p, 10.0, 600.0, 150.0);
 
                     let tw = tab_width(&p, "Overview");
