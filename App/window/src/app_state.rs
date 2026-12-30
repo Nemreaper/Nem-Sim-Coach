@@ -145,6 +145,7 @@ impl<H: JobHandle> JobSlot<H> {
 
     /// Signals cancellation to the active worker while retaining the handle until the worker
     /// acknowledges cancellation or disconnects (preventing premature re-entry / staging races).
+    #[cfg(test)]
     pub fn signal_cancel(&mut self) {
         if let Some(h) = self.handle.as_mut() {
             h.cancel_handle();
@@ -1190,18 +1191,11 @@ impl WorkspaceState {
     /// 2. Re-hash, validate, swap (primary + sibling `simcoach.exe` on Windows / `.app` on macOS),
     ///    and spawn the relaunched binary preserving absolutized `--root` (never `--shot`).
     /// 3. On any failure before close, clear `install_in_progress = false`, re-enable job starters,
-    ///    and transition the drawer to `Error` (preserving exact `RollbackFailed` restore paths).
-    #[allow(clippy::too_many_arguments)]
-    pub fn install_staged_update_with(
-        &mut self,
-        platform: TargetPlatform,
-        pid: u32,
-        cwd: Option<&Path>,
-        retry: RetryPolicy,
-        files: &dyn FileOps,
-        extractor: &dyn Extractor,
-        launcher: &dyn Launcher,
-    ) -> Result<(), SelfUpdateError> {
+    ///    and transition to `Error` (preserving exact `RollbackFailed` restore paths).
+    ///
+    /// Latches `install_in_progress`, switches phase to `Installing`, and queues the staged update
+    /// so the UI can paint `"Installing…"` for one frame before executing the synchronous swap.
+    pub fn begin_deferred_install(&mut self) -> Result<(), SelfUpdateError> {
         if self.install_in_progress {
             return Err(SelfUpdateError::SwapFailed(
                 "an update installation is already in progress".to_string(),
@@ -1224,12 +1218,44 @@ impl WorkspaceState {
         // 1. Latch install state BEFORE swap/spawn so every job starter refuses new starts.
         self.install_in_progress = true;
         self.updater.phase = UpdatePhase::Installing { release };
+        self.updater.pending_install = Some(crate::updater::PendingInstall {
+            staged,
+            painted_once: false,
+        });
+        Ok(())
+    }
+
+    /// Completes a previously latched deferred install by executing re-hash + swap + spawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_deferred_install_with(
+        &mut self,
+        platform: TargetPlatform,
+        pid: u32,
+        cwd: Option<&Path>,
+        retry: RetryPolicy,
+        files: &dyn FileOps,
+        extractor: &dyn Extractor,
+        launcher: &dyn Launcher,
+    ) -> Result<(), SelfUpdateError> {
+        let Some(pending) = self.updater.pending_install.take() else {
+            return Err(SelfUpdateError::SwapFailed(
+                "no deferred update installation is pending".to_string(),
+            ));
+        };
 
         // 2. Assert all 4 job slots idle under the latch, then execute re-hash + swap + spawn.
         debug_assert!(!self.has_active_blocking_jobs());
         let config = self.self_update_config();
         match self_update::apply_staged_update_with(
-            &config, platform, &staged, pid, cwd, retry, files, extractor, launcher,
+            &config,
+            platform,
+            &pending.staged,
+            pid,
+            cwd,
+            retry,
+            files,
+            extractor,
+            launcher,
         ) {
             Ok(()) => Ok(()),
             Err(err) => {
@@ -1241,10 +1267,25 @@ impl WorkspaceState {
                     kind: UpdateErrorKind::DownloadOrInstall,
                     retryable: err.is_retryable(),
                 };
-                self.updater.drawer_open = true;
                 Err(err)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
+    pub fn install_staged_update_with(
+        &mut self,
+        platform: TargetPlatform,
+        pid: u32,
+        cwd: Option<&Path>,
+        retry: RetryPolicy,
+        files: &dyn FileOps,
+        extractor: &dyn Extractor,
+        launcher: &dyn Launcher,
+    ) -> Result<(), SelfUpdateError> {
+        self.begin_deferred_install()?;
+        self.finish_deferred_install_with(platform, pid, cwd, retry, files, extractor, launcher)
     }
 
     pub fn poll(&mut self) {
@@ -2718,8 +2759,6 @@ mod tests {
             version: SemVer::parse_strict("0.8.0").unwrap(),
             tag: "v0.8.0".into(),
             summary: "Self-updater".into(),
-            release_notes_url: "https://github.com/Nemreaper/Nem-Sim-Coach/releases/tag/v0.8.0"
-                .into(),
             assets: Vec::new(),
         };
         let staged = StagedUpdate {
@@ -2858,7 +2897,6 @@ mod tests {
         assert!(matches!(err, SelfUpdateError::StagedArchiveMissing(_)));
         assert!(!ws.install_in_progress);
         assert!(ws.can_install_update_now());
-        assert!(ws.updater.drawer_open);
         assert!(matches!(
             ws.updater.phase,
             UpdatePhase::Error {

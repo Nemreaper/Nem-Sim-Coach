@@ -163,22 +163,22 @@ impl App {
         self.start_local_json_import_path(path, ui.ctx());
     }
 
-    pub fn open_github_release(&mut self, ui: &Ui, url: Option<&str>) {
-        if let Err(e) = updater::open_github_release_url(url) {
-            self.toast(ui, format!("Could not open browser: {e}"));
+    pub fn confirm_install_update(&mut self, ui: &Ui) {
+        if self.state.begin_deferred_install().is_ok() {
+            ui.ctx().request_repaint();
         }
     }
 
-    pub fn confirm_install_update(&mut self, ui: &Ui) {
+    fn execute_pending_install(&mut self, ui: &Ui) {
         let cwd = std::env::current_dir().ok();
-        let res = self.state.install_staged_update_with(
+        let res = self.state.finish_deferred_install_with(
             crate::self_update::TargetPlatform::current(),
             std::process::id(),
             cwd.as_deref(),
             crate::self_update::RetryPolicy::production_swap(),
             &crate::self_update::RealFileOps,
             &crate::self_update::RealExtractor,
-            &crate::self_update::RealLauncher,
+            &crate::updater::DesktopLauncher,
         );
         if res.is_ok() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -232,6 +232,24 @@ impl App {
             ctx.set_zoom_factor(zoom);
         }
         self.poll();
+        if self
+            .updater
+            .pending_install
+            .as_ref()
+            .is_some_and(|p| p.painted_once)
+        {
+            self.execute_pending_install(ui);
+        } else if self.updater.auto_install_when_ready
+            && matches!(
+                self.updater.phase,
+                updater::UpdatePhase::ReadyToInstall { .. }
+            )
+        {
+            self.updater.auto_install_when_ready = false;
+            if self.can_install_update_now() {
+                self.confirm_install_update(ui);
+            }
+        }
         if !ctx.text_edit_focused() {
             let mut copy_ksl_shortcut = false;
             ctx.input(|i| {
@@ -295,13 +313,28 @@ impl App {
                 );
                 at(ui, rail, |ui| self.rail(ui, rail));
                 let mut body_top = top.bottom() + 12.0;
-                if self.updater.drawer_open {
-                    let drawer_bounds = Rect::from_min_max(
+                if let updater::UpdatePhase::Error {
+                    message,
+                    retryable: false,
+                    ..
+                } = &self.updater.phase
+                {
+                    let msg = message.clone();
+                    let err_bounds = Rect::from_min_max(
                         pos2(main.left() + PAD, body_top),
                         pos2(main.right() - PAD, main.bottom() - PAD),
                     );
-                    let used_h = at(ui, drawer_bounds, |ui| {
-                        sim_view::draw_update_drawer(self, ui)
+                    let used_h = at(ui, err_bounds, |ui| {
+                        let resp = Frame::new()
+                            .fill(egui::Color32::from_rgb(0x2A, 0x18, 0x1D))
+                            .stroke(Stroke::new(1.0, LOSS))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(egui::RichText::new(msg).font(semi(12.0)).color(INK));
+                            });
+                        resp.response.rect.height()
                     });
                     if used_h > 0.0 {
                         body_top += used_h + 10.0;
@@ -354,6 +387,12 @@ impl App {
                 });
                 self.draw_toast(ui, main);
             });
+        if let Some(pending) = self.updater.pending_install.as_mut()
+            && !pending.painted_once
+        {
+            pending.painted_once = true;
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -454,14 +493,15 @@ impl App {
         let sw = segmented_width(&p, &items).max(148.0);
         let sr = Rect::from_min_size(pos2(pill_r.left() - 10.0 - sw, cy - 16.0), vec2(sw, 32.0));
 
-        let update_pill = self.updater.top_bar_pill_text();
+        const UPDATE_BTN_W: f32 = 114.0;
+        let update_btn = self
+            .updater
+            .top_bar_button(self.install_in_progress, self.active_update_blocking_job());
         let rank_by_w = p
             .layout_no_wrap("RANK BY".to_owned(), semi(12.0), MUTED)
             .size()
             .x;
-        let up_pill_w = update_pill
-            .as_ref()
-            .map(|t| p.layout_no_wrap(t.clone(), semi(12.0), ORANGE_HI).size().x + 28.0);
+        let up_pill_w = update_btn.as_ref().map(|_| UPDATE_BTN_W);
         let right_reserved = match up_pill_w {
             Some(uw) => sr.left() - uw - 12.0,
             None => sr.left() - 8.0,
@@ -597,41 +637,76 @@ impl App {
             );
             right_anchor = lbl_r.left();
         }
-        if let (Some(up_text), Some(uw)) = (update_pill, up_pill_w) {
+        if let (Some(btn), Some(uw)) = (update_btn, up_pill_w) {
             let up_r =
                 Rect::from_min_size(pos2(right_anchor - 8.0 - uw, cy - 14.0), vec2(uw, 28.0));
-            let up_resp = ui
-                .interact(
-                    up_r,
-                    ui.scope_id().with("app-update-pill"),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("View app update details");
-            let fill = if up_resp.hovered() || self.updater.drawer_open {
+            let sense = if btn.enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            };
+            let mut up_resp = ui
+                .interact(up_r, ui.scope_id().with("app-update-pill"), sense)
+                .on_hover_text(&btn.tooltip);
+            if btn.enabled {
+                up_resp = up_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
+            let (dot_col, text_col, base_stroke, hover_stroke) = match btn.tone {
+                updater::UpdateButtonTone::Accent => {
+                    (ORANGE, ORANGE_HI, ORANGE.gamma_multiply(0.7), ORANGE_HI)
+                }
+                updater::UpdateButtonTone::Success => (WIN, WIN, WIN.gamma_multiply(0.75), WIN),
+                updater::UpdateButtonTone::Error => (LOSS, LOSS, LOSS.gamma_multiply(0.75), LOSS),
+            };
+            let fill = if btn.enabled && up_resp.hovered() {
                 SURFACE_HI
             } else {
                 egui::Color32::TRANSPARENT
             };
-            let stroke_col = if up_resp.hovered() || self.updater.drawer_open {
-                ORANGE_HI
+            let stroke_col = if !btn.enabled {
+                BORDER
+            } else if up_resp.hovered() {
+                hover_stroke
             } else {
-                ORANGE.gamma_multiply(0.7)
+                base_stroke
+            };
+            let fg_col = if btn.enabled { text_col } else { MUTED };
+            let dot = if btn.enabled {
+                dot_col
+            } else {
+                dot_col.gamma_multiply(0.6)
             };
             p.rect_filled(up_r, 5.0, fill);
             p.rect_stroke(up_r, 5.0, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
-            if up_resp.has_focus() {
+            if btn.enabled && up_resp.has_focus() {
                 focus_ring(&p, up_r, 5.0);
             }
-            p.circle_filled(pos2(up_r.left() + 10.0, up_r.center().y), 3.5, ORANGE);
-            let g = p.layout_no_wrap(up_text, semi(12.0), ORANGE_HI);
-            p.galley(
-                pos2(up_r.left() + 18.0, up_r.center().y - g.size().y / 2.0),
-                g,
-                ORANGE_HI,
+            p.circle_filled(pos2(up_r.left() + 10.0, up_r.center().y), 3.5, dot);
+            let _ = text_at(
+                &p,
+                pos2(up_r.left() + 18.0, up_r.center().y),
+                Align2::LEFT_CENTER,
+                &btn.label,
+                semi(12.0),
+                fg_col,
+                UPDATE_BTN_W - 24.0,
             );
-            if up_resp.clicked() {
-                self.updater.drawer_open = !self.updater.drawer_open;
+            if btn.enabled
+                && up_resp.clicked()
+                && let Some(action) = btn.action
+            {
+                match action {
+                    updater::UpdateButtonAction::StartDownload
+                    | updater::UpdateButtonAction::RetryDownload => {
+                        self.start_update_download(ui.ctx());
+                    }
+                    updater::UpdateButtonAction::InstallNow => {
+                        self.confirm_install_update(ui);
+                    }
+                    updater::UpdateButtonAction::RetryCheck => {
+                        self.check_for_updates_manual(ui.ctx());
+                    }
+                }
             }
         }
     }
@@ -1493,54 +1568,344 @@ mod layout_tests {
         );
     }
 
-    fn measure_drawer_height(phase: UpdatePhase) -> f32 {
-        let ctx = egui::Context::default();
-        install(&ctx);
-        let mut app = for_layout_test();
-        app.updater.phase = phase;
-        app.updater.drawer_open = true;
-        let mut measured = 0.0;
-        let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| {
-            egui::CentralPanel::default()
-                .frame(Frame::new().fill(BG))
-                .show(ui, |ui| {
-                    let bounds = Rect::from_min_size(pos2(20.0, 60.0), vec2(920.0, 720.0));
-                    measured = at(ui, bounds, |ui| sim_view::draw_update_drawer(&mut app, ui));
-                });
-        });
-        out.textures_delta.clear();
-        measured
+    fn collect_texts_from_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                egui::Shape::Vec(children) => {
+                    for ch in children {
+                        collect(ch, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in shapes {
+            collect(&cs.shape, &mut texts);
+        }
+        texts
     }
 
     #[test]
-    fn update_drawer_remains_compact_and_never_expands_to_full_height() {
+    fn stationary_top_bar_update_button_triggers_in_place_update_with_no_dropdown_or_github_link() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut app = for_layout_test();
         let release = ReleaseInfo {
             version: SemVer::parse_strict("0.5.0").unwrap(),
             tag: "v0.5.0".into(),
             summary: "Faster local sim runner and updated Raidbots parser.".into(),
-            release_notes_url: "https://github.com/Nemreaper/Nem-Sim-Coach/releases/tag/v0.5.0"
-                .into(),
             assets: Vec::new(),
         };
-        let avail_h = measure_drawer_height(UpdatePhase::Available(release));
+        app.updater.last_known_release = Some(release.clone());
+        app.updater.phase = UpdatePhase::Available(release);
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                app.run_ui_for_test(ui);
+            },
+        );
+        let texts = collect_texts_from_shapes(&out.shapes);
+        out.textures_delta.clear();
+
         assert!(
-            (40.0..=110.0).contains(&avail_h),
-            "Available drawer height should be compact (40..=110px), got {avail_h:.1}px"
+            texts.iter().any(|t| t == "Update v0.5.0"),
+            "top bar must render stationary Update v0.5.0 button: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains("github")),
+            "stationary update UI must not render any GitHub option: {texts:?}"
         );
 
-        let err_h = measure_drawer_height(UpdatePhase::Error {
-            message: updater::copy::ERR_CHECK_FAILED.into(),
-            details: None,
-            kind: updater::UpdateErrorKind::Check,
-            retryable: true,
-        });
+        // Locate the rendered "Update v0.5.0" text position and click it directly.
+        let mut click_pos = None;
+        fn find_label_pos(shape: &egui::Shape, target: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(ts) if ts.galley.job.text == target => {
+                    Some(ts.pos + ts.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(children) => {
+                    children.iter().find_map(|c| find_label_pos(c, target))
+                }
+                _ => None,
+            }
+        }
+        for cs in &out.shapes {
+            if let Some(pos) = find_label_pos(&cs.shape, "Update v0.5.0") {
+                click_pos = Some(pos);
+                break;
+            }
+        }
+        let pos = click_pos.expect("must find Update v0.5.0 button center");
         assert!(
-            (32.0..=110.0).contains(&err_h),
-            "Error drawer height should be compact (32..=110px), got {err_h:.1}px"
+            pos.y < TOP_H,
+            "stationary Update button must stay inside 52px top bar (y={:.1})",
+            pos.y
+        );
+
+        // Simulate pointer press + release on the stationary Update button.
+        for pressed in [true, false] {
+            let mut click_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    app.run_ui_for_test(ui);
+                },
+            );
+            click_out.textures_delta.clear();
+        }
+
+        // Clicking directly starts the in-place download + auto-install flow (no dropdown).
+        assert!(
+            matches!(app.updater.phase, UpdatePhase::Downloading { .. }),
+            "clicking stationary Update button must immediately start in-place download, got {:?}",
+            app.updater.phase
+        );
+        assert!(
+            app.updater.auto_install_when_ready,
+            "clicking stationary Update button must arm auto-install once staged"
+        );
+
+        // Next frame renders disabled stationary Updating… label.
+        let mut busy_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                app.run_ui_for_test(ui);
+            },
+        );
+        let busy_texts = collect_texts_from_shapes(&busy_out.shapes);
+        busy_out.textures_delta.clear();
+        assert!(
+            busy_texts.iter().any(|t| t == updater::copy::BTN_UPDATING),
+            "in-progress update must render stationary Updating… button: {busy_texts:?}"
+        );
+    }
+
+    #[test]
+    fn deferred_install_paints_installing_one_frame_before_synchronous_swap() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut app = for_layout_test();
+        let release = ReleaseInfo {
+            version: SemVer::parse_strict("0.9.0").unwrap(),
+            tag: "v0.9.0".into(),
+            summary: "Deferred install paint check.".into(),
+            assets: Vec::new(),
+        };
+        app.updater.last_known_release = Some(release.clone());
+        app.updater.auto_install_when_ready = true;
+        app.updater.phase = UpdatePhase::ReadyToInstall {
+            release,
+            staged: crate::self_update::StagedUpdate {
+                version: "0.9.0".into(),
+                sha256_hex: "a".repeat(64),
+                zip_path: PathBuf::from("nonexistent_staged_update.zip"),
+                staging_dir: PathBuf::from("nonexistent_staging"),
+                install_target: PathBuf::from("NemSimCoach.exe"),
+                companions_to_swap: vec!["simcoach.exe".into()],
+            },
+        };
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1180.0, 720.0));
+        // Frame 1: auto_install_when_ready latches install_in_progress and paints "Installing…"
+        // without running the synchronous swap yet.
+        let mut f1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                app.run_ui_for_test(ui);
+            },
+        );
+        let f1_texts = collect_texts_from_shapes(&f1.shapes);
+        f1.textures_delta.clear();
+        assert!(
+            matches!(app.updater.phase, UpdatePhase::Installing { .. }),
+            "Frame 1 must stay in UpdatePhase::Installing so the label paints: {:?}",
+            app.updater.phase
+        );
+        assert!(
+            app.install_in_progress,
+            "Frame 1 must hold install_in_progress latch"
+        );
+        assert!(
+            app.updater
+                .pending_install
+                .as_ref()
+                .is_some_and(|p| p.painted_once),
+            "Frame 1 must mark pending_install as painted_once"
+        );
+        assert!(
+            f1_texts.iter().any(|t| t == updater::copy::BTN_INSTALLING),
+            "Frame 1 must visibly paint Installing… on the stationary button: {f1_texts:?}"
+        );
+
+        // Frame 2: executes the deferred swap (which fails cleanly here on missing zip and sets Error).
+        let mut f2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                app.run_ui_for_test(ui);
+            },
+        );
+        f2.textures_delta.clear();
+        assert!(
+            app.updater.pending_install.is_none(),
+            "Frame 2 must consume pending_install"
+        );
+        assert!(
+            matches!(
+                app.updater.phase,
+                UpdatePhase::Error {
+                    kind: updater::UpdateErrorKind::DownloadOrInstall,
+                    retryable: true,
+                    ..
+                }
+            ),
+            "Frame 2 must execute the swap and surface error on missing staged zip: {:?}",
+            app.updater.phase
+        );
+    }
+
+    #[test]
+    fn stationary_update_button_bounds_never_shift_and_long_semver_never_overlaps_tabs() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1180.0, 720.0));
+
+        fn find_rect_near_y(
+            shapes: &[egui::epaint::ClippedShape],
+            target_text: &str,
+        ) -> Option<Rect> {
+            fn find_text(shape: &egui::Shape, target: &str) -> Option<Rect> {
+                match shape {
+                    egui::Shape::Text(ts) if ts.galley.job.text == target => {
+                        Some(Rect::from_min_size(ts.pos, ts.galley.size()))
+                    }
+                    egui::Shape::Vec(children) => {
+                        children.iter().find_map(|c| find_text(c, target))
+                    }
+                    _ => None,
+                }
+            }
+            for cs in shapes {
+                if let Some(r) = find_text(&cs.shape, target_text) {
+                    return Some(r);
+                }
+            }
+            None
+        }
+
+        let short_rel = ReleaseInfo {
+            version: SemVer::parse_strict("1.2.3").unwrap(),
+            tag: "v1.2.3".into(),
+            summary: "Short tag".into(),
+            assets: Vec::new(),
+        };
+        let long_rel = ReleaseInfo {
+            version: SemVer {
+                major: u64::MAX,
+                minor: u64::MAX,
+                patch: u64::MAX,
+            },
+            tag: format!("v{}.{}.{}", u64::MAX, u64::MAX, u64::MAX),
+            summary: "Max u64 SemVer".into(),
+            assets: Vec::new(),
+        };
+
+        // Measure left X of the Update button label across states at 1180px.
+        let mut label_lefts = Vec::new();
+        for (phase, expected_prefix) in [
+            (UpdatePhase::Available(short_rel.clone()), "Update v1.2.3"),
+            (
+                UpdatePhase::Downloading {
+                    release: short_rel.clone(),
+                    progress: crate::self_update::DownloadProgress {
+                        downloaded_bytes: 100,
+                        total_bytes: Some(200),
+                    },
+                },
+                updater::copy::BTN_UPDATING,
+            ),
+            (
+                UpdatePhase::Installing {
+                    release: short_rel.clone(),
+                },
+                updater::copy::BTN_INSTALLING,
+            ),
+            (
+                UpdatePhase::Error {
+                    message: "Transient".into(),
+                    details: None,
+                    kind: updater::UpdateErrorKind::DownloadOrInstall,
+                    retryable: true,
+                },
+                updater::copy::BTN_RETRY_UPDATE,
+            ),
+        ] {
+            let mut app = for_layout_test();
+            app.updater.phase = phase;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| app.run_ui_for_test(ui),
+            );
+            let r = find_rect_near_y(&out.shapes, expected_prefix)
+                .unwrap_or_else(|| panic!("expected label '{expected_prefix}'"));
+            out.textures_delta.clear();
+            label_lefts.push(r.left());
+        }
+        let first_x = label_lefts[0];
+        for x in &label_lefts[1..] {
+            assert!(
+                (*x - first_x).abs() < 0.5,
+                "stationary update button must not shift horizontally across states: {label_lefts:?}"
+            );
+        }
+
+        // Long u64::MAX SemVer tag at 1180px must not cause Weekly Plan / Sim & Import overlap.
+        let mut app = for_layout_test();
+        app.updater.phase = UpdatePhase::Available(long_rel);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.run_ui_for_test(ui),
+        );
+        let sim_r = find_rect_near_y(&out.shapes, "Sim & Import").expect("Sim & Import tab");
+        let wp_r = find_rect_near_y(&out.shapes, "Weekly Plan").expect("Weekly Plan tab");
+        out.textures_delta.clear();
+        assert!(
+            sim_r.right() < wp_r.left(),
+            "Sim & Import ({sim_r:?}) must not overlap Weekly Plan ({wp_r:?}) even for max-u64 SemVer"
         );
     }
 

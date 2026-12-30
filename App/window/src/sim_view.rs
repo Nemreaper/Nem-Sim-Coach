@@ -3,9 +3,8 @@ use crate::app::{App, spec_color};
 use crate::draw::*;
 use crate::engine_mgr::{DataState, SimcState, copy};
 use crate::raidbots_import;
-use crate::self_update::InstallCapability;
 use crate::theme::*;
-use crate::updater::{self, UpdateErrorKind, UpdatePhase};
+use crate::updater::{self, UpdatePhase};
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2};
 use engine::protocol::{DropTrack, SimType};
 use engine::simc_json::Tag;
@@ -189,343 +188,6 @@ impl SimUiState {
 }
 
 const ERR_CARD_BG: Color32 = Color32::from_rgb(0x2A, 0x18, 0x1D);
-
-/// Inline non-blocking app auto-updater drawer rendered directly below `top_bar`.
-/// Returns the rendered height in logical pixels (or `0.0` when nothing is drawn).
-pub fn draw_update_drawer(app: &mut App, ui: &mut Ui) -> f32 {
-    let phase = app.updater.phase.clone();
-    match phase {
-        UpdatePhase::Available(release) => {
-            let capability = app.updater.capability.clone();
-            let resp = Frame::new()
-                .fill(SURFACE2)
-                .stroke(Stroke::new(1.0, BORDER_HI))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    // Row 1: Header + version transition chip + session snooze dismiss
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        ui.label(
-                            RichText::new(updater::copy::version_available(release.version))
-                                .font(semi(13.0))
-                                .color(INK),
-                        );
-                        Frame::new()
-                            .fill(WELL)
-                            .stroke(Stroke::new(1.0, BORDER))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(7, 2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "v{}",
-                                            updater::current_app_version()
-                                        ))
-                                        .font(mono(12.0))
-                                        .color(INK2),
-                                    );
-                                    ui.label(RichText::new("→").font(mono(12.0)).color(MUTED));
-                                    ui.label(
-                                        RichText::new(&release.tag)
-                                            .font(mono(12.0))
-                                            .color(ORANGE_HI),
-                                    );
-                                });
-                            });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let x_btn =
-                                egui::Button::new(RichText::new("×").font(semi(16.0)).color(MUTED))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE);
-                            if ui
-                                .add(x_btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Remind me next launch")
-                                .clicked()
-                            {
-                                app.updater.snooze_current();
-                            }
-                        });
-                    });
-
-                    ui.add_space(6.0);
-                    // Row 2: 1-line summary + Release notes link + primary Download CTA / fallback
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        if !release.summary.is_empty() {
-                            ui.label(RichText::new(&release.summary).font(body(12.0)).color(INK2));
-                        }
-                        if info_link_btn(ui, updater::copy::LINK_RELEASE_NOTES).clicked() {
-                            app.open_github_release(ui, Some(&release.release_notes_url));
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            match &capability {
-                                InstallCapability::Supported => {
-                                    if primary_btn(
-                                        ui,
-                                        updater::copy::BTN_DOWNLOAD_UPDATE,
-                                        !app.install_in_progress,
-                                    )
-                                    .clicked()
-                                    {
-                                        app.start_update_download(ui.ctx());
-                                    }
-                                    if subtle_outline_btn(ui, updater::copy::BTN_DOWNLOAD_GITHUB)
-                                        .clicked()
-                                    {
-                                        app.open_github_release(
-                                            ui,
-                                            Some(&release.release_notes_url),
-                                        );
-                                    }
-                                }
-                                InstallCapability::ReadOnly(_)
-                                | InstallCapability::Unsupported(_) => {
-                                    if primary_btn(ui, updater::copy::BTN_DOWNLOAD_GITHUB, true)
-                                        .clicked()
-                                    {
-                                        app.open_github_release(
-                                            ui,
-                                            Some(&release.release_notes_url),
-                                        );
-                                    }
-                                }
-                            }
-                        });
-                    });
-
-                    if let InstallCapability::ReadOnly(reason)
-                    | InstallCapability::Unsupported(reason) = &capability
-                    {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(reason).font(body(12.0)).color(GOLD));
-                    }
-                });
-            paint_left_accent_rail(ui, resp.response.rect, ORANGE);
-            resp.response.rect.height()
-        }
-        UpdatePhase::Downloading { release, progress } => {
-            let cancelling = app.updater.cancelling;
-            let resp = Frame::new()
-                .fill(SURFACE2)
-                .stroke(Stroke::new(1.0, BORDER_HI))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        let title = if cancelling {
-                            format!("Cancelling {} download…", release.tag)
-                        } else {
-                            format!("Downloading {}…", release.tag)
-                        };
-                        ui.label(RichText::new(title).font(semi(13.0)).color(INK));
-                        if !cancelling {
-                            ui.label(
-                                RichText::new(progress.format_label())
-                                    .font(mono(12.0))
-                                    .color(INK2),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !cancelling && cancel_btn(ui, updater::copy::BTN_CANCEL).clicked() {
-                                app.updater.cancel_download();
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    let bar_w = ui.available_width().max(160.0);
-                    draw_progress_bar(
-                        ui,
-                        bar_w,
-                        8.0,
-                        if cancelling {
-                            None
-                        } else {
-                            progress.fraction()
-                        },
-                    );
-                });
-            paint_left_accent_rail(ui, resp.response.rect, ORANGE);
-            resp.response.rect.height()
-        }
-        UpdatePhase::Verifying { release } => {
-            let resp = Frame::new()
-                .fill(SURFACE2)
-                .stroke(Stroke::new(1.0, BORDER_HI))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        status_dot(ui, ORANGE);
-                        ui.label(
-                            RichText::new(updater::copy::STATUS_VERIFYING)
-                                .font(semi(13.0))
-                                .color(INK),
-                        );
-                        ui.label(RichText::new(&release.tag).font(mono(12.0)).color(INK2));
-                    });
-                });
-            paint_left_accent_rail(ui, resp.response.rect, ORANGE);
-            resp.response.rect.height()
-        }
-        UpdatePhase::ReadyToInstall { release, .. } => {
-            let blocking_job = app.active_update_blocking_job();
-            let can_install = app.can_install_update_now();
-            let resp = Frame::new()
-                .fill(SURFACE2)
-                .stroke(Stroke::new(1.0, WIN_BORDER))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        status_dot(ui, WIN);
-                        ui.label(
-                            RichText::new(updater::copy::ready_to_install(&release.tag))
-                                .font(semi(13.0))
-                                .color(INK),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let install_btn =
-                                primary_btn(ui, updater::copy::BTN_CLOSE_AND_INSTALL, can_install);
-                            let install_resp = if let Some(job_desc) = blocking_job {
-                                install_btn.on_disabled_hover_text(format!(
-                                    "Wait for or cancel {job_desc} before installing."
-                                ))
-                            } else {
-                                install_btn
-                            };
-                            if install_resp.clicked() {
-                                app.confirm_install_update(ui);
-                            }
-                            if secondary_btn(ui, updater::copy::BTN_LATER).clicked() {
-                                app.updater.defer_install();
-                            }
-                        });
-                    });
-                    if let Some(job_desc) = blocking_job {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "Finish or cancel {job_desc} before installing the update."
-                            ))
-                            .font(body(12.0))
-                            .color(GOLD),
-                        );
-                    }
-                });
-            paint_left_accent_rail(ui, resp.response.rect, WIN);
-            resp.response.rect.height()
-        }
-        UpdatePhase::Installing { release } => {
-            let resp = Frame::new()
-                .fill(SURFACE2)
-                .stroke(Stroke::new(1.0, ORANGE))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        status_dot(ui, ORANGE);
-                        ui.label(
-                            RichText::new(updater::copy::STATUS_INSTALLING)
-                                .font(semi(13.0))
-                                .color(INK),
-                        );
-                        ui.label(
-                            RichText::new(&release.tag)
-                                .font(mono(12.0))
-                                .color(ORANGE_HI),
-                        );
-                    });
-                });
-            paint_left_accent_rail(ui, resp.response.rect, ORANGE);
-            resp.response.rect.height()
-        }
-        UpdatePhase::Error {
-            message,
-            kind,
-            retryable,
-            ..
-        } => {
-            let gh_url = app
-                .updater
-                .last_known_release
-                .as_ref()
-                .map(|r| r.release_notes_url.clone());
-            let resp = Frame::new()
-                .fill(ERR_CARD_BG)
-                .stroke(Stroke::new(1.0, LOSS))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
-                        ui.label(RichText::new(&message).font(semi(13.0)).color(INK));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let x_btn =
-                                egui::Button::new(RichText::new("×").font(semi(16.0)).color(MUTED))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE);
-                            if ui
-                                .add(x_btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                app.updater.dismiss_error();
-                            }
-                            if subtle_outline_btn(ui, updater::copy::BTN_DOWNLOAD_GITHUB).clicked()
-                            {
-                                app.open_github_release(ui, gh_url.as_deref());
-                            }
-                            if retryable
-                                && secondary_btn_enabled(
-                                    ui,
-                                    updater::copy::BTN_RETRY,
-                                    !app.install_in_progress,
-                                )
-                                .clicked()
-                            {
-                                match kind {
-                                    UpdateErrorKind::Check => {
-                                        app.check_for_updates_manual(ui.ctx());
-                                    }
-                                    UpdateErrorKind::DownloadOrInstall => {
-                                        app.start_update_download(ui.ctx());
-                                    }
-                                }
-                            }
-                        });
-                    });
-                });
-            paint_left_accent_rail(ui, resp.response.rect, LOSS);
-            resp.response.rect.height()
-        }
-        _ => 0.0,
-    }
-}
-
-fn paint_left_accent_rail(ui: &Ui, r: egui::Rect, color: Color32) {
-    ui.painter().rect_filled(
-        egui::Rect::from_min_size(r.min, vec2(3.0, r.height())),
-        CornerRadius::same(2),
-        color,
-    );
-}
 
 /// Slim non-blocking setup banner shown directly under `top_bar` on analysis tabs
 /// when runs exist without SimulationCraft detected or Raidbots item data installed.
@@ -764,7 +426,10 @@ fn draw_app_update_footer_row(app: &mut App, ui: &mut Ui) {
         Stroke::new(1.0, ROW_LINE),
     );
     ui.add_space(8.0);
+    draw_app_update_row(app, ui);
+}
 
+fn draw_app_update_row(app: &mut App, ui: &mut Ui) {
     let phase = app.updater.phase.clone();
     let busy = app.updater.is_busy() || app.install_in_progress;
     ui.horizontal(|ui| {
@@ -834,17 +499,26 @@ fn draw_app_update_footer_row(app: &mut App, ui: &mut Ui) {
                         .color(ORANGE),
                 );
             }
-            UpdatePhase::Idle | UpdatePhase::Error { .. } => {}
+            UpdatePhase::Error { message, .. } => {
+                status_dot(ui, LOSS);
+                ui.label(RichText::new(message).font(body(12.0)).color(LOSS));
+            }
+            UpdatePhase::Idle => {}
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let btn_label = if matches!(phase, UpdatePhase::Checking { .. }) {
-                updater::copy::STATUS_CHECKING
-            } else {
-                updater::copy::BTN_CHECK_FOR_UPDATES
-            };
-            if subtle_outline_btn_enabled(ui, btn_label, !busy).clicked() {
-                app.check_for_updates_manual(ui.ctx());
+            if matches!(
+                phase,
+                UpdatePhase::Idle | UpdatePhase::Checking { .. } | UpdatePhase::UpToDate { .. }
+            ) {
+                let btn_label = if matches!(phase, UpdatePhase::Checking { .. }) {
+                    updater::copy::STATUS_CHECKING
+                } else {
+                    updater::copy::BTN_CHECK_FOR_UPDATES
+                };
+                if subtle_outline_btn_enabled(ui, btn_label, !busy).clicked() {
+                    app.check_for_updates_manual(ui.ctx());
+                }
             }
         });
     });
@@ -2135,14 +1809,13 @@ finger1=,id=251194,ilevel=334
     }
 
     #[test]
-    fn headless_update_drawer_and_setup_banner_cover_all_phases() {
+    fn headless_setup_banner_and_settings_update_row_cover_all_phases() {
+        use crate::updater::UpdateErrorKind;
         let mut app = App::for_test();
         let sample_release = ReleaseInfo {
             version: SemVer::parse_strict("0.8.0").unwrap(),
             tag: "v0.8.0".into(),
             summary: "Static CRT and headless test suite.".into(),
-            release_notes_url: "https://github.com/Nemreaper/Nem-Sim-Coach/releases/tag/v0.8.0"
-                .into(),
             assets: Vec::new(),
         };
         let phases = [
@@ -2198,12 +1871,11 @@ finger1=,id=251194,ilevel=334
 
         for phase in phases {
             app.updater.phase = phase;
-            app.updater.drawer_open = true;
-            let mut h = 0.0;
-            run_sim_frame((1100.0, 720.0), |ui, body| {
-                h = at(ui, body, |ui| draw_update_drawer(&mut app, ui));
-            });
-            assert!(h >= 0.0);
+            assert!(
+                run_sim_frame((1100.0, 720.0), |ui, body| {
+                    at(ui, body, |ui| draw_app_update_row(&mut app, ui));
+                }) > 0
+            );
         }
 
         // Hidden when no characters exist yet.
@@ -2281,7 +1953,8 @@ finger1=,id=251194,ilevel=334
     }
 
     #[test]
-    fn f2_rollback_failed_drawer_hides_retry_button_and_shows_restore_paths() {
+    fn f2_rollback_failed_settings_row_hides_retry_and_github_and_shows_restore_paths() {
+        use crate::updater::UpdateErrorKind;
         fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
             match shape {
                 egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_string()),
@@ -2294,12 +1967,11 @@ finger1=,id=251194,ilevel=334
             }
         }
 
-        fn render_drawer_texts(phase: UpdatePhase) -> Vec<String> {
+        fn render_update_row_texts(phase: UpdatePhase) -> Vec<String> {
             let ctx = egui::Context::default();
             install(&ctx);
             let mut app = App::for_test();
             app.updater.phase = phase;
-            app.updater.drawer_open = true;
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 720.0))),
                 ..Default::default()
@@ -2309,7 +1981,7 @@ finger1=,id=251194,ilevel=334
                     .frame(Frame::new().fill(BG))
                     .show(ui, |ui| {
                         let body = Rect::from_min_size(pos2(20.0, 60.0), vec2(1060.0, 640.0));
-                        let _ = at(ui, body, |ui| draw_update_drawer(&mut app, ui));
+                        at(ui, body, |ui| draw_app_update_row(&mut app, ui));
                     });
             });
             let mut texts = Vec::new();
@@ -2320,21 +1992,38 @@ finger1=,id=251194,ilevel=334
             texts
         }
 
-        // Retryable error shows Retry button.
-        let retryable_texts = render_drawer_texts(UpdatePhase::Error {
+        // Engine & Data Setup footer must NOT duplicate top-bar Update/Install/Retry actions.
+        let avail_texts = render_update_row_texts(UpdatePhase::Available(ReleaseInfo {
+            version: SemVer::parse_strict("0.9.0").unwrap(),
+            tag: "v0.9.0".into(),
+            summary: "Update".into(),
+            assets: Vec::new(),
+        }));
+        assert!(
+            !avail_texts.iter().any(|t| t == "Update v0.9.0"),
+            "setup footer must not duplicate top-bar Update button: {avail_texts:?}"
+        );
+
+        let retryable_texts = render_update_row_texts(UpdatePhase::Error {
             message: "Transient failure".into(),
             details: None,
             kind: UpdateErrorKind::DownloadOrInstall,
             retryable: true,
         });
         assert!(
-            retryable_texts
+            !retryable_texts
                 .iter()
-                .any(|t| t == updater::copy::BTN_RETRY),
-            "retryable error must show Retry button"
+                .any(|t| t == updater::copy::BTN_RETRY_UPDATE),
+            "setup footer must not duplicate top-bar Retry update button: {retryable_texts:?}"
+        );
+        assert!(
+            !retryable_texts
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains("github")),
+            "update UI must never render GitHub option: {retryable_texts:?}"
         );
 
-        // Non-retryable RollbackFailed hides Retry button, shows restore paths, and never claims intact.
+        // Non-retryable RollbackFailed keeps restore paths visible with no duplicate buttons or GitHub button.
         let rb_err = crate::self_update::SelfUpdateError::RollbackFailed {
             backup_path: std::path::PathBuf::from("NemSimCoach.exe.old"),
             target_path: std::path::PathBuf::from("NemSimCoach.exe"),
@@ -2345,7 +2034,7 @@ finger1=,id=251194,ilevel=334
                 cause: "access denied".into(),
             }],
         };
-        let rb_texts = render_drawer_texts(UpdatePhase::Error {
+        let rb_texts = render_update_row_texts(UpdatePhase::Error {
             message: rb_err.user_message(),
             details: None,
             kind: UpdateErrorKind::DownloadOrInstall,
@@ -2353,20 +2042,22 @@ finger1=,id=251194,ilevel=334
         });
         let joined = rb_texts.join("\n");
         assert!(
-            !rb_texts.iter().any(|t| t == updater::copy::BTN_RETRY),
-            "RollbackFailed must NOT render Retry button: {rb_texts:?}"
+            !rb_texts
+                .iter()
+                .any(|t| t == updater::copy::BTN_RETRY_UPDATE),
+            "RollbackFailed must NOT render Retry update button: {rb_texts:?}"
         );
         assert!(
-            rb_texts
-                .iter()
-                .any(|t| t == updater::copy::BTN_DOWNLOAD_GITHUB),
-            "RollbackFailed must keep Download on GitHub button"
+            !rb_texts.iter().any(|t| {
+                t == "Download on GitHub" || t == "Open GitHub" || t == "View on GitHub"
+            }),
+            "RollbackFailed must not render a GitHub button: {rb_texts:?}"
         );
         assert!(joined.contains("NemSimCoach.exe.old"));
         assert!(joined.contains("simcoach.exe.old"));
         assert!(
             !joined.to_ascii_lowercase().contains("intact"),
-            "RollbackFailed drawer must not claim previous version is intact: {joined}"
+            "RollbackFailed must not claim previous version is intact: {joined}"
         );
     }
 }

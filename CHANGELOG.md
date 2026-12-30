@@ -2,6 +2,12 @@
 
 All notable changes to **Nem Sim Coach** are documented in this file.
 
+## [1.2.3] - 2026-12-30
+
+### In-App Self-Updater & Windows Integration
+- **Stationary 1-Click In-Place Updater:** Replaced the update drawer, GitHub download links, and duplicate Setup footer actions with a single fixed-width stationary top-bar Update/Install button that paints a visible `Installing...` state and updates cleanly in place, plus persistent manual-restore guidance if a rollback fails.
+- **Automatic Windows Icon-Cache Refresh:** Fires Win32 `SHChangeNotify` immediately after an in-place Windows `.exe` swap so Desktop, Start Menu, and Taskbar shortcut icons refresh automatically.
+
 ## [1.2.2] - 2026-12-30
 
 ### UI & Visual Polish

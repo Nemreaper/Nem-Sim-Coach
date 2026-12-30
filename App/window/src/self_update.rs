@@ -270,44 +270,46 @@ impl SelfUpdateError {
         !matches!(self, Self::Cancelled | Self::RollbackFailed { .. })
     }
 
-    /// Concise, user-safe message suitable for rendering directly in the update drawer.
+    /// Concise, user-safe message suitable for rendering directly in the update UI.
     pub fn user_message(&self) -> String {
         match self {
             Self::Network(msg) => {
-                format!("Download failed: {msg}. Try again or use Download on GitHub.")
+                format!("Download failed: {msg}. Try again, or reinstall from the latest release.")
             }
             Self::Cancelled => "Update download cancelled.".to_string(),
             Self::ChecksumMismatch(msg) => {
-                format!("Update verification failed: {msg}. Try again or use Download on GitHub.")
+                format!(
+                    "Update verification failed: {msg}. Try again, or reinstall from the latest release."
+                )
             }
             Self::InvalidArchive(msg) => {
                 format!(
-                    "Update archive check failed: {msg}. Use Download on GitHub if this persists."
+                    "Update archive check failed: {msg}. Reinstall from the latest release if this persists."
                 )
             }
             Self::InvalidBinary(msg) => {
                 format!(
-                    "Update binary check failed: {msg}. Use Download on GitHub if this persists."
+                    "Update binary check failed: {msg}. Reinstall from the latest release if this persists."
                 )
             }
             Self::MissingCompanionInArchive(name) => format!(
-                "Update archive is missing companion binary '{name}'. Existing files were not modified. Use Download on GitHub."
+                "Update archive is missing companion binary '{name}'. Existing files were not modified. Reinstall from the latest release."
             ),
             Self::StagedArchiveMissing(_) => {
                 "The downloaded update file is no longer present. Click Retry to download it again."
                     .to_string()
             }
             Self::PermissionDenied(msg) => {
-                format!("Permission denied: {msg}. Try Download on GitHub.")
+                format!("Permission denied: {msg}. Reinstall from the latest release.")
             }
             Self::SwapFailed(msg) => {
                 format!(
-                    "Could not replace the application file ({msg}). Click Retry or use Download on GitHub."
+                    "Could not replace the application file ({msg}). Click Retry, or reinstall from the latest release."
                 )
             }
             Self::LaunchFailed(msg) => {
                 format!(
-                    "Could not start the updated version ({msg}). Your previous version was restored; click Retry or use Download on GitHub."
+                    "Could not start the updated version ({msg}). Your previous version was restored; click Retry, or reinstall from the latest release."
                 )
             }
             Self::RollbackFailed {
@@ -329,7 +331,7 @@ impl SelfUpdateError {
                     ));
                 }
                 format!(
-                    "Update failed and automatic restore was blocked. Rename {}, or use Download on GitHub.",
+                    "Update failed and automatic restore was blocked. Rename {}, or reinstall from the latest release.",
                     pairs.join("; and ")
                 )
             }
@@ -390,6 +392,11 @@ pub trait Launcher {
         full_bundle_path: &Path,
         args: &[String],
     ) -> Result<(), SelfUpdateError>;
+    /// Best-effort hook invoked strictly after a Windows in-place `.exe` swap succeeds and the
+    /// updated binary has been launched, so platform callers can notify Windows Explorer
+    /// (`SHChangeNotify`) to refresh cached taskbar/shortcut icons without introducing `unsafe`
+    /// FFI into this `#![forbid(unsafe_code)]` module. Default is a no-op.
+    fn notify_shell_icon_cache_refresh(&self) {}
 }
 
 /// Single-hop HTTP client seam so redirect-hop validation is directly unit-testable offline.
@@ -941,7 +948,7 @@ pub fn resolve_macos_bundle(exe_path: &Path) -> Result<ResolvedMacOsBundle, Stri
     let normalized = path_lossy.replace('\\', "/");
     if normalized.contains("/AppTranslocation/") {
         return Err(
-            "App is running from macOS App Translocation. Move it to Applications and reopen it, or use Download on GitHub."
+            "App is running from macOS App Translocation. Move it to Applications and reopen it, or reinstall from the latest release."
                 .to_string(),
         );
     }
@@ -950,30 +957,33 @@ pub fn resolve_macos_bundle(exe_path: &Path) -> Result<ResolvedMacOsBundle, Stri
         .parent()
         .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("MacOS"))
         .ok_or_else(|| {
-            "App is running outside a macOS .app bundle. Use Download on GitHub.".to_string()
+            "App is running outside a macOS .app bundle. Reinstall from the latest release."
+                .to_string()
         })?;
     let contents_dir = macos_dir
         .parent()
         .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Contents"))
         .ok_or_else(|| {
-            "App is running outside a macOS .app bundle. Use Download on GitHub.".to_string()
+            "App is running outside a macOS .app bundle. Reinstall from the latest release."
+                .to_string()
         })?;
     let bundle_path = contents_dir.parent().ok_or_else(|| {
-        "App is running outside a macOS .app bundle. Use Download on GitHub.".to_string()
+        "App is running outside a macOS .app bundle. Reinstall from the latest release.".to_string()
     })?;
     let actual_bundle_name = bundle_path
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| n.ends_with(".app") && n.len() > 4)
         .ok_or_else(|| {
-            "App is running outside a macOS .app bundle. Use Download on GitHub.".to_string()
+            "App is running outside a macOS .app bundle. Reinstall from the latest release."
+                .to_string()
         })?
         .to_string();
     let bundle_parent = bundle_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| {
-            "Cannot determine parent folder for macOS .app bundle. Use Download on GitHub."
+            "Cannot determine parent folder for macOS .app bundle. Reinstall from the latest release."
                 .to_string()
         })?
         .to_path_buf();
@@ -997,19 +1007,20 @@ pub fn check_install_capability_for(
         TargetPlatform::Windows => {
             let Some(exe_dir) = exe_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
                 return InstallCapability::Unsupported(
-                    "Unable to determine application install folder. Use Download on GitHub."
+                    "Unable to determine application install folder. Reinstall from the latest release."
                         .to_string(),
                 );
             };
             if exe_path.file_name().and_then(|n| n.to_str()).is_none() {
                 return InstallCapability::Unsupported(
-                    "Unable to determine executable filename. Use Download on GitHub.".to_string(),
+                    "Unable to determine executable filename. Reinstall from the latest release."
+                        .to_string(),
                 );
             }
             match files.probe_writable(exe_dir, &probe_name) {
                 Ok(()) => InstallCapability::Supported,
                 Err(_) => InstallCapability::ReadOnly(
-                    "Install folder is read-only. Download on GitHub or move the app to a writable folder."
+                    "Install folder is read-only. Move the app to a writable folder or reinstall from the latest release."
                         .to_string(),
                 ),
             }
@@ -1018,14 +1029,14 @@ pub fn check_install_capability_for(
             Ok(bundle) => match files.probe_writable(&bundle.bundle_parent, &probe_name) {
                 Ok(()) => InstallCapability::Supported,
                 Err(_) => InstallCapability::ReadOnly(
-                    "Applications folder is not writable. Download on GitHub or move the app to a writable folder."
+                    "Applications folder is not writable. Move the app to a writable folder or reinstall from the latest release."
                         .to_string(),
                 ),
             },
             Err(reason) => InstallCapability::Unsupported(reason),
         },
         TargetPlatform::Other => InstallCapability::Unsupported(
-            "In-app updates are not available on this platform. Use Download on GitHub."
+            "In-app updates are not available on this platform. Reinstall from the latest release."
                 .to_string(),
         ),
     }
@@ -1035,7 +1046,7 @@ pub fn check_install_capability_for(
 pub fn check_install_capability(files: &dyn FileOps) -> InstallCapability {
     let Ok(exe_path) = std::env::current_exe() else {
         return InstallCapability::Unsupported(
-            "Unable to locate current executable. Use Download on GitHub.".to_string(),
+            "Unable to locate current executable. Reinstall from the latest release.".to_string(),
         );
     };
     check_install_capability_for(
@@ -1703,6 +1714,10 @@ fn apply_windows_swap(
         rollback_windows_swap(files, retry, &placed, &backed_up, &new_paths, pid)?;
         return Err(launch_err);
     }
+
+    // Phase 4: Best-effort shell icon-cache refresh strictly after the new executable is in place
+    // on disk and confirmed launched (never on swap or launch rollback).
+    launcher.notify_shell_icon_cache_refresh();
 
     let _ = files.remove_dir_all(&staged.staging_dir);
     Ok(())
@@ -3717,7 +3732,8 @@ mod tests {
         let msg = err3.user_message();
         assert!(msg.contains("NemBlitzCaller.exe.old"));
         assert!(msg.contains("NemBlitzCaller.exe"));
-        assert!(msg.contains("Download on GitHub"));
+        assert!(msg.contains("reinstall from the latest release"));
+        assert!(!msg.to_ascii_lowercase().contains("github"));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -4724,6 +4740,159 @@ mod tests {
         )
         .unwrap();
         assert!(staged.zip_path.is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- 15. Windows shell icon-cache refresh hook ordering & failure gating ---
+
+    #[test]
+    fn windows_swap_notifies_shell_icon_cache_refresh_strictly_after_swap_and_not_on_failure() {
+        struct RecordingLauncher {
+            target_path: PathBuf,
+            fail_launch: bool,
+            events: Mutex<Vec<(&'static str, Vec<u8>)>>,
+        }
+
+        impl Launcher for RecordingLauncher {
+            fn spawn_windows(
+                &self,
+                _exe_path: &Path,
+                _args: &[String],
+                _cwd: Option<&Path>,
+            ) -> Result<(), SelfUpdateError> {
+                let on_disk = fs::read(&self.target_path).unwrap_or_default();
+                self.events.lock().unwrap().push(("spawn", on_disk));
+                if self.fail_launch {
+                    return Err(SelfUpdateError::LaunchFailed(
+                        "simulated launch fail".into(),
+                    ));
+                }
+                Ok(())
+            }
+
+            fn open_macos_bundle(
+                &self,
+                _full_bundle_path: &Path,
+                _args: &[String],
+            ) -> Result<(), SelfUpdateError> {
+                let on_disk = fs::read(&self.target_path).unwrap_or_default();
+                self.events.lock().unwrap().push(("open_macos", on_disk));
+                Ok(())
+            }
+
+            fn notify_shell_icon_cache_refresh(&self) {
+                let on_disk = fs::read(&self.target_path).unwrap_or_default();
+                self.events.lock().unwrap().push(("refresh", on_disk));
+            }
+        }
+
+        let root = unique_temp_dir("icon_refresh_hook");
+        let app_dir = root.join("app");
+        let stage_dir = root.join("stage");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let old_pe = make_valid_pe(b"old-icon-v1");
+        let new_pe = make_valid_pe(b"new-icon-v2");
+        let exe_path = app_dir.join("NemBlitzCaller.exe");
+        fs::write(&exe_path, &old_pe).unwrap();
+
+        let zip_bytes =
+            build_zip_bytes(&[("NemBlitzCaller.exe", &new_pe, CompressionMethod::Stored)]);
+        let zip_path = stage_dir.join("NemBlitzCaller-v1.0.0-windows-x64.zip");
+        fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let cfg = test_config(root.join("data"), &[]);
+        let staged = StagedUpdate {
+            version: "1.0.0".to_string(),
+            sha256_hex: sha256_hex(&zip_bytes),
+            zip_path: zip_path.clone(),
+            staging_dir: stage_dir.clone(),
+            install_target: exe_path.clone(),
+            companions_to_swap: Vec::new(),
+        };
+
+        // (a) Placement failure -> refresh MUST NOT fire.
+        let fail_place = FaultFileOps::default();
+        fail_place.fail_permanent("rename_from", "NemBlitzCaller.exe.new.701");
+        let rec_place = RecordingLauncher {
+            target_path: exe_path.clone(),
+            fail_launch: false,
+            events: Mutex::new(Vec::new()),
+        };
+        let err = apply_staged_update_with(
+            &cfg,
+            TargetPlatform::Windows,
+            &staged,
+            701,
+            None,
+            instant_retry(3),
+            &fail_place,
+            &RealExtractor,
+            &rec_place,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SelfUpdateError::SwapFailed(_)));
+        assert!(
+            rec_place.events.lock().unwrap().is_empty(),
+            "icon refresh must not fire when swap placement fails"
+        );
+        assert_eq!(fs::read(&exe_path).unwrap(), old_pe);
+
+        // (b) Launch failure (rolled back) -> refresh MUST NOT fire.
+        let rec_launch_fail = RecordingLauncher {
+            target_path: exe_path.clone(),
+            fail_launch: true,
+            events: Mutex::new(Vec::new()),
+        };
+        let err2 = apply_staged_update_with(
+            &cfg,
+            TargetPlatform::Windows,
+            &staged,
+            702,
+            None,
+            instant_retry(3),
+            &RealFileOps,
+            &RealExtractor,
+            &rec_launch_fail,
+        )
+        .unwrap_err();
+        assert!(matches!(err2, SelfUpdateError::LaunchFailed(_)));
+        {
+            let ev = rec_launch_fail.events.lock().unwrap();
+            assert_eq!(ev.len(), 1);
+            assert_eq!(ev[0].0, "spawn");
+        }
+        assert_eq!(fs::read(&exe_path).unwrap(), old_pe);
+
+        // (c) Happy path -> refresh fires strictly AFTER new binary is on disk AND spawn succeeded.
+        let rec_ok = RecordingLauncher {
+            target_path: exe_path.clone(),
+            fail_launch: false,
+            events: Mutex::new(Vec::new()),
+        };
+        apply_staged_update_with(
+            &cfg,
+            TargetPlatform::Windows,
+            &staged,
+            703,
+            None,
+            instant_retry(3),
+            &RealFileOps,
+            &RealExtractor,
+            &rec_ok,
+        )
+        .unwrap();
+        {
+            let ev = rec_ok.events.lock().unwrap();
+            assert_eq!(ev.len(), 2);
+            assert_eq!(ev[0], ("spawn", new_pe.clone()));
+            assert_eq!(ev[1], ("refresh", new_pe.clone()));
+        }
+
+        // (d) Default no-op on RealLauncher is safely callable without panicking.
+        RealLauncher.notify_shell_icon_cache_refresh();
 
         let _ = fs::remove_dir_all(&root);
     }
