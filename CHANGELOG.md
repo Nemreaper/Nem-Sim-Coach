@@ -2,6 +2,11 @@
 
 All notable changes to **Nem Sim Coach** are documented in this file.
 
+## [1.2.5] - 2027-01-01
+
+### Visual Polish
+- Updated the Nem Sim Coach application icon bundle (`AppIcon.ico`, `AppIcon.png`, `icon_256.png`, and `icon_64.rgba`) to the bold bars/arrow U1 design across the desktop app, window chrome, taskbar, and installers.
+
 ## [1.2.4] - 2026-12-30
 
 ### In-App Self-Updater & Windows Integration
